@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.tmp
+dashboard/data/
+.rollback/
+state.json
+TASKS.md
+board.html
+*.db
+.env*
+tests/snapshots/
+usage.log

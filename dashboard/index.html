@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Board</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">&#9670;</span> Agent Board</div>
+  <nav><a class="on" href="index.html">Board</a><a href="diffs.html">Diffs</a></nav>
+  <div class="live"><span id="dot" class="dot"></span><span id="stamp">connecting...</span></div>
+</header>
+<main>
+  <div id="banner"></div>
+  <h2>Agents</h2>
+  <div id="agents" class="agents"></div>
+  <h2>Tasks</h2>
+  <div id="summary" class="summary"></div>
+  <div id="board" class="board"></div>
+  <h2>Dependencies</h2>
+  <div id="graph" class="graph"></div>
+  <div class="two">
+    <div><h2>Locks</h2><div id="locks"></div></div>
+    <div><h2>Activity</h2><ul id="feed" class="feed"></ul></div>
+  </div>
+</main>
+<noscript><p class="note">This page needs JavaScript.</p></noscript>
+<script src="lib.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

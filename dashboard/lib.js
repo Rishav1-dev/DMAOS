@@ -1,0 +1,180 @@
+/* Agent Board dashboard: shared helpers. MIT License.
+   Pure functions are tested in Node:  node context/board/tests/test_lib.js */
+(function (root) {
+  'use strict';
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function hash32(str) {
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return h >>> 0;
+  }
+
+  var STATUS_COLOR = { working: '#3ddc97', testing: '#b794f6', pushing: '#35d0c5', idle: '#8b95b3', away: '#ff6b6b', stuck: '#ff6b6b' };
+
+  /* A small robot face, always the same for the same name. opts: size, status, uid, x, y */
+  function avatarSVG(name, opts) {
+    opts = opts || {};
+    var size = opts.size || 56;
+    var h = hash32(String(name));
+    var hue = h % 360, hue2 = (hue + 35 + ((h >>> 8) % 70)) % 360;
+    var gid = 'av' + h.toString(16) + (opts.uid || '');
+    var eye = (h >>> 3) % 4, mouth = (h >>> 6) % 3, ant = (h >>> 9) % 3, ear = (h >>> 12) % 2;
+    var dark = '#1b2238';
+    var pos = opts.x != null ? ' x="' + opts.x + '" y="' + opts.y + '"' : '';
+    var s = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="' + size + '" height="' + size + '"' + pos +
+      ' role="img" aria-label="' + esc(name) + '">';
+    s += '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0" stop-color="hsl(' + hue + ',75%,58%)"/><stop offset="1" stop-color="hsl(' + hue2 + ',70%,38%)"/></linearGradient></defs>';
+    s += '<rect width="100" height="100" rx="26" fill="url(#' + gid + ')"/>';
+    if (ant === 0) {
+      s += '<line x1="50" y1="30" x2="50" y2="17" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="50" cy="14" r="5" fill="#fff"/>';
+    } else if (ant === 1) {
+      s += '<line x1="38" y1="30" x2="33" y2="17" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="14" r="4" fill="#fff"/>' +
+        '<line x1="62" y1="30" x2="67" y2="17" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="68" cy="14" r="4" fill="#fff"/>';
+    }
+    if (ear === 1) {
+      s += '<rect x="11" y="48" width="9" height="16" rx="4" fill="#fff" fill-opacity=".85"/><rect x="80" y="48" width="9" height="16" rx="4" fill="#fff" fill-opacity=".85"/>';
+    }
+    s += '<rect x="20" y="30" width="60" height="50" rx="16" fill="#fff" fill-opacity=".95"/>';
+    if (eye === 0) {
+      s += '<circle cx="38" cy="52" r="6" fill="' + dark + '"/><circle cx="62" cy="52" r="6" fill="' + dark + '"/>';
+    } else if (eye === 1) {
+      s += '<rect x="28" y="45" width="44" height="14" rx="7" fill="' + dark + '"/><circle cx="40" cy="52" r="3" fill="#fff"/><circle cx="60" cy="52" r="3" fill="#fff"/>';
+    } else if (eye === 2) {
+      s += '<rect x="32" y="46" width="12" height="12" rx="3" fill="' + dark + '"/><rect x="56" y="46" width="12" height="12" rx="3" fill="' + dark + '"/>';
+    } else {
+      s += '<path d="M31 54 Q38 46 45 54" stroke="' + dark + '" stroke-width="4" fill="none" stroke-linecap="round"/>' +
+        '<path d="M55 54 Q62 46 69 54" stroke="' + dark + '" stroke-width="4" fill="none" stroke-linecap="round"/>';
+    }
+    if (mouth === 0) {
+      s += '<path d="M40 67 Q50 76 60 67" stroke="' + dark + '" stroke-width="4" fill="none" stroke-linecap="round"/>';
+    } else if (mouth === 1) {
+      s += '<line x1="41" y1="69" x2="59" y2="69" stroke="' + dark + '" stroke-width="4" stroke-linecap="round"/>';
+    } else {
+      s += '<circle cx="50" cy="69" r="4" fill="' + dark + '"/>';
+    }
+    if (opts.status) {
+      s += '<circle cx="82" cy="82" r="13" fill="' + (STATUS_COLOR[opts.status] || '#8b95b3') + '" stroke="#fff" stroke-width="4"/>';
+    }
+    return s + '</svg>';
+  }
+
+  function ago(sec) {
+    if (sec == null || isNaN(sec)) return '-';
+    sec = Math.max(0, Math.floor(sec));
+    if (sec < 60) return 'just now';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return m ? m + 'm ' + (s < 10 ? '0' : '') + s + 's' : s + 's';
+  }
+
+  function clock(ts, tzMinutes) {
+    if (!ts) return '-';
+    var d = new Date((ts + (tzMinutes || 0) * 60) * 1000);
+    var p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+  }
+
+  /* Layered left-to-right layout of the dependency graph. */
+  function layoutGraph(tasks) {
+    var byId = {}, level = {};
+    tasks.forEach(function (t) { byId[t.id] = t; });
+    function lv(id, trail) {
+      if (level[id] != null) return level[id];
+      if (trail[id]) return 0;
+      trail[id] = true;
+      var m = 0;
+      (byId[id].needs || []).forEach(function (n) { if (byId[n]) m = Math.max(m, lv(n, trail) + 1); });
+      level[id] = m;
+      return m;
+    }
+    tasks.forEach(function (t) { lv(t.id, {}); });
+    var cols = {};
+    tasks.forEach(function (t) { (cols[level[t.id]] = cols[level[t.id]] || []).push(t); });
+    var W = 176, H = 58, GX = 70, GY = 16, PAD = 14, pos = {}, nodes = [], edges = [];
+    Object.keys(cols).map(Number).sort(function (a, b) { return a - b; }).forEach(function (l) {
+      cols[l].forEach(function (t, i) {
+        var x = PAD + l * (W + GX), y = PAD + i * (H + GY);
+        pos[t.id] = { x: x, y: y };
+        nodes.push({ t: t, x: x, y: y, w: W, h: H });
+      });
+    });
+    tasks.forEach(function (t) {
+      (t.needs || []).forEach(function (n) { if (pos[n]) edges.push({ from: n, to: t.id, a: pos[n], b: pos[t.id] }); });
+    });
+    var levels = Object.keys(cols).map(Number), maxLevel = levels.length ? Math.max.apply(null, levels) : 0;
+    var maxRows = 1;
+    Object.keys(cols).forEach(function (k) { maxRows = Math.max(maxRows, cols[k].length); });
+    return { nodes: nodes, edges: edges, W: W, H: H,
+      width: PAD * 2 + (maxLevel + 1) * W + maxLevel * GX, height: PAD * 2 + maxRows * H + (maxRows - 1) * GY };
+  }
+
+  /* Parse a unified diff into numbered lines. Lines starting with --- or +++ are headers only before the first hunk. */
+  function parseDiff(text) {
+    var out = [], oldNo = 0, newNo = 0, inHunk = false;
+    var lines = String(text || '').split('\n');
+    lines.forEach(function (line, i) {
+      if (i === lines.length - 1 && line === '') return;
+      if (line.indexOf('@@') === 0) {
+        var m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+        if (m) { oldNo = parseInt(m[1], 10); newNo = parseInt(m[2], 10); }
+        inHunk = true;
+        out.push({ type: 'hunk', text: line });
+      } else if (!inHunk) {
+        out.push({ type: 'meta', text: line });
+      } else if (line.charAt(0) === '+') {
+        out.push({ type: 'add', text: line.slice(1), newNo: newNo++ });
+      } else if (line.charAt(0) === '-') {
+        out.push({ type: 'del', text: line.slice(1), oldNo: oldNo++ });
+      } else if (line.charAt(0) === '\\') {
+        out.push({ type: 'meta', text: line });
+      } else {
+        out.push({ type: 'ctx', text: line.slice(1), oldNo: oldNo++, newNo: newNo++ });
+      }
+    });
+    return out;
+  }
+
+  /* Data: from the local server (http) or from data/*.js written by the board (file://). */
+  var FILE_MODE = typeof location !== 'undefined' && location.protocol === 'file:';
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = src + '?t=' + Date.now();
+      s.onload = function () { s.remove(); resolve(); };
+      s.onerror = function () { s.remove(); reject(new Error('missing ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function getJSON(kind, id) {
+    if (!FILE_MODE) {
+      var url = kind === 'state' ? '/api/state' : kind === 'diffs' ? '/api/diffs' : '/api/diff/' + encodeURIComponent(id);
+      return fetch(url, { cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      });
+    }
+    var file = kind === 'state' ? 'data/state.js' : kind === 'diffs' ? 'data/diffs.js' : 'data/diff-' + id + '.js';
+    var key = kind === 'state' ? 'state' : kind === 'diffs' ? 'diffs' : 'diff:' + id;
+    return loadScript(file).then(function () { return root.__BOARD__ && root.__BOARD__[key]; });
+  }
+
+  var api = { esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
+    layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.BoardLib = api;
+})(typeof window !== 'undefined' ? window : globalThis);

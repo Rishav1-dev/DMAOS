@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Board - Diffs</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">&#9670;</span> Agent Board</div>
+  <nav><a href="index.html">Board</a><a class="on" href="diffs.html">Diffs</a></nav>
+  <div class="live"><span id="dot" class="dot"></span><span id="stamp">connecting...</span></div>
+</header>
+<main>
+  <div class="diffs">
+    <section class="pane"><h2>Tasks</h2><div id="tasks"></div></section>
+    <section class="pane"><h2>Files</h2><div id="files"></div></section>
+    <section class="pane"><div id="viewer"><p class="note">Pick a task, then a file, to see the diff the board recorded.</p></div></section>
+  </div>
+</main>
+<noscript><p class="note">This page needs JavaScript.</p></noscript>
+<script src="lib.js"></script>
+<script src="diffs.js"></script>
+</body>
+</html>

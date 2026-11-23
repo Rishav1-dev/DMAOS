@@ -1,0 +1,940 @@
+"""board_v3 - identity function, compact output, signed backup, task briefs, modules and offers, acceptance checks.
+MIT License (see LICENSE).
+
+Parts:
+  step 2  who() / require_owner(): every identity question goes through one function, so the enforced-identity step
+          only has to change who(); owner-only flags; the ID library lives in board_identity.py; signed state backup
+  step 3  task briefs (`board brief`, `board edit`)
+  step 4  compact output (one table of rewrite rules; BOARD_VERBOSE=1 switches it off)
+  step 5  modules, one-ping offers, failed modules go back to their author
+  step 6  acceptance checks, `board verify`, failure routing
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+
+core = None      # the running board module (board.py)
+extra = None     # board_extra
+identity = None  # board_identity
+
+CAP = 5
+COMPACT = os.environ.get("BOARD_VERBOSE") != "1"
+IMPLICIT = [False]    # True when the agent did not type --as (identity came from the environment)
+FULL_STATUS = [False]
+ORIG = {}             # functions of the core that this module wraps
+
+
+def migrate(con):
+    identity.migrate(con)
+    con.executescript("""
+CREATE TABLE IF NOT EXISTS modules(name TEXT PRIMARY KEY, paths TEXT DEFAULT '[]', created REAL);
+CREATE TABLE IF NOT EXISTS agent_modules(agent TEXT PRIMARY KEY, module TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS checks(task TEXT, n INTEGER, text TEXT, cmd TEXT DEFAULT '', approved INTEGER DEFAULT 0,
+    drafted_by TEXT, approved_by TEXT, PRIMARY KEY(task, n));
+CREATE TABLE IF NOT EXISTS check_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, ts REAL, rc INTEGER,
+    secs REAL, excerpt TEXT, file TEXT, line INTEGER, by_agent TEXT);
+CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, file TEXT, line INTEGER,
+    excerpt TEXT, by_agent TEXT, ts REAL);
+""")
+    have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
+    for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT")):
+        if col not in have:
+            try:
+                con.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, ddl))
+            except sqlite3.OperationalError:
+                pass  # another process added it a moment ago
+
+
+def trunc(s, n):
+    s = str(s or "")
+    return s if len(s) <= n else s[: n - 1] + "\u2026"
+
+
+# ============================================================== step 2: identity
+
+def who(a):
+    """THE place that answers 'who is calling'. Today: the label given with --as (or BOARD_AGENT).
+    The enforced-identity step replaces the body with a verified 20-character ID; nothing else changes."""
+    me = a.agent.strip() if getattr(a, "agent", None) else None
+    if me:
+        me = "owner" if me.lower() == "owner" else me.upper()
+    return me
+
+
+def explicit_as():
+    return any(x == "--as" or x.startswith("--as=") for x in sys.argv[1:])
+
+
+def require_owner(me, what):
+    if me != "owner":
+        raise core.Refuse("%s is owner-only: the owner runs it with --as owner" % what)
+
+
+def guard_owner_flags(orig, flags):
+    def run(con, a, me):
+        for f in flags:
+            if getattr(a, f, False) and me != "owner":
+                raise core.Refuse("--%s is owner-only: the owner runs it with --as owner" % f.replace("_", "-"))
+        orig(con, a, me)
+    return run
+
+
+# ------------------------------------------------------ signed state backup
+
+def _key_path():
+    return os.path.join(os.path.dirname(core.DB_PATH), "state.key")
+
+
+def _key():
+    p = _key_path()
+    for _ in range(2):
+        try:
+            with open(p, "rb") as f:
+                return f.read().strip()
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(secrets.token_hex(32).encode())
+        except FileExistsError:
+            pass
+    raise RuntimeError("cannot create the signing key")
+
+
+def _sign(body):
+    return hmac.new(_key(), json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
+
+
+def check_state(data):
+    """(ok, why). A backup is trusted only if its signature matches: a file in the project folder can be edited by
+    anyone who can write there, the signing key lives next to the database where agents cannot."""
+    sig = data.get("sig")
+    if not sig:
+        return False, "not signed"
+    if not os.path.exists(_key_path()):
+        return False, "no signing key on this machine"
+    body = {k: v for k, v in data.items() if k != "sig"}
+    if hmac.compare_digest(str(sig), _sign(body)):
+        return True, ""
+    return False, "the signature does not match: the file was changed"
+
+
+def backup_path():
+    # one trusted copy per database file (several databases may share a folder, as in the tests)
+    return os.path.join(os.path.dirname(core.DB_PATH), "backup", os.path.basename(core.DB_PATH) + ".state.json")
+
+
+def load_state(path):
+    """Used by restore(): the trusted copy next to the database first, then the project copy; both must verify."""
+    for p in (backup_path(), path):
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        ok, why = check_state(data)
+        if ok:
+            return data
+        sys.stderr.write("board: not restoring from %s (%s). The owner can accept an unsigned file once with "
+                         "BOARD_ACCEPT_UNSIGNED=1.\n" % (p, why))
+        if os.environ.get("BOARD_ACCEPT_UNSIGNED") == "1" and why in ("not signed", "no signing key on this machine"):
+            return data
+    return None
+
+
+def export_backup(con):
+    p = backup_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    core.write_atomic(p, json.dumps(core.dump_state(con), indent=1))
+
+
+# ============================================================== step 4: compact output
+
+def _R(pattern, repl):
+    return re.compile(pattern), repl
+
+
+# Phrases cut out of any line (they only repeat what the agent already knows).
+SUBS = [
+    _R(r" It is taken - do not start it\.", ""),
+    _R(r" Nothing else is free right now\.", ""),
+    _R(r" The other agents? hears? about it on their next board command\.", ""),
+]
+# Whole-line rewrites. A replacement of None drops the line.
+RULES = [
+    _R(r"^== NEW SINCE YOUR LAST CHECK ==$", "NEWS:"),
+    _R(r"^  \[\d\d:\d\d\] (.*)$", r"  \1"),
+    _R(r"^  The other agents? hears? about it on their next board command\.$", None),
+    _R(r"^  You are free now: board next.*$", None),
+    _R(r"^  Next: board next --as \S+$", None),
+    _R(r'^CLAIMED (T\d+) "(.*)" for \S+\.$', r'Claimed \1 "\2".'),
+    _R(r"^  Files held by you: (.*)$", r"  Files: \1"),
+    _R(r"^  Waiting for you: (.*)$", r"  Unblocks: \1"),
+    _R(r"^  When finished: board done (T\d+) .*$", r'  Finish: board submit \1 --how "..." --result "..."'),
+    _R(r"^SUBMITTED (T\d+) \(.*\) for testing\.\s*$", r"Submitted \1 for testing."),
+    _R(r"^  Do not edit these files while they are being tested: (.*)$", r"  Hands off until the verdict: \1"),
+    _R(r"^  Their result note: (.*)$", r"  Result: \1"),
+    _R(r"^  How to test: (.*)$", r"  How: \1"),
+    _R(r"^  Read and run only\. Do NOT edit these files\.$", "  Read and run only; do not edit."),
+    _R(r'^  Then:  board pass (T\d+) --as \S+\s+or\s+board fail \S+ --as \S+ --reason .*$',
+       r'  Then: board pass \1  or  board fail \1 --reason "..."'),
+    _R(r"^FAILED (T\d+)\. It is back in the queue.*$", r"Failed \1: back to its author with your reason."),
+    _R(r"^LOCKED '(\w+)' for \S+ \((.*?)\)\..*$", r"Locked \1 (\2)."),
+    _R(r"^READY FOR YOU, best first.*$", "READY (best first):"),
+    _R(r"^Take one:  board claim (T\d+) --as \S+\s+\(or just:.*$", r"Take one: board claim \1"),
+    _R(r"^alive: \S+\. Board commands and file changes both count.*$", "alive (a task is reopened after quiet minutes)"),
+    _R(r'^REFUSED: (T\d+) must be tested by the other agent before it is pushed: .*$',
+       r'REFUSED: \1 needs another agent\'s test first: board submit \1 --how "..." --result "..."   (no code: board done \1 --no-review)'),
+]
+
+
+def apply_rules(line):
+    for rx, rep in SUBS:
+        line = rx.sub(rep, line)
+    for rx, rep in RULES:
+        if rx.match(line):
+            return None if rep is None else rx.sub(rep, line)
+    if IMPLICIT[0] and "board " in line:
+        line = re.sub(r" --as [A-Za-z0-9.]+", "", line)
+    return line
+
+
+class Filter:
+    """Rewrites board output line by line so agents read fewer characters. Counts happen after it."""
+
+    def __init__(self, stream):
+        self.stream, self.buf, self.blank = stream, "", True
+
+    def write(self, s):
+        self.buf += s
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self._emit(line)
+        return len(s)
+
+    def _emit(self, line):
+        out = apply_rules(line)
+        if out is None:
+            return
+        if not out.strip():
+            if self.blank:
+                return
+            self.blank = True
+        else:
+            self.blank = False
+        self.stream.write(out + "\n")
+
+    def flush(self):
+        if self.buf:
+            rest, self.buf = self.buf, ""
+            self._emit(rest)
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def install_filter():
+    if not COMPACT or (len(sys.argv) > 1 and sys.argv[1] in ("watch", "serve", "guard-commit", "admin")):
+        return
+    if "--json" in sys.argv:
+        return
+    IMPLICIT[0] = bool(os.environ.get("BOARD_AGENT")) and not explicit_as()
+    sys.stdout = Filter(sys.stdout)
+
+
+def short_ago(ts):
+    if not ts:
+        return ""
+    s = int(time.time() - ts)
+    return "now" if s < 60 else "%dm" % (s // 60) if s < 3600 else "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
+
+
+def holder_text(t, seen):
+    st = t["status"]
+    if st == "claimed":
+        last = max(seen.get(t["owner"]) or 0, t["claimed_at"] or 0)
+        quiet = " QUIET %s" % short_ago(last) if time.time() - last > core.SILENT_MINUTES * 60 else ""
+        return " (%s %s%s)" % (t["owner"], short_ago(t["claimed_at"]), quiet)
+    if st == "review":
+        return " (%s wrote it; waits for a test)" % t["owner"]
+    if st == "testing":
+        return " (%s tests it)" % t["reviewer"]
+    if st == "passed":
+        return " (%s must push)" % t["reviewer"]
+    if st == "incomplete":
+        return " (left by %s)" % (t["prev_owner"] or "?")
+    return ""
+
+
+def render_status_compact(con):
+    tasks = core.all_tasks(con)
+    if not tasks or FULL_STATUS[0]:
+        return ORIG["render_status"](con)
+    seen = core.seen_map(con)
+    counts = {}
+    for t in tasks.values():
+        s = core.state_of(t, tasks)
+        counts[s] = counts.get(s, 0) + 1
+    states = [s for s in core.RANK if counts.get(s) and s != "DONE"]
+    lines = ["BOARD %s | %s" % (core.clock(time.time()), ", ".join("%d %s" % (counts[s], s.lower()) for s in states) or "all done")]
+    live = [t for t in core.sorted_tasks(tasks) if t["status"] != "done"]
+    for t in live[:14]:
+        un = core.unmet(t, tasks)
+        lines.append('%s %s%s%s "%s"' % (t["id"], core.state_of(t, tasks), holder_text(t, seen),
+                                         (" needs " + ",".join(un)) if un else "", trunc(t["title"], 34)))
+    if len(live) > 14:
+        lines.append("+%d more (board status --full)" % (len(live) - 14))
+    if counts.get("DONE"):
+        lines.append("+%d done" % counts["DONE"])
+    locks = core.live_locks(con)
+    if locks:
+        lines.append("LOCKS: " + ", ".join("%s->%s" % (l["name"], l["holder"]) for l in locks))
+    return "\n".join(lines)
+
+
+# ============================================================== step 5: modules and one-ping offers
+
+def setting(con, key, default=""):
+    r = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else default
+
+
+def agent_module(con, me):
+    r = con.execute("SELECT module FROM agent_modules WHERE agent=?", (me,)).fetchone()
+    return r["module"] if r else None
+
+
+def alive(con, name, seen=None):
+    seen = seen if seen is not None else core.seen_map(con)
+    return time.time() - (seen.get(name) or 0) <= extra.INACTIVE_MINUTES * 60
+
+
+def offers(con, me):
+    """What the agent can do next: (items, total, tasks). Never blocked, claimed or proposed work, and never work
+    outside the agent's module (cross-module work only when the owner switched it on and the own module is empty)."""
+    tasks = core.all_tasks(con)
+    if not me or me == "owner" or core.active_task(tasks, me):
+        return [], 0, tasks
+    mod = agent_module(con, me)
+    seen = core.seen_map(con)
+
+    def mine(t):
+        return (not mod) or (t["module"] in (None, "", mod))
+
+    def goes_back(t):  # a failed module returns to its author while the author is around
+        return bool(t["fix_by"]) and t["fix_by"] != me and alive(con, t["fix_by"], seen)
+
+    waiting = core.waiting_reviews(tasks, me)
+    if waiting:  # tests first, as before: the board refuses new work until they are done
+        first = sorted(waiting, key=lambda x: x["stage_at"] or 0)[0]
+        return [("test", first)], len(waiting), tasks
+    inc = extra.open_tasks(tasks)
+    ready = core.pick_ready(tasks)
+    items = [("takeover", t) for t in inc if mine(t) and not goes_back(t)]
+    items += [("start", t) for t in ready if mine(t) and not goes_back(t)]
+    items.sort(key=lambda it: 0 if it[1]["fix_by"] == me else 1)
+    if not items and mod and setting(con, "cross_module") == "on":
+        items = [("cross", t) for t in inc + ready if not mine(t) and not goes_back(t)]
+    return items[:CAP], len(items), tasks
+
+
+def fmt_offer(kind, t):
+    title = trunc(t["title"], 40)
+    if kind == "test":
+        return 'test %s "%s" by %s' % (t["id"], title, t["owner"])
+    if kind == "takeover":
+        return 'take over %s "%s" (%s went quiet)' % (t["id"], title, t["prev_owner"] or "?")
+    tag = (" [module %s]" % t["module"]) if kind == "cross" else ""
+    return 'start %s "%s"%s%s' % (t["id"], title, tag, " (it failed its test: fix it)" if t["fix_by"] else "")
+
+
+def take(con, me, kind, t):
+    if kind == "test":
+        core.cmd_test(con, argparse.Namespace(id=t["id"], force=False), me)
+    else:
+        core.cmd_claim(con, argparse.Namespace(id=t["id"], ignore_files=False), me)
+        extra.after_claim(con, me)
+
+
+def next_step(con, me, show_none=True):
+    """One option: the board takes it. Several: the agent picks. Nothing: say so once."""
+    items, total, tasks = offers(con, me)
+    if not me or me == "owner" or core.active_task(tasks, me):
+        return
+    if not items:
+        if show_none:
+            print("NOTHING LEFT FOR YOU. Tell the owner one line only (for example: 'T1 done, nothing else is free') and stop.")
+        return
+    if len(items) == 1 and extra.AUTO_NEXT:
+        kind, t = items[0]
+        try:
+            take(con, me, kind, t)
+        except core.Refuse as e:
+            print("(could not take %s: %s)" % (t["id"], e))
+            return
+        if kind == "test":
+            print("CONTINUE: you are testing %s. Do not ask the owner. Run the checks, then board pass or board fail." % t["id"])
+        else:
+            print("CONTINUE: you are on %s. Do not ask the owner. Work it, then board submit it. When you stop, tell "
+                  "the owner one line only, for example: 'T1 done'." % t["id"])
+        return
+    print("NEXT, pick one (no need to ask the owner):")
+    for kind, t in items:
+        print("  " + fmt_offer(kind, t))
+    if total > len(items):
+        print("  +%d more" % (total - len(items)))
+    print("Take it: board claim <ID>")
+
+
+def chain(con, me):
+    """Replaces board_extra.chain: runs after submit, done and fail."""
+    next_step(con, me)
+
+
+def wrap_status(orig):
+    def run(con, a, me):
+        FULL_STATUS[0] = bool(getattr(a, "full", False))
+        orig(con, a, me)
+        next_step(con, me)
+    return run
+
+
+def wrap_claim(orig):
+    def run(con, a, me):
+        tasks = core.all_tasks(con)
+        mod = agent_module(con, me)
+        tid = core.norm_id(a.id) if getattr(a, "id", None) else None
+        if tid and tid in tasks:
+            t = tasks[tid]
+            if t["fix_by"] and t["fix_by"] != me and alive(con, t["fix_by"]):
+                raise core.Refuse("%s failed its test and goes back to %s to fix" % (tid, t["fix_by"]))
+            if mod and t["module"] not in (None, "", mod):
+                items, _, _ = offers(con, me)
+                if not any(k == "cross" and x["id"] == tid for k, x in items):
+                    raise core.Refuse("%s belongs to module %s; yours is %s%s" % (
+                        tid, t["module"], mod, "" if setting(con, "cross_module") == "on" else " (cross-module work is off)"))
+        elif not tid:
+            items, _, _ = offers(con, me)
+            if items and items[0][0] != "test":
+                a.id = items[0][1]["id"]
+        orig(con, a, me)
+    return run
+
+
+def patch_after_claim():
+    orig = extra.after_claim
+
+    def after_claim(con, me):
+        orig(con, me)
+        mine = core.active_task(core.all_tasks(con), me)
+        if mine and mine["fix_by"]:
+            with core.tx(con):
+                con.execute("UPDATE tasks SET fix_by=NULL WHERE id=?", (mine["id"],))
+    extra.after_claim = after_claim
+
+
+def parse_ctx(spec):
+    return [s.strip() for s in (spec or "").split(",") if s.strip()]
+
+
+def wrap_add(orig):
+    def run(con, a, me):
+        mod = (a.module or "").strip() or None
+        if mod is None and me not in (None, "owner"):
+            mod = agent_module(con, me)  # an agent's own proposals stay in its module
+        if mod:
+            row = con.execute("SELECT paths FROM modules WHERE name=?", (mod,)).fetchone()
+            if not row:
+                raise core.Refuse("there is no module %s (board module list)" % mod)
+            paths = [core.norm_path(p) for p in core.jl(row["paths"])]
+            files = [core.norm_path(f) for f in (a.files or "").split(",") if f.strip()]
+            outside = [f for f in files if paths and not any(f == p or f.startswith(p + "/") for p in paths)]
+            if outside:
+                raise core.Refuse("files outside module %s (%s): %s" % (mod, ", ".join(paths), ", ".join(outside)))
+        orig(con, a, me)
+        row = con.execute("SELECT id FROM tasks WHERE created_by=? ORDER BY n DESC LIMIT 1", (me,)).fetchone()
+        if row:
+            with core.tx(con):
+                con.execute("UPDATE tasks SET module=?, brief=?, ctx=? WHERE id=?",
+                            (mod, (a.brief or "")[:2000], json.dumps(parse_ctx(a.ctx)), row["id"]))
+    return run
+
+
+def cmd_module(con, a, me):
+    act = a.action
+    if act == "list":
+        has = {}
+        for r in con.execute("SELECT agent, module FROM agent_modules ORDER BY agent"):
+            has.setdefault(r["module"], []).append(r["agent"])
+        rows = con.execute("SELECT name, paths FROM modules ORDER BY name").fetchall()
+        for r in rows:
+            n = con.execute("SELECT COUNT(*) FROM tasks WHERE module=? AND status != 'done'", (r["name"],)).fetchone()[0]
+            print("%s  paths %s  agents %s  open tasks %d" % (r["name"], ",".join(core.jl(r["paths"])) or "-",
+                                                             ",".join(has.get(r["name"], [])) or "-", n))
+        if not rows:
+            print("No modules yet. board module add NAME --paths dir1/,dir2/ --as owner")
+        print("cross-module work: %s" % setting(con, "cross_module", "off"))
+        return
+    require_owner(me, "board module %s" % act)
+    first, second = (a.first or "").strip(), (a.second or "").strip()
+    with core.tx(con):
+        if act == "add":
+            if not first:
+                raise core.Refuse("usage: board module add NAME --paths dir1/,dir2/")
+            paths = [core.norm_path(p) for p in (a.paths or "").split(",") if p.strip()]
+            con.execute("INSERT OR REPLACE INTO modules(name, paths, created) VALUES(?,?,?)", (first, json.dumps(paths), time.time()))
+            print("module %s: %s" % (first, ", ".join(paths) or "no path limit"))
+        elif act == "assign":
+            agent = core.norm_id(first)
+            if not agent or not con.execute("SELECT 1 FROM modules WHERE name=?", (second,)).fetchone():
+                raise core.Refuse("usage: board module assign AGENT MODULE (the module must exist)")
+            con.execute("INSERT OR REPLACE INTO agent_modules(agent, module) VALUES(?,?)", (agent, second))
+            print("%s works in module %s" % (agent, second))
+        elif act == "unassign":
+            con.execute("DELETE FROM agent_modules WHERE agent=?", (core.norm_id(first),))
+            print("%s has no module now" % core.norm_id(first))
+        elif act == "remove":
+            if con.execute("SELECT 1 FROM tasks WHERE module=? AND status != 'done'", (first,)).fetchone():
+                raise core.Refuse("module %s still has open tasks" % first)
+            con.execute("DELETE FROM modules WHERE name=?", (first,))
+            con.execute("DELETE FROM agent_modules WHERE module=?", (first,))
+            print("module %s removed" % first)
+
+
+def cmd_setting(con, a, me):
+    if not a.value:
+        print("%s = %s" % (a.key, setting(con, a.key, "off")))
+        return
+    require_owner(me, "board setting")
+    if a.key != "cross_module" or a.value not in ("on", "off"):
+        raise core.Refuse("the only setting is: cross_module on|off")
+    with core.tx(con):
+        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (a.key, a.value))
+    print("cross_module = %s" % a.value)
+
+
+# ============================================================== step 3: task briefs
+
+def extract(spec, cap=1200):
+    """Part of a project file named by 'path', 'path#Heading' or 'path:10-40'. Secret-looking files are never shown."""
+    spec = spec.strip()
+    m = re.match(r"^(.+?):(\d+)-(\d+)$", spec)
+    head = None
+    if m:
+        path, lo, hi = m.group(1), int(m.group(2)), int(m.group(3))
+    elif "#" in spec:
+        path, head = spec.split("#", 1)
+    else:
+        path = spec
+    p = core.norm_path(path)
+    root = os.path.normpath(core.ROOT)
+    full = os.path.normpath(os.path.join(root, p))
+    if not full.startswith(root + os.sep) or extra.sensitive(p):
+        return "(not shown: %s)" % spec
+    text, _ = extra.read_text(full)
+    if text is None:
+        return "(cannot read %s)" % p
+    lines = text.split("\n")
+    if m:
+        sel = lines[max(lo - 1, 0):hi]
+    elif head:
+        want = head.strip().lower()
+        start = next((i for i, l in enumerate(lines) if l.startswith("#") and l.lstrip("# ").strip().lower().startswith(want)), None)
+        if start is None:
+            return "(heading '%s' not found in %s)" % (head.strip(), p)
+        level = len(lines[start]) - len(lines[start].lstrip("#"))
+        end = len(lines)
+        for j in range(start + 1, len(lines)):
+            if lines[j].startswith("#") and len(lines[j]) - len(lines[j].lstrip("#")) <= level:
+                end = j
+                break
+        sel = lines[start:end]
+    else:
+        sel = lines[:40]
+    out = "\n".join(sel).strip()
+    return out[:cap] + (" ..." if len(out) > cap else "")
+
+
+def cmd_brief(con, a, me):
+    tasks = core.all_tasks(con)
+    if a.id:
+        t = core.need_task(tasks, a.id)
+    else:
+        t = core.active_task(tasks, me) if me else None
+        if not t:
+            raise core.Refuse("you have no task: board brief T3")
+    out = ['BRIEF %s "%s"%s' % (t["id"], t["title"], ("  module %s" % t["module"]) if t["module"] else "")]
+    goal = (t["brief"] or t["note"] or "").strip()
+    if goal:
+        out.append("goal: " + trunc(goal, 700))
+    if core.jl(t["files"]):
+        out.append("files: " + ", ".join(core.jl(t["files"])))
+    for d in core.jl(t["needs"]):
+        x = tasks.get(d)
+        if not x:
+            continue
+        if x["status"] == "done":
+            fl = core.jl(x["changed"]) or core.jl(x["files"])
+            out.append("needs %s: done by %s%s%s" % (d, x["owner"] or "?", ("; " + trunc(x["result"], 160)) if x["result"] else "",
+                                                     ("; files " + ", ".join(fl[:4])) if fl else ""))
+        else:
+            out.append("needs %s: %s" % (d, core.state_of(x, tasks).lower()))
+    for r in con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (t["id"],)):
+        out.append("check %d [%s]%s %s" % (r["n"], "auto" if r["cmd"] else "manual", "" if r["approved"] else " DRAFT", trunc(r["text"], 140)))
+    last = con.execute("SELECT n, file, line, excerpt FROM failures WHERE task=? ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
+    if last:
+        out.append("last failure: check %s at %s%s: %s" % (last["n"] or "?", last["file"] or "?",
+                                                           (":%d" % last["line"]) if last["line"] else "", trunc(last["excerpt"], 200)))
+    for spec in core.jl(t["ctx"]):
+        out.append("--- %s" % spec)
+        out.append(extract(spec))
+    text = "\n".join(out)
+    print(text if len(text) <= 3500 else text[:3500] + "\n... (brief capped at 3500 characters)")
+
+
+def cmd_edit(con, a, me):
+    with core.tx(con):
+        t = core.need_task(core.all_tasks(con), a.id)
+        if t["status"] not in ("todo", "proposed"):
+            raise core.Refuse("%s is already %s; its brief can no longer change" % (t["id"], t["status"]))
+        if me != "owner" and t["created_by"] != me:
+            raise core.Refuse("only the owner or the task's creator edits it")
+        sets, args = [], []
+        if a.brief is not None:
+            sets.append("brief=?")
+            args.append(a.brief[:2000])
+        if a.ctx is not None:
+            sets.append("ctx=?")
+            args.append(json.dumps(parse_ctx(a.ctx)))
+        if a.module is not None:
+            if a.module and not con.execute("SELECT 1 FROM modules WHERE name=?", (a.module,)).fetchone():
+                raise core.Refuse("there is no module %s" % a.module)
+            sets.append("module=?")
+            args.append(a.module or None)
+        if not sets:
+            raise core.Refuse("nothing to change: use --brief, --ctx or --module")
+        con.execute("UPDATE tasks SET %s WHERE id=?" % ",".join(sets), args + [t["id"]])
+    print("Updated %s." % t["id"])
+
+
+# ====================================== step 6: acceptance checks, board-run verification, failure routing
+
+LOC = [
+    re.compile(r'File "([^"]+)", line (\d+)'),              # python traceback
+    re.compile(r"^\s*([\w./\\-]+\.\w+):(\d+)(?::\d+)?"),    # pytest, eslint, gcc ...
+    re.compile(r"([\w./\\-]+\.\w+)\((\d+),\d+\)"),          # tsc
+]
+
+
+def parse_location(text):
+    """The last file:line in the output that points at a real file inside the project."""
+    root = os.path.normpath(core.ROOT)
+    found = (None, None)
+    for ln in text.splitlines():
+        for rx in LOC:
+            for m in rx.finditer(ln):
+                path = m.group(1).replace("\\", "/")
+                full = os.path.normpath(path if os.path.isabs(path) else os.path.join(root, path))
+                if full.startswith(root + os.sep) and os.path.isfile(full):
+                    found = (os.path.relpath(full, root).replace(os.sep, "/"), int(m.group(2)))
+    return found
+
+
+def tail_excerpt(text, cap=300):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return " | ".join(lines[-3:])[-cap:]
+
+
+def cmd_check(con, a, me):
+    tid = core.norm_id(a.task)
+    core.need_task(core.all_tasks(con), tid)
+    if a.action == "list":
+        rows = con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (tid,)).fetchall()
+        if not rows:
+            print("No checks for %s." % tid)
+        for r in rows:
+            print("%d [%s]%s %s%s" % (r["n"], "auto" if r["cmd"] else "manual", "" if r["approved"] else " DRAFT (not approved: never run)",
+                                       r["text"], ("   $ " + r["cmd"]) if r["cmd"] else ""))
+        return
+    if not me:
+        raise core.Refuse("say who you are with --as NAME")
+    if a.action == "add":
+        text = " ".join(a.rest).strip()
+        cmdline = (a.cmd or "").strip()
+        if not text or "\n" in cmdline:
+            raise core.Refuse('usage: board check add T1 "what must be true" [--cmd "pytest -q tests/test_x.py"]')
+        with core.tx(con):
+            n = con.execute("SELECT COALESCE(MAX(n),0)+1 FROM checks WHERE task=?", (tid,)).fetchone()[0]
+            ok = 1 if me == "owner" else 0
+            con.execute("INSERT INTO checks(task,n,text,cmd,approved,drafted_by,approved_by) VALUES(?,?,?,?,?,?,?)",
+                        (tid, n, text[:300], cmdline, ok, me, "owner" if ok else None))
+        print("check %d added%s" % (n, "" if ok else " as a DRAFT: it runs only after the owner approves it "
+                                                    "(board check approve %s %d --as owner)" % (tid, n)))
+    elif a.action == "approve":
+        require_owner(me, "approving a check")
+        nums = [int(x) for x in a.rest if x.isdigit()]
+        if not nums:
+            raise core.Refuse("usage: board check approve T1 1 2 --as owner")
+        with core.tx(con):
+            for n in nums:
+                con.execute("UPDATE checks SET approved=1, approved_by=? WHERE task=? AND n=?", (me, tid, n))
+        print("approved checks %s of %s" % (",".join(map(str, nums)), tid))
+    elif a.action == "remove":
+        nums = [int(x) for x in a.rest if x.isdigit()]
+        with core.tx(con):
+            for n in nums:
+                r = con.execute("SELECT approved, drafted_by FROM checks WHERE task=? AND n=?", (tid, n)).fetchone()
+                if r and me != "owner" and (r["approved"] or r["drafted_by"] != me):
+                    raise core.Refuse("only the owner removes an approved check or someone else's")
+                con.execute("DELETE FROM checks WHERE task=? AND n=?", (tid, n))
+        print("removed checks %s of %s" % (",".join(map(str, nums)), tid))
+
+
+def cmd_verify(con, a, me):
+    """Runs the owner-approved automatic checks of a task being tested. Only approved commands ever run."""
+    tid = core.norm_id(a.id)
+    t = core.need_task(core.all_tasks(con), tid)
+    if not (me == "owner" or (t["status"] in ("testing", "passed") and t["reviewer"] == me)):
+        raise core.Refuse("only the tester of %s (or the owner) runs its checks" % tid)
+    rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (tid,)).fetchall()
+    if not rows:
+        print("No approved automatic checks for %s." % tid)
+        return
+    limit = a.timeout or float(os.environ.get("BOARD_CHECK_TIMEOUT", "120"))
+    failed = 0
+    for r in rows:
+        t0 = time.time()
+        try:
+            p = subprocess.run(shlex.split(r["cmd"]), cwd=core.ROOT, capture_output=True, text=True, timeout=limit,
+                               env=dict(os.environ, CI="1"))
+            rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out = 124, "timed out after %d s" % limit
+        except FileNotFoundError:
+            rc, out = 127, "command not found: %s" % shlex.split(r["cmd"])[0]
+        except (OSError, ValueError) as e:
+            rc, out = 126, str(e)
+        secs = time.time() - t0
+        file, line = parse_location(out) if rc else (None, None)
+        excerpt = tail_excerpt(out) if rc else ""
+        with core.tx(con):
+            con.execute("INSERT INTO check_runs(task,n,ts,rc,secs,excerpt,file,line,by_agent) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (tid, r["n"], time.time(), rc, secs, excerpt, file, line, me))
+        if rc:
+            failed += 1
+            print("check %d FAIL (exit %d, %.1fs)%s %s" % (r["n"], rc, secs, (" at %s%s" % (file, (":%d" % line) if line else "")) if file else "", excerpt))
+        else:
+            print("check %d PASS (%.1fs)" % (r["n"], secs))
+    print("%d of %d automatic checks failed" % (failed, len(rows)) if failed else "all automatic checks passed")
+
+
+def wrap_test(orig):
+    def run(con, a, me):
+        orig(con, a, me)
+        t = core.active_task(core.all_tasks(con), me)
+        if not t or t["status"] != "testing":
+            return
+        goal = (t["brief"] or t["note"] or "").strip()
+        if goal:
+            print("  Goal: " + trunc(goal, 200))
+        rows = con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (t["id"],)).fetchall()
+        ok = [r for r in rows if r["approved"]]
+        if ok:
+            print("  Checks:")
+            for r in ok:
+                print("    %d [%s] %s" % (r["n"], "auto" if r["cmd"] else "manual", trunc(r["text"], 120)))
+            if any(r["cmd"] for r in ok):
+                print("  Run the auto checks: board verify %s" % t["id"])
+            manual = [str(r["n"]) for r in ok if not r["cmd"]]
+            if manual:
+                print("  Check %s yourself, then: board pass %s --attest %s" % (",".join(manual), t["id"], ",".join(manual)))
+        if len(rows) - len(ok):
+            print("  (%d draft check%s not approved: ignored)" % (len(rows) - len(ok), "" if len(rows) - len(ok) == 1 else "s"))
+    return run
+
+
+def wrap_pass(orig):
+    def run(con, a, me):
+        tid = core.norm_id(a.id)
+        t = core.all_tasks(con).get(tid)
+        if t and t["status"] == "testing" and t["reviewer"] == me:
+            rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 ORDER BY n", (tid,)).fetchall()
+            bad = []
+            for r in rows:
+                if r["cmd"]:
+                    last = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? ORDER BY id DESC LIMIT 1",
+                                       (tid, r["n"], t["stage_at"] or 0)).fetchone()
+                    if not last or last["rc"] != 0:
+                        bad.append(str(r["n"]))
+            if bad:
+                raise core.Refuse("checks %s have not passed in a board run: board verify %s" % (",".join(bad), tid))
+            manual = {str(r["n"]) for r in rows if not r["cmd"]}
+            have = {x.strip() for x in (getattr(a, "attest", "") or "").split(",") if x.strip()}
+            if manual - have:
+                miss = ",".join(sorted(manual - have, key=int))
+                raise core.Refuse("manual checks %s need your attestation: board pass %s --attest %s" % (miss, tid, miss))
+        orig(con, a, me)
+    return run
+
+
+def wrap_fail(orig):
+    def run(con, a, me):
+        tid = core.norm_id(a.id)
+        t = core.all_tasks(con).get(tid)
+        testing = bool(t) and t["status"] == "testing" and t["reviewer"] == me
+        n = int(getattr(a, "check", 0) or 0)
+        file = line = None
+        excerpt = (getattr(a, "excerpt", "") or "")[:300]
+        at = (getattr(a, "at", "") or "").strip()
+        if at:
+            f, _, ln = at.rpartition(":")
+            file, line = (f, int(ln)) if ln.isdigit() and f else (at, None)
+        q = "SELECT * FROM check_runs WHERE task=? AND rc != 0 " + ("AND n=? " if n else "") + "ORDER BY id DESC LIMIT 1"
+        last = con.execute(q, (tid, n) if n else (tid,)).fetchone()
+        if last:
+            n, file, line = n or last["n"], file or last["file"], line or last["line"]
+            excerpt = excerpt or last["excerpt"] or ""
+        if n or file or excerpt:
+            parts = ["check %d failed" % n] if n else ["failed"]
+            if file:
+                parts.append("at %s%s" % (file, (":%d" % line) if line else ""))
+            reason = " ".join(parts) + ((": " + excerpt) if excerpt else "")
+            if getattr(a, "reason", ""):
+                reason += " | " + a.reason
+            a.reason = reason[:420]
+            with core.tx(con):
+                con.execute("INSERT INTO failures(task,n,file,line,excerpt,by_agent,ts) VALUES(?,?,?,?,?,?,?)",
+                            (tid, n or None, file, line, excerpt, me, time.time()))
+        author, before = (t["owner"] if t else None), (t["fix_by"] if t else None)
+        if testing and author:  # set before the chain runs, so the tester is not offered the module it just failed
+            with core.tx(con):
+                con.execute("UPDATE tasks SET fix_by=? WHERE id=?", (author, tid))
+        try:
+            orig(con, a, me)
+        except core.Refuse:
+            if testing and author:
+                with core.tx(con):
+                    con.execute("UPDATE tasks SET fix_by=? WHERE id=?", (before, tid))
+            raise
+    return run
+
+
+# ------------------------------------------------------------ patches and registration
+
+def patch_pings():
+    orig = core.collect_pings
+
+    def collect_pings(con, me):
+        return sorted(orig(con, me), key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
+    core.collect_pings = collect_pings
+
+
+def patch_events():
+    orig = core.event_core
+
+    def event_core(ev, tasks):
+        if ev["kind"] == "auth_flag":
+            d = json.loads(ev["detail"] or "{}")
+            return "SECURITY: %s failed ID checks from OS user %s within %s min. Review: board admin failures" % (
+                d.get("count"), d.get("os_user"), d.get("window_min"))
+        return orig(ev, tasks)
+    core.event_core = event_core
+
+
+def patch_state():
+    orig = core.dump_state
+
+    def dump_state(con):
+        d = orig(con)
+        d.pop("sig", None)
+        d["sig"] = _sign(d)
+        return d
+    core.dump_state = dump_state
+
+
+def register(sub, cmd):
+    ORIG["render_status"] = core.render_status
+    if COMPACT:
+        core.render_status = render_status_compact
+    core.AGENT_CMDS.update({"verify", "edit"})
+    extra.chain = chain
+    patch_after_claim()
+    patch_pings()
+    patch_events()
+    patch_state()
+    orig_export = extra.export_dashboard
+
+    def export_dashboard(con):
+        orig_export(con)
+        export_backup(con)
+    extra.export_dashboard = export_dashboard
+
+    cmd("whoami", identity.cmd_whoami, "who the board thinks you are")
+    sp = cmd("admin", identity.cmd_admin, "owner tools, root only: identities, failed ID checks, reset")
+    sp.add_argument("action", choices=["init", "enroll", "regen", "list", "failures", "reset-board"])
+    sp.add_argument("name", nargs="?", default="")
+    sp.add_argument("--agents", default="", help="OSUSER:NAME pairs, e.g. agent1:A1,agent2:A2")
+    sp.add_argument("--user", default="")
+    sp.add_argument("--file", default="", help="write the ID here instead of the user's home (tests)")
+    sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--since", type=float, default=0, help="minutes")
+    cmd("brief", cmd_brief, "the task on one screen: goal, files, needs, checks, last failure, context").add_argument("id", nargs="?", default="")
+    sp = cmd("edit", cmd_edit, "change the brief, context or module of a task nobody started")
+    sp.add_argument("id")
+    for opt in ("--brief", "--ctx", "--module"):
+        sp.add_argument(opt, default=None)
+    sp = cmd("module", cmd_module, "modules: add, assign, unassign, remove, list")
+    sp.add_argument("action", choices=["add", "assign", "unassign", "remove", "list"])
+    sp.add_argument("first", nargs="?", default="")
+    sp.add_argument("second", nargs="?", default="")
+    sp.add_argument("--paths", default="")
+    sp = cmd("setting", cmd_setting, "board settings (cross_module on|off)")
+    sp.add_argument("key")
+    sp.add_argument("value", nargs="?", default="")
+    sp = cmd("check", cmd_check, "acceptance checks of a task: add, approve, remove, list")
+    sp.add_argument("action", choices=["add", "approve", "remove", "list"])
+    sp.add_argument("task")
+    sp.add_argument("rest", nargs="*")
+    sp.add_argument("--cmd", default="", help="command to run (only runs once the owner approves it)")
+    sp = cmd("verify", cmd_verify, "run the approved automatic checks of the task you are testing")
+    sp.add_argument("id")
+    sp.add_argument("--timeout", type=float, default=0)
+
+    def opt(name, *flags, **kw):
+        s = sub.choices.get(name)
+        if s is not None:
+            s.add_argument(*flags, **kw)
+    opt("add", "--module", default="")
+    opt("add", "--brief", default="")
+    opt("add", "--ctx", default="")
+    opt("status", "--full", action="store_true")
+    opt("pass", "--attest", default="")
+    opt("fail", "--check", type=int, default=0)
+    opt("fail", "--at", default="")
+    opt("fail", "--excerpt", default="")
+    if "fail" in sub.choices:
+        for act in sub.choices["fail"]._actions:
+            if act.dest == "reason":
+                act.required, act.default = False, ""
+    for name, w in (("status", wrap_status), ("claim", wrap_claim), ("add", wrap_add), ("test", wrap_test),
+                    ("pass", wrap_pass), ("fail", wrap_fail)):
+        s = sub.choices.get(name)
+        if s is not None:
+            s.set_defaults(fn=w(s.get_default("fn")))
+    for name, dest in (("claim", "ignore_files"), ("done", "force"), ("release", "force"), ("unlock", "force"), ("test", "force")):
+        s = sub.choices.get(name)
+        if s is not None and any(act.dest == dest for act in s._actions):
+            s.set_defaults(fn=guard_owner_flags(s.get_default("fn"), (dest,)))
