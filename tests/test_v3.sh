@@ -1,0 +1,315 @@
+#!/bin/sh
+# CLI tests for board v3 steps 2 to 6 (identity and owner-only flags, briefs, compact output, modules and offers,
+# acceptance checks and failure routing). Every section uses a throwaway database and project; nothing real is touched.
+#   sh DMAOS-staging/DMAOS/tests/test_v3.sh
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+B="python3 $HERE/../board.py"
+T=/tmp/board-v3-tests
+FAILS=0
+ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -14; FAILS=$((FAILS+1)); fi; }
+no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | head -14; FAILS=$((FAILS+1)); else echo "PASS  $1"; fi; }
+unset BOARD_AGENT BOARD_VERBOSE BOARD_ACCEPT_UNSIGNED BOARD_ENFORCE BOARD_AUTO_NEXT
+fresh() {
+  rm -rf $T; mkdir -p $T/proj/lib $T/out $T/db
+  export BOARD_DB=$T/db/b.db BOARD_OUT=$T/out BOARD_ROOT=$T/proj BOARD_CONTAINER_LOG=$T/log.txt
+  printf 'def a():\n    return 1\n' > $T/proj/lib/a.py
+}
+tamper() { python3 -c "
+import sys; p = sys.argv[1]; s = open(p).read(); assert 'Module A' in s; open(p, 'w').write(s.replace('Module A', 'Hacked A'))" "$1"; }
+
+echo "== step 2: identity and owner-only flags"
+fresh
+$B add "Module A" --files lib/a.py --as owner >/dev/null
+ok "whoami names the label" "$($B whoami --as a1)" "^A1"
+$B claim T1 --as A1 >/dev/null
+ok "release --force is owner-only" "$($B release T1 --force --as A2)" "owner-only"
+ok "done --force is owner-only" "$($B done T1 --force --as A2)" "owner-only"
+$B add "Module B" --files lib/a.py --as owner >/dev/null
+ok "claim --ignore-files is owner-only" "$($B claim T2 --ignore-files --as A2)" "owner-only"
+no "the owner may use --ignore-files" "$($B claim T2 --ignore-files --as owner)" "owner-only"
+no "the owner may use --force" "$($B release T1 --force --as owner)" "owner-only"
+
+echo "== step 2: board admin (enroll, regen, list) with --file"
+out=$($B admin enroll A1 --file $T/ids/a1.id)
+ok "enroll writes the ID to the file" "$out" "ID written to $T/ids/a1.id"
+id1=$(cat $T/ids/a1.id)
+no "enroll never prints the ID" "$out" "$id1"
+ok "the ID file has mode 600" "$(stat -c %a $T/ids/a1.id)" "^600$"
+ok "list shows the identity" "$($B admin list)" "^A1 "
+out=$($B admin regen A1 --file $T/ids/a1.id)
+ok "regen says the old ID stopped working" "$out" "stopped working"
+[ "$id1" != "$(cat $T/ids/a1.id)" ] && r=changed || r=same
+ok "regen wrote a new ID" "$r" "changed"
+ok "list counts the regeneration" "$($B admin list | grep '^A1 ')" " 1$"
+
+echo "== step 2: signed state backup"
+fresh
+$B add "Module A" --files lib/a.py --as owner >/dev/null
+$B status --as owner >/dev/null
+TRUST=$T/db/backup/b.db.state.json
+cp $T/out/state.json $T/good-project.json; cp $TRUST $T/good-trusted.json
+ok "the project copy is signed" "$(cat $T/out/state.json)" '"sig"'
+reset_db() { rm -f $T/db/b.db $T/db/b.db-wal $T/db/b.db-shm; cp $T/good-project.json $T/out/state.json; cp $T/good-trusted.json $TRUST; }
+
+reset_db; tamper $T/out/state.json
+out=$($B status 2>&1)
+ok "project copy tampered: restored from the trusted copy" "$out" "Module A"
+no "project copy tampered: the edit is not restored" "$out" "Hacked"
+
+reset_db; tamper $T/out/state.json; tamper $TRUST
+out=$($B status 2>&1)
+ok "both tampered: restore refused" "$out" "signature does not match"
+ok "both tampered: the board stays empty" "$out" "no tasks yet"
+
+reset_db; rm -f $TRUST
+python3 -c "
+import json, sys; p = sys.argv[1]; d = json.load(open(p)); d.pop('sig'); json.dump(d, open(p, 'w'))" $T/out/state.json
+cp $T/out/state.json $T/unsigned.json
+out=$($B status 2>&1)
+ok "unsigned file: restore refused" "$out" "not signed"
+ok "unsigned file: the board stays empty" "$out" "no tasks yet"
+rm -f $T/db/b.db $T/db/b.db-wal $T/db/b.db-shm $TRUST; cp $T/unsigned.json $T/out/state.json
+ok "unsigned file accepted once with BOARD_ACCEPT_UNSIGNED=1" "$(BOARD_ACCEPT_UNSIGNED=1 $B status 2>&1)" "Module A"
+
+echo "== step 3: task briefs"
+fresh
+mkdir -p $T/proj/docs
+printf '# First\nfirst-body\n# Second\nsecond-body\n## Second detail\ndetail-body\n# Third\nthird-body\n' > $T/proj/docs/notes.md
+printf 'SECRET=1\n' > $T/proj/lib/.env
+$B add "Module A" --files lib/a.py --brief "make a() return 2" --ctx "docs/notes.md#Second" --as owner >/dev/null
+$B add "Uses A" --files lib/b.py --needs T1 --ctx "lib/.env" --as owner >/dev/null
+$B check add T1 "a() returns 2" --as owner >/dev/null
+out=$($B brief T1 --as A1)
+ok "brief shows the goal" "$out" "goal: make a() return 2"
+ok "brief shows the files" "$out" "files: lib/a.py"
+ok "brief shows the checks" "$out" "check 1 \[manual\] a() returns 2"
+ok "brief shows the named section" "$out" "second-body"
+ok "brief keeps the subsections of that section" "$out" "detail-body"
+no "brief leaves out the section before" "$out" "first-body"
+no "brief leaves out the section after" "$out" "third-body"
+out=$($B brief T2 --as A1)
+ok "brief shows what the task needs" "$out" "needs T1"
+ok "a secret-looking context file is not shown" "$out" "not shown: lib/.env"
+no "the secret's content is not printed" "$out" "SECRET"
+ok "edit works before a claim" "$($B edit T1 --brief "make a() return 3" --as owner)" "Updated T1"
+ok "the edited brief is shown" "$($B brief T1 --as A1)" "return 3"
+ok "an agent cannot edit someone else's task" "$($B edit T1 --brief x --as A2)" "only the owner or the task's creator"
+$B claim T1 --as A1 >/dev/null
+ok "edit is refused after the claim" "$($B edit T1 --brief "x" --as owner)" "can no longer change"
+
+echo "== step 4: compact output"
+fresh
+for i in 1 2 3 4; do $B add "Module $i with a fairly long title" --files lib/m$i.py --as owner >/dev/null; done
+$B claim T1 --as A1 >/dev/null
+c=$($B status --as A2 | wc -c); v=$(BOARD_VERBOSE=1 $B status --as A2 | wc -c)
+[ "$c" -lt "$v" ] && r="shorter ($c < $v)" || r="not shorter ($c >= $v)"
+ok "compact status is shorter than BOARD_VERBOSE=1" "$r" "^shorter"
+out=$(BOARD_AGENT=A2 $B prompt)
+no "no --as in hints when BOARD_AGENT is set and --as was not typed" "$out" "--as A2"
+ok "the hints are still there" "$out" "board status"
+ok "hints keep --as when it was typed" "$(BOARD_AGENT=A2 $B prompt --as A2)" "--as A2"
+ok "hints keep --as without BOARD_AGENT" "$($B prompt --as A2)" "--as A2"
+
+echo "== step 5: modules and cross-module offers"
+fresh
+mkdir -p $T/proj/lib/m1 $T/proj/lib/m2
+ok "an agent cannot add a module" "$($B module add M3 --paths lib/m3/ --as A1)" "owner-only"
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module add M2 --paths lib/m2/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+$B module assign A2 M2 --as owner >/dev/null
+ok "module list shows paths and agents" "$($B module list)" "M1  paths lib/m1  agents A1"
+ok "a task with files outside its module is refused" "$($B add "Bad" --module M1 --files lib/m2/x.py --as owner)" "files outside module M1"
+$B add "M2 work" --module M2 --files lib/m2/x.py --as owner >/dev/null
+ok "claiming another module's task is refused" "$($B claim T1 --as A1)" "belongs to module M2"
+ok "the refusal says cross-module work is off" "$($B claim T1 --as A1)" "cross-module work is off"
+ok "own module empty, cross-module off: nothing offered" "$($B status --as A1)" "NOTHING LEFT"
+ok "only the owner changes settings" "$($B setting cross_module on --as A1)" "owner-only"
+$B setting cross_module on --as owner >/dev/null
+out=$($B status --as A1)
+ok "cross-module on: the other module's task is offered" "$out" "start T1"
+ok "the offer is marked with its module" "$out" "\[module M2\]"
+no "a single cross-module offer is never auto-taken" "$out" "CONTINUE"
+ok "T1 is still free" "$($B status)" "T1 READY"
+ok "an offered cross-module task can be claimed explicitly" "$($B claim T1 --as A1)" "Claimed T1"
+
+echo "== step 5: offer list (cap of 5; never blocked, claimed or proposed)"
+fresh
+mkdir -p $T/proj/lib/m1
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+for i in 1 2 3 4 5 6 7; do $B add "Job $i" --module M1 --files lib/m1/f$i.py --as owner >/dev/null; done
+$B add "Blocked job" --module M1 --needs T1 --files lib/m1/g.py --as owner >/dev/null
+$B claim T2 --as A3 >/dev/null
+$B add "Proposed job" --files lib/m1/p.py --as A1 >/dev/null
+ok "an agent's task starts as proposed" "$($B status --full)" "PROPOSED"
+out=$($B status --as A1)
+ok "several options at a check-in: the agent picks" "$out" "NEXT, pick one"
+n=$(printf '%s\n' "$out" | grep -c '^  start T')
+ok "at most 5 offers" "$n" "^5$"
+ok "the rest is counted" "$out" "+1 more"
+no "claimed work is not offered" "$out" "start T2 "
+no "blocked work is not offered" "$out" "start T8 "
+no "proposed work is not offered" "$out" "start T9 "
+$B claim T1 --as A1 >/dev/null
+out=$($B submit T1 --how "x" --result "y" --as A1)
+ok "after submit the board takes the rest of the module itself" "$out" "CONTINUE: you have T3, T4, T5, T6, T7, T8 of module M1"
+
+echo "== step 5: one option is auto-taken, tests first, a failed module goes back to its author"
+fresh
+printf 'def b():\n    return 1\n' > $T/proj/lib/b.py
+$B add "Module A" --files lib/a.py --as owner >/dev/null
+ok "exactly one option: the board takes it" "$($B status --as A1)" "CONTINUE: you are on T1"
+$B add "Module B" --files lib/b.py --as owner >/dev/null
+printf 'def a2():\n    return 2\n' >> $T/proj/lib/a.py
+BOARD_AUTO_NEXT=0 $B submit T1 --how "run lib/a.py" --result "added a2" --as A1 >/dev/null
+ok "tests come before new work" "$($B status --as A2)" "CONTINUE: you are reviewing T1"
+out=$($B fail T1 --reason "a2 is wrong" --as A2)
+no "the tester is not offered the module it failed" "$out" "on T1"
+ok "a third agent cannot claim it while the author is around" "$($B claim T1 --as A3)" "goes back to A1"
+out=$($B status --as A1)
+ok "the author hears about the failure" "$out" "a2 is wrong"
+ok "the author gets the module back" "$out" "on T1"
+
+echo "== step 6: acceptance checks, run by the board at submit and at test; pass and fail"
+fresh
+printf 'import sys\nraise ValueError("broken here")\n' > $T/proj/lib/bad.py
+$B add "Module A" --files lib/a.py --as owner >/dev/null
+ok "an agent's check is a draft" "$($B check add T1 "makes a file" --cmd "touch $T/ran" --as A1)" "DRAFT"
+ok "only the owner approves a check" "$($B check approve T1 1 --as A1)" "owner-only"
+$B check add T1 "bad.py runs" --cmd "python3 lib/bad.py" --as owner >/dev/null
+$B check add T1 "the code reads well" --as owner >/dev/null
+ok "check list marks drafts, auto and manual" "$($B check list T1)" "1 \[auto\] DRAFT"
+out=$($B claim T1 --as A1)
+ok "claim prints the brief" "$out" "BRIEF T1"
+printf 'def a2():\n    return 2\n' >> $T/proj/lib/a.py
+out=$(BOARD_AUTO_NEXT=0 $B submit T1 --how "run lib/a.py" --result "added a2" --as A1)
+ok "submit is refused while a check fails" "$out" "1 of 1 checks of T1 failed"
+ok "submit shows the failing check and its file:line" "$out" "check 2 FAIL.*at lib/bad.py:2"
+[ -e $T/ran ] && r=ran || r=not-run
+ok "a draft check never runs" "$r" "not-run"
+printf 'print("fine")\n' > $T/proj/lib/bad.py
+ok "submit runs the checks first" "$(BOARD_AUTO_NEXT=0 $B submit T1 --how "run lib/a.py" --result "added a2" --as A1)" "checks: 1 of 1 passed"
+printf 'import sys\nraise ValueError("broken here")\n' > $T/proj/lib/bad.py
+out=$($B test T1 --as A2)
+ok "test lists the approved checks" "$out" "2 \[auto\] bad.py runs"
+ok "test says drafts are ignored" "$out" "1 draft check not approved"
+ok "test runs the checks itself" "$out" "check 2 FAIL"
+ok "test finds file:line" "$out" "at lib/bad.py:2"
+ok "test shows the stored diff" "$out" "+def a2"
+ok "test says how to pass and finish in one step" "$out" "board pass T1 --close --attest 3"
+ok "only the tester (or the owner) runs verify" "$($B verify T1 --as A3)" "only the tester"
+ok "pass is refused after a failed board run" "$($B pass T1 --attest 3 --as A2)" "have not passed in a board run"
+$B fail T1 --as A2 >/dev/null
+out=$($B status --as A1)
+first=$(printf '%s\n' "$out" | sed -n '/^NEWS:/{n;p;q}')
+ok "fail fills in check, file and line by itself" "$first" "check 2 failed at lib/bad.py:2"
+ok "fail fills in the excerpt" "$first" "broken here"
+ok "the failure is first in the author's ping" "$first" "T1"
+ok "the brief shows the last failure" "$($B brief T1 --as A1)" "last failure: check 2 at lib/bad.py:2"
+printf 'print("fine")\n' > $T/proj/lib/bad.py
+$B claim T1 --as A1 >/dev/null 2>&1
+printf '# fixed\n' >> $T/proj/lib/a.py
+BOARD_AUTO_NEXT=0 $B submit T1 --how "run lib/a.py" --result "fixed" --as A1 >/dev/null
+out=$($B test T1 --as A2)
+ok "a clean board run passes" "$out" "check 2 PASS"
+ok "pass needs the manual check attested" "$($B pass T1 --close --as A2)" "manual checks 3 need your attestation"
+out=$($B pass T1 --attest 3 --close --as A2)
+ok "pass --close passes and finishes in one step" "$out" "DONE T1"
+ok "the task is done" "$($B status)" "all done"
+
+echo "== cheaper flow: one review per module, board wait"
+fresh
+mkdir -p $T/proj/lib/m1 $T/proj/lib/m2
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module add M2 --paths lib/m2/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+$B module assign A2 M2 --as owner >/dev/null
+$B add "M1 part one" --module M1 --files lib/m1/f1.py --as owner >/dev/null
+$B add "M1 part two" --module M1 --needs T1 --files lib/m1/f2.py --as owner >/dev/null
+$B add "M2 only part" --module M2 --files lib/m2/g1.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null; printf 'x = 1\n' > $T/proj/lib/m1/f1.py
+out=$($B submit T1 --how "python3 lib/m1/f1.py" --result "f1" --as A1)
+ok "inside a module a submitted task counts for the next one" "$out" "CONTINUE: you are on T2"
+ok "the other agent takes its own module's work" "$($B status --as A2)" "CONTINUE: you are on T3"
+ok "a module is not reviewed while one of its tasks is open" "$($B test M1 --as A3)" "not ready for review yet: still open T2"
+printf 'y = 2\n' > $T/proj/lib/m1/f2.py
+out=$($B submit T2 --how "python3 lib/m1/f2.py" --result "f2" --as A1)
+ok "nothing for the author yet: it is told to wait, not to poll" "$out" "board wait"
+printf 'z = 3\n' > $T/proj/lib/m2/g1.py
+out=$($B submit T3 --how "python3 lib/m2/g1.py" --result "g1" --as A2)
+ok "the complete module goes to review in one piece" "$out" "REVIEWING module M1: T1, T2"
+ok "the review shows every task's diff" "$out" "+y = 2"
+ok "the reviewer is told how to finish" "$out" "CONTINUE: you are reviewing M1"
+out=$($B wait --timeout 5 --as A1)
+ok "board wait hands over the review that became ready" "$out" "REVIEWING module M2: T3"
+ok "only the reviewer passes a module" "$($B pass M1 --as A3)" "nothing of module M1 is under your review"
+ok "a module fail must name its tasks" "$($B fail M1 --reason "x" --as A2)" "name the failing tasks"
+out=$($B fail M1 --tasks T2 --reason "f2 is wrong" --close --as A2)
+ok "only the named task fails" "$out" "FAILED T2"
+ok "the rest of the module passes and is finished" "$out" "DONE T1"
+st=$($B status --full)
+ok "T1 is done" "$st" "T1.*DONE"
+ok "the failed task waits for its author" "$($B claim T2 --as A3)" "goes back to A1"
+ok "an agent with nothing to do waits, then says so" "$($B wait --timeout 2 --as A3)" "Still nothing for you after 2 s"
+out=$($B pass M2 --close --as A1)
+ok "a reviewed module passes and finishes in one command" "$out" "PASSED module M2: T3"
+ok "the author gets its failed task back" "$out" "CONTINUE: you are on T2"
+printf 'y = 3\n' > $T/proj/lib/m1/f2.py
+$B submit T2 --how "python3 lib/m1/f2.py" --result "fixed" --as A1 >/dev/null
+out=$($B wait --timeout 5 --as A2)
+ok "only the resubmitted task is reviewed again" "$out" "REVIEWING module M1: T2,"
+no "the passed task is not reviewed again" "$out" "T1, T2"
+$B pass M1 --close --as A2 >/dev/null
+ok "everything done: board wait ends at once" "$($B wait --timeout 30 --as A1)" "NOTHING LEFT FOR YOU. Tell the owner"
+
+echo "== batch work per module: claim and submit a whole module at once"
+fresh
+mkdir -p $T/proj/lib/m1 $T/proj/lib/m2
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module add M2 --paths lib/m2/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+$B module assign A2 M2 --as owner >/dev/null
+for i in 1 2 3; do $B add "M1 job $i" --module M1 --files lib/m1/f$i.py --brief "write f$i" --as owner >/dev/null; done
+$B add "M2 job" --module M2 --files lib/m2/g.py --as owner >/dev/null
+$B check add T2 "f2 exists" --cmd "test -f lib/m1/f2.py" --as owner >/dev/null
+ok "an agent cannot claim another agent's module" "$($B claim M1 --as A2)" "module M1 is not yours"
+out=$($B claim M1 --as A1)
+ok "claim M1 takes every ready task of the module" "$out" "Claimed T1, T2, T3 of module M1"
+ok "and prints every brief" "$out" "BRIEF T3"
+ok "a second batch claim is refused while the first is open" "$($B claim M1 --as A1)" "already on T1"
+printf 'a = 1\n' > $T/proj/lib/m1/f1.py; printf 'c = 3\n' > $T/proj/lib/m1/f3.py
+out=$($B submit M1 --result "all three" --as A1)
+ok "one failing check stops the whole batch" "$out" "checks of T2 failed, so nothing was submitted"
+ok "nothing was submitted" "$($B status --full)" "T1.*IN PROGRESS"
+printf 'b = 2\n' > $T/proj/lib/m1/f2.py
+out=$($B submit M1 --result "all three" --as A1)
+ok "the batch is submitted once every check passes" "$out" "Submitted T1, T2, T3 (module M1)"
+ok "each task keeps its own diff" "$($B diff T3)" "added.*lib/m1/f3.py"
+out=$($B status --as A2)
+ok "the module still gets one review by another agent" "$out" "REVIEWING module M1: T1, T2, T3"
+ok "the review reruns the task's checks" "$out" "check 1 PASS"
+ok "and shows every task's diff" "$out" "+b = 2"
+ok "the module passes and closes in one command" "$($B pass M1 --close --as A2)" "DONE T1, T2, T3"
+
+echo "== batch work and inactivity: one live agent keeps all its tasks, a silent one loses all"
+fresh
+mkdir -p $T/proj/lib/m1
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+$B add "J1" --module M1 --files lib/m1/j1.py --as owner >/dev/null
+$B add "J2" --module M1 --files lib/m1/j2.py --as owner >/dev/null
+$B claim M1 --as A1 >/dev/null
+for i in 1 2 3 4; do printf 'x = %s\n' $i > $T/proj/lib/m1/j1.py; sleep 1; done
+out=$(BOARD_INACTIVE_MINUTES=0.05 $B status --full --as A2)
+ok "writing one task's files keeps the agent's other task" "$out" "T2.*IN PROGRESS"
+sleep 4
+out=$(BOARD_INACTIVE_MINUTES=0.05 $B status --full --as A2)
+ok "a silent agent loses every task it held" "$out" "T1.*INCOMPLETE"
+ok "including the untouched one" "$out" "T2.*INCOMPLETE"
+
+echo
+echo "FAILED CHECKS: $FAILS"
+rm -rf $T
+[ $FAILS -eq 0 ]

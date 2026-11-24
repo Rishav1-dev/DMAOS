@@ -1,7 +1,7 @@
 #!/bin/sh
 # Feature tests for the board: auto-next, automatic diffs, inactivity takeover, commit guard, sub-agent names,
 # dashboard server. Uses throwaway databases and a throwaway project folder; touches nothing real.
-#   sh context/board/tests/test_features.sh
+#   sh DMAOS-staging/DMAOS/tests/test_features.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"
@@ -60,12 +60,10 @@ ok "T2 is listed INCOMPLETE" "$out" "INCOMPLETE"
 ok "A2 takes the abandoned task before new work" "$out" "Claimed T2"
 ok "takeover instructions are shown" "$out" "TAKEOVER"
 out=$($B submit T2 --as A2 --how "x" --result "finished b")
-ok "submit refused without the takeover comment" "$out" "takeover-note"
-out=$($B takeover-note T2 --as A2)
+ok "submit adds the takeover comment itself" "$out" "TAKEOVER NOTE for T2"
 ok "takeover note written to the file" "$out" "lib/b.py"
 ok "comment sits at the end of the file" "$(tail -n 2 $T/proj/lib/b.py)" "board-takeover: T2 completed by A2 while A1 was away"
-out=$($B submit T2 --as A2 --how "x" --result "finished b")
-ok "submit accepted after the note" "$out" "Submitted"
+ok "submit accepted with the note" "$out" "Submitted"
 
 echo "== sub-agent names and worker prompt"
 out=$($B prompt --as A1.2)

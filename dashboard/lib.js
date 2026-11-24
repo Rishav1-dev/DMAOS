@@ -1,5 +1,5 @@
 /* Agent Board dashboard: shared helpers. MIT License.
-   Pure functions are tested in Node:  node context/board/tests/test_lib.js */
+   Pure functions are tested in Node:  node DMAOS-staging/DMAOS/tests/test_lib.js */
 (function (root) {
   'use strict';
 

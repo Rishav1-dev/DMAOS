@@ -1,4 +1,4 @@
-// Tests for the dashboard's pure functions.   node context/board/tests/test_lib.js
+// Tests for the dashboard's pure functions.   node DMAOS-staging/DMAOS/tests/test_lib.js
 const assert = require('assert');
 const L = require('../dashboard/lib.js');
 let n = 0;

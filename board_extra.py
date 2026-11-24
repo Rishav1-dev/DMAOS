@@ -158,9 +158,16 @@ def sweep(con, me):
     tasks = core.all_tasks(con)
     seen = core.seen_map(con)
     opened = []
+    # An agent holding several tasks (batch work per module) is alive if ANY of them shows activity: it may write one
+    # task's files for a long time before touching the next. A silent agent still loses all of them after the limit.
+    alive_at = {}
+    for t in tasks.values():
+        if t["status"] == "claimed" and t["owner"]:
+            alive_at[t["owner"]] = max(alive_at.get(t["owner"], 0), task_activity(t, seen)[0])
     for t in list(tasks.values()):
         if t["status"] == "claimed" and t["owner"] and t["owner"] not in ("owner", me):
             activity, files = task_activity(t, seen)
+            activity = max(activity, alive_at.get(t["owner"], 0))
             if now - activity <= limit:
                 continue
             started = t["claimed_at"] or 0
@@ -254,6 +261,13 @@ def require_takeover(t, me):
                           % (t["id"], prev, ", ".join(missing), t["id"], me))
 
 
+def auto_takeover(con, t, me):
+    """At submit the board writes the takeover comment itself (it used to refuse and ask for board takeover-note)."""
+    prev = t["prev_owner"]
+    if prev and prev != me and any(not marker_re(t["id"], me, prev).search(text[-1500:]) for _, text in takeover_files(t)):
+        cmd_takeover_note(con, argparse.Namespace(id=t["id"]), me)
+
+
 def clear_takeover(con, tid):
     con.execute("UPDATE tasks SET prev_owner=NULL, partial='[]', incomplete_at=NULL WHERE id=?", (tid,))
 
@@ -302,7 +316,7 @@ def print_takeover(t, me):
     print("  TAKEOVER: %s was left unfinished by %s (inactive)." % (t["id"], prev))
     print("    Partly written files: %s" % (", ".join(partial) or "(none found)"))
     print("    Read them first and finish the work; do not start over.")
-    print("    Before you submit, run: board takeover-note %s --as %s   (adds the required end-of-file comment)" % (t["id"], me))
+    print("    When you submit, the board adds the required end-of-file comment to those files itself.")
 
 
 # --------------------------------------------------------- snapshots, diffs
@@ -325,7 +339,8 @@ def snapshot_task(con, t):
 
 def undeclared_since(since, tracked, limit=40):
     cfg = config()
-    skip = [core.norm_path(x) for x in list(DEFAULT_IGNORE) + cfg.get("ignore", []) + cfg.get("always_allow", [])]
+    own = os.path.relpath(core.HERE, core.ROOT).replace(os.sep, "/")  # wherever the board itself lives
+    skip = [core.norm_path(x) for x in list(DEFAULT_IGNORE) + [own] + cfg.get("ignore", []) + cfg.get("always_allow", [])]
     out = []
     for dp, dn, fn in os.walk(core.ROOT):
         dn[:] = [d for d in dn if d not in core.SKIP_DIRS and not d.startswith(".venv") and d != "venv"]
@@ -482,7 +497,8 @@ def wrap_finish(kind):
             fresh = bool(t) and t["status"] == "claimed" and (t["owner"] == me or getattr(a, "force", False))
             closing = bool(t) and t["status"] == "passed"
             if fresh and (kind == "submit" or getattr(a, "no_review", False)):
-                require_takeover(t, me)
+                auto_takeover(con, t, me)
+                require_takeover(t, me)  # still enforced: fails only if a file could not take the comment
                 changed = capture_diffs(con, t, kind)
                 if not (getattr(a, "changed", "") or "").strip():
                     a.changed = ",".join(changed)
@@ -529,11 +545,13 @@ Use the board command for everything below, always with --as {name}.
    (work without code: board done TASK --as {name} --no-review). The board records the diff itself.
 4. Do not stop and do not ask the human what to do next. The board prints your next task (CONTINUE).
    Stop only when it prints NOTHING LEFT FOR YOU, then report one line to the human.
-5. If the board hands you a task another agent left unfinished, read its partly written files first, finish them,
-   and run board takeover-note TASK --as {name} before you submit.
-6. To test another agent's module: board test, run only its checks, then board pass (and push as the board says)
-   or board fail --reason "...".
+5. If the board hands you a task another agent left unfinished, read its partly written files first and finish
+   them. At submit the board adds the takeover comment to those files itself.
+6. To review another agent's work: board test (a whole module at once: board test M1). It runs the checks and
+   shows the diff; then board pass ID --close (or: board pass M1 --close), or board fail ID --reason "..."
+   (in a module: board fail M1 --tasks T3 --reason "..."; the rest passes).
 7. Never commit without the git lock and a passed module. Never use --no-verify or force-push.
+8. When the board says to wait: board wait --as {name} (it blocks until there is something; do not sleep-poll).
 """
 
 

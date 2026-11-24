@@ -10,6 +10,8 @@ Parts:
   step 6  acceptance checks, `board verify`, failure routing
 """
 import argparse
+import contextlib
+import io
 import hashlib
 import hmac
 import json
@@ -353,6 +355,8 @@ def offers(con, me):
 
 def fmt_offer(kind, t):
     title = trunc(t["title"], 40)
+    if kind == "test" and t["module"]:
+        return "review module %s (written by %s): board test %s" % (t["module"], t["owner"], t["module"])
     if kind == "test":
         return 'test %s "%s" by %s' % (t["id"], title, t["owner"])
     if kind == "takeover":
@@ -362,34 +366,58 @@ def fmt_offer(kind, t):
 
 
 def take(con, me, kind, t):
-    if kind == "test":
+    if kind == "test" and t["module"]:
+        module_test(con, me, t["module"])
+    elif kind == "test":
         core.cmd_test(con, argparse.Namespace(id=t["id"], force=False), me)
+        review_sheet(con, me, [t["id"]], None)
+    elif kind == "start" and t["module"] and t["module"] == agent_module(con, me):
+        batch_claim(con, me, t["module"])
     else:
         core.cmd_claim(con, argparse.Namespace(id=t["id"], ignore_files=False), me)
         extra.after_claim(con, me)
+        show_brief(con, me, t["id"])
 
 
-def next_step(con, me, show_none=True):
-    """One option: the board takes it. Several: the agent picks. Nothing: say so once."""
+def next_step(con, me, show_none=True, best=True):
+    """The board takes the best option itself (never cross-module work) and lists the rest. Nothing: say so once."""
     items, total, tasks = offers(con, me)
     if not me or me == "owner" or core.active_task(tasks, me):
         return
     if not items:
-        if show_none:
+        if show_none and any(x["status"] not in ("done", "proposed") for x in tasks.values()):
+            print("NOTHING LEFT FOR YOU right now; other work is still open. Wait for it without polling: board wait")
+        elif show_none:
             print("NOTHING LEFT FOR YOU. Tell the owner one line only (for example: 'T1 done, nothing else is free') and stop.")
         return
-    if len(items) == 1 and extra.AUTO_NEXT:
-        kind, t = items[0]
+    # After finishing something the board takes the best option itself; a plain status check-in only takes the one
+    # option there is (several: the agent picks). Cross-module work is never taken automatically.
+    pick = next((it for it in items if it[0] != "cross"), None) if (best or len(items) == 1) else None
+    if pick and extra.AUTO_NEXT:
+        kind, t = pick
+        rest = [x for k, x in items if x["id"] != t["id"]]
         try:
             take(con, me, kind, t)
         except core.Refuse as e:
             print("(could not take %s: %s)" % (t["id"], e))
             return
         if kind == "test":
-            print("CONTINUE: you are testing %s. Do not ask the owner. Run the checks, then board pass or board fail." % t["id"])
+            what = t["module"] or t["id"]
+            print("CONTINUE: you are reviewing %s. Do not ask the owner. Read the checks and changes above, then "
+                  "board pass %s --close  or  board fail %s%s --reason \"...\"" % (
+                      what, what, what, " --tasks T.." if t["module"] else ""))
+        elif len(mine_claimed(con, me)) > 1:
+            ids = mine_claimed(con, me)
+            print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, run each check, then submit "
+                  "them together: board submit %s --result \"one line\"" % (", ".join(ids), t["module"], t["module"]))
         else:
             print("CONTINUE: you are on %s. Do not ask the owner. Work it, then board submit it. When you stop, tell "
                   "the owner one line only, for example: 'T1 done'." % t["id"])
+        now_tasks = core.all_tasks(con)
+        rest = [x for x in rest if now_tasks[x["id"]]["status"] == "todo"]
+        if rest:
+            print("Also open (the board gives you the next one when you finish): %s%s" % (
+                ", ".join(x["id"] for x in rest), (" +%d more" % (total - len(items))) if total > len(items) else ""))
         return
     print("NEXT, pick one (no need to ask the owner):")
     for kind, t in items:
@@ -408,13 +436,19 @@ def wrap_status(orig):
     def run(con, a, me):
         FULL_STATUS[0] = bool(getattr(a, "full", False))
         orig(con, a, me)
-        next_step(con, me)
+        next_step(con, me, best=False)
     return run
 
 
 def wrap_claim(orig):
     def run(con, a, me):
         tasks = core.all_tasks(con)
+        raw = getattr(a, "id", None)
+        if raw and core.norm_id(raw) not in tasks and resolve_module(con, raw):
+            mod = resolve_module(con, raw)
+            if agent_module(con, me) not in (None, mod) and me != "owner":
+                raise core.Refuse("module %s is not yours (yours is %s)" % (mod, agent_module(con, me)))
+            return batch_claim(con, me, mod)
         mod = agent_module(con, me)
         tid = core.norm_id(a.id) if getattr(a, "id", None) else None
         if tid and tid in tasks:
@@ -431,6 +465,9 @@ def wrap_claim(orig):
             if items and items[0][0] != "test":
                 a.id = items[0][1]["id"]
         orig(con, a, me)
+        mine = core.active_task(core.all_tasks(con), me)
+        if mine and mine["status"] == "claimed":
+            show_brief(con, me, mine["id"])
     return run
 
 
@@ -528,7 +565,7 @@ def cmd_setting(con, a, me):
 
 # ============================================================== step 3: task briefs
 
-def extract(spec, cap=1200):
+def extract(spec, cap=2600):  # (brief limit raised 2026-11-24)
     """Part of a project file named by 'path', 'path#Heading' or 'path:10-40'. Secret-looking files are never shown."""
     spec = spec.strip()
     m = re.match(r"^(.+?):(\d+)-(\d+)$", spec)
@@ -602,7 +639,7 @@ def cmd_brief(con, a, me):
         out.append("--- %s" % spec)
         out.append(extract(spec))
     text = "\n".join(out)
-    print(text if len(text) <= 3500 else text[:3500] + "\n... (brief capped at 3500 characters)")
+    print(text if len(text) <= 5000 else text[:5000] + "\n... (brief capped at 5000 characters)")
 
 
 def cmd_edit(con, a, me):
@@ -673,7 +710,7 @@ def cmd_check(con, a, me):
         raise core.Refuse("say who you are with --as NAME")
     if a.action == "add":
         text = " ".join(a.rest).strip()
-        cmdline = (a.cmd or "").strip()
+        cmdline = (a.check_cmd or "").strip()
         if not text or "\n" in cmdline:
             raise core.Refuse('usage: board check add T1 "what must be true" [--cmd "pytest -q tests/test_x.py"]')
         with core.tx(con):
@@ -709,12 +746,20 @@ def cmd_verify(con, a, me):
     t = core.need_task(core.all_tasks(con), tid)
     if not (me == "owner" or (t["status"] in ("testing", "passed") and t["reviewer"] == me)):
         raise core.Refuse("only the tester of %s (or the owner) runs its checks" % tid)
-    rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (tid,)).fetchall()
-    if not rows:
+    failed, total, lines = run_checks(con, tid, me, a.timeout)
+    if not total:
         print("No approved automatic checks for %s." % tid)
         return
-    limit = a.timeout or float(os.environ.get("BOARD_CHECK_TIMEOUT", "120"))
-    failed = 0
+    for line in lines:
+        print(line)
+    print("%d of %d automatic checks failed" % (failed, total) if failed else "all automatic checks passed")
+
+
+def run_checks(con, tid, me, timeout=0):
+    """Run the owner-approved automatic checks of a task; every run is recorded. -> (failed, total, lines)."""
+    rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (tid,)).fetchall()
+    limit = timeout or float(os.environ.get("BOARD_CHECK_TIMEOUT", "120"))
+    failed, lines = 0, []
     for r in rows:
         t0 = time.time()
         try:
@@ -735,65 +780,61 @@ def cmd_verify(con, a, me):
                         (tid, r["n"], time.time(), rc, secs, excerpt, file, line, me))
         if rc:
             failed += 1
-            print("check %d FAIL (exit %d, %.1fs)%s %s" % (r["n"], rc, secs, (" at %s%s" % (file, (":%d" % line) if line else "")) if file else "", excerpt))
+            lines.append("check %d FAIL (exit %d, %.1fs)%s %s" % (
+                r["n"], rc, secs, (" at %s%s" % (file, (":%d" % line) if line else "")) if file else "", excerpt))
         else:
-            print("check %d PASS (%.1fs)" % (r["n"], secs))
-    print("%d of %d automatic checks failed" % (failed, len(rows)) if failed else "all automatic checks passed")
+            lines.append("check %d PASS (%.1fs)" % (r["n"], secs))
+    return failed, len(rows), lines
 
 
 def wrap_test(orig):
     def run(con, a, me):
+        tasks = core.all_tasks(con)
+        raw = getattr(a, "id", None)
+        tid = core.norm_id(raw) if raw else None
+        mod = None
+        if tid and tid not in tasks:
+            mod = resolve_module(con, raw)
+            if not mod:
+                core.need_task(tasks, raw)
+        elif tid:
+            mod = tasks[tid]["module"] if tasks[tid]["status"] == "review" else None
+        else:
+            waiting = core.waiting_reviews(tasks, me)
+            mod = waiting[0]["module"] if waiting else None
+        if mod:
+            module_test(con, me, mod)
+            return
         orig(con, a, me)
         t = core.active_task(core.all_tasks(con), me)
-        if not t or t["status"] != "testing":
-            return
-        goal = (t["brief"] or t["note"] or "").strip()
-        if goal:
-            print("  Goal: " + trunc(goal, 200))
-        rows = con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (t["id"],)).fetchall()
-        ok = [r for r in rows if r["approved"]]
-        if ok:
-            print("  Checks:")
-            for r in ok:
-                print("    %d [%s] %s" % (r["n"], "auto" if r["cmd"] else "manual", trunc(r["text"], 120)))
-            if any(r["cmd"] for r in ok):
-                print("  Run the auto checks: board verify %s" % t["id"])
-            manual = [str(r["n"]) for r in ok if not r["cmd"]]
-            if manual:
-                print("  Check %s yourself, then: board pass %s --attest %s" % (",".join(manual), t["id"], ",".join(manual)))
-        if len(rows) - len(ok):
-            print("  (%d draft check%s not approved: ignored)" % (len(rows) - len(ok), "" if len(rows) - len(ok) == 1 else "s"))
+        if t and t["status"] == "testing":
+            review_sheet(con, me, [t["id"]], None)
     return run
 
 
 def wrap_pass(orig):
     def run(con, a, me):
-        tid = core.norm_id(a.id)
-        t = core.all_tasks(con).get(tid)
-        if t and t["status"] == "testing" and t["reviewer"] == me:
-            rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 ORDER BY n", (tid,)).fetchall()
-            bad = []
-            for r in rows:
-                if r["cmd"]:
-                    last = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? ORDER BY id DESC LIMIT 1",
-                                       (tid, r["n"], t["stage_at"] or 0)).fetchone()
-                    if not last or last["rc"] != 0:
-                        bad.append(str(r["n"]))
-            if bad:
-                raise core.Refuse("checks %s have not passed in a board run: board verify %s" % (",".join(bad), tid))
-            manual = {str(r["n"]) for r in rows if not r["cmd"]}
-            have = {x.strip() for x in (getattr(a, "attest", "") or "").split(",") if x.strip()}
-            if manual - have:
-                miss = ",".join(sorted(manual - have, key=int))
-                raise core.Refuse("manual checks %s need your attestation: board pass %s --attest %s" % (miss, tid, miss))
-        orig(con, a, me)
+        tasks = core.all_tasks(con)
+        ids, mod = targets(con, tasks, a.id, me)
+        close = bool(getattr(a, "close", False))
+        if mod is None and not close:  # one task, the original way (push instructions follow)
+            t = tasks.get(ids[0])
+            if t and t["status"] == "testing" and t["reviewer"] == me:
+                probs = pass_problems(con, t, attest_for(getattr(a, "attest", ""), ids)[ids[0]], True)
+                if probs:
+                    raise core.Refuse(probs[0])
+            orig(con, a, me)
+            return
+        pass_many(con, a, me, ids, mod, close)
     return run
 
 
-def wrap_fail(orig):
+def wrap_fail(orig, modules=True):
     def run(con, a, me):
         tid = core.norm_id(a.id)
         t = core.all_tasks(con).get(tid)
+        if modules and not t and resolve_module(con, a.id):
+            return fail_module(con, a, me, resolve_module(con, a.id))
         testing = bool(t) and t["status"] == "testing" and t["reviewer"] == me
         n = int(getattr(a, "check", 0) or 0)
         file = line = None
@@ -802,8 +843,10 @@ def wrap_fail(orig):
         if at:
             f, _, ln = at.rpartition(":")
             file, line = (f, int(ln)) if ln.isdigit() and f else (at, None)
-        q = "SELECT * FROM check_runs WHERE task=? AND rc != 0 " + ("AND n=? " if n else "") + "ORDER BY id DESC LIMIT 1"
-        last = con.execute(q, (tid, n) if n else (tid,)).fetchone()
+        q = ("SELECT * FROM check_runs WHERE task=? AND rc != 0 AND ts>=? " + ("AND n=? " if n else "")
+             + "ORDER BY id DESC LIMIT 1")
+        since = (t["stage_at"] or 0) if testing else 0
+        last = con.execute(q, (tid, since, n) if n else (tid, since)).fetchone()
         if last:
             n, file, line = n or last["n"], file or last["file"], line or last["line"]
             excerpt = excerpt or last["excerpt"] or ""
@@ -830,6 +873,385 @@ def wrap_fail(orig):
                     con.execute("UPDATE tasks SET fix_by=? WHERE id=?", (before, tid))
             raise
     return run
+
+
+# ============================ cheaper flow: fewer turns per task, review once per module (2026-11-24)
+
+DIFF_CAP = int(os.environ.get("BOARD_REVIEW_DIFF_CHARS", "8000"))
+WAIT_SECONDS = float(os.environ.get("BOARD_WAIT_SECONDS", "540"))
+
+
+def quiet(fn, *args):
+    """Run a core command and keep its printout: module-wide commands print one summary instead."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*args)
+    return buf.getvalue()
+
+
+def show_brief(con, me, tid):
+    print()
+    cmd_brief(con, argparse.Namespace(id=tid), me)
+
+
+def resolve_module(con, raw):
+    raw = (raw or "").strip().lower()
+    for r in con.execute("SELECT name FROM modules"):
+        if r["name"].lower() == raw:
+            return r["name"]
+    return None
+
+
+def review_ready(tasks, mod):
+    """A module goes to review once none of its open tasks is in progress or ready to start (blocked ones do not
+    hold it back, so a cross-module dependency cannot deadlock it). One review of a module at a time."""
+    group = [t for t in tasks.values() if t["module"] == mod]
+    if not any(t["status"] == "review" for t in group) or any(t["status"] == "testing" for t in group):
+        return False
+    pickable = {t["id"] for t in core.pick_ready(tasks)}
+    return not any(t["status"] in ("claimed", "incomplete") or t["id"] in pickable for t in group)
+
+
+def patch_flow():
+    orig_reviews = core.waiting_reviews
+
+    def waiting_reviews(tasks, me):
+        return [t for t in orig_reviews(tasks, me) if not t["module"] or review_ready(tasks, t["module"])]
+
+    def unmet(t, tasks):
+        """Needs not done yet. Inside one module a submitted task already counts: the module is reviewed as one."""
+        out = []
+        for d in core.jl(t["needs"]):
+            x = tasks.get(d)
+            if not x or x["status"] == "done":
+                continue
+            if t["module"] and x["module"] == t["module"] and x["status"] in ("review", "testing", "passed"):
+                continue
+            out.append(d)
+        return out
+    core.waiting_reviews, core.unmet = waiting_reviews, unmet
+
+
+def attest_for(text, ids):
+    """'1,2' (one task) or 'T3:1,T5:2' (a module) -> {task: {numbers}}."""
+    out = {i: set() for i in ids}
+    for part in [p.strip() for p in (text or "").split(",") if p.strip()]:
+        tid, _, n = part.rpartition(":")
+        tid = core.norm_id(tid) if tid else (ids[0] if len(ids) == 1 else "")
+        if tid in out:
+            out[tid].add(n.strip())
+    return out
+
+
+def pass_problems(con, t, attested, single):
+    tid = t["id"]
+    rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 ORDER BY n", (tid,)).fetchall()
+    bad = []
+    for r in rows:
+        if r["cmd"]:
+            last = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? ORDER BY id DESC LIMIT 1",
+                               (tid, r["n"], t["stage_at"] or 0)).fetchone()
+            if not last or last["rc"] != 0:
+                bad.append(str(r["n"]))
+    out = []
+    if bad:
+        out.append("checks %s have not passed in a board run: board verify %s" % (",".join(bad), tid) if single else
+                   "%s: checks %s have not passed in this review (fail it, or rerun: board verify %s)" % (tid, ",".join(bad), tid))
+    miss = sorted({str(r["n"]) for r in rows if not r["cmd"]} - attested, key=int)
+    if miss:
+        out.append("manual checks %s need your attestation: board pass %s --attest %s" % (",".join(miss), tid, ",".join(miss))
+                   if single else "%s: manual checks %s need your attestation: --attest %s" % (
+                       tid, ",".join(miss), ",".join("%s:%s" % (tid, m) for m in miss)))
+    return out
+
+
+def targets(con, tasks, raw, me):
+    tid = core.norm_id(raw)
+    if tid in tasks:
+        return [tid], None
+    mod = resolve_module(con, raw)
+    if not mod:
+        core.need_task(tasks, raw)
+    ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "testing" and t["reviewer"] == me]
+    if not ids:
+        raise core.Refuse("nothing of module %s is under your review (start it with: board test %s)" % (mod, mod))
+    return ids, mod
+
+
+def module_test(con, me, mod):
+    with core.tx(con):
+        tasks = core.all_tasks(con)
+        mine = core.active_task(tasks, me)
+        if mine:
+            raise core.Refuse("you are still on %s. Finish it first, then review." % mine["id"])
+        if not review_ready(tasks, mod):
+            open_ = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("todo", "claimed", "incomplete")]
+            raise core.Refuse("module %s is not ready for review yet%s" % (mod, (": still open " + ", ".join(open_)) if open_ else ""))
+        group = [t for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "review" and t["owner"] != me]
+        if not group:
+            raise core.Refuse("nothing in module %s waits for your review (nobody reviews their own tasks)" % mod)
+        now = time.time()
+        for t in group:
+            con.execute("UPDATE tasks SET status='testing', reviewer=?, stage_at=? WHERE id=?", (me, now, t["id"]))
+            core.add_event(con, me, "test", t["id"], module=mod)
+    ids = [t["id"] for t in group]
+    core.say("%s is REVIEWING module %s (%s)" % (me, mod, ", ".join(ids)))
+    print("REVIEWING module %s: %s, written by %s. Read and run only; do not edit." % (
+        mod, ", ".join(ids), ", ".join(sorted({t["owner"] for t in group}))))
+    review_sheet(con, me, ids, mod)
+    return ids
+
+
+def review_sheet(con, me, ids, mod):
+    """Everything a reviewer needs in one printout: goals, the checks (run by the board now) and the stored diff."""
+    tasks = core.all_tasks(con)
+    failed_any, attest = 0, []
+    for tid in ids:
+        t = tasks[tid]
+        if mod:
+            print('--- %s "%s" by %s' % (tid, trunc(t["title"], 50), t["owner"]))
+            goal = (t["brief"] or t["note"] or "").strip()
+            if goal:
+                print("  Goal: " + trunc(goal, 200))
+            if t["result"]:
+                print("  Result: " + trunc(t["result"], 160))
+        rows = con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (tid,)).fetchall()
+        for r in rows:
+            if r["approved"]:
+                print("  %d [%s] %s" % (r["n"], "auto" if r["cmd"] else "manual", trunc(r["text"], 120)))
+        drafts = sum(1 for r in rows if not r["approved"])
+        if drafts:
+            print("  (%d draft check%s not approved: ignored)" % (drafts, "" if drafts == 1 else "s"))
+        failed, total, lines = run_checks(con, tid, me)
+        failed_any += failed
+        for line in lines:
+            print("  " + line)
+        manual = [str(r["n"]) for r in rows if r["approved"] and not r["cmd"]]
+        attest += ["%s:%s" % (tid, m) for m in manual] if mod else manual
+    budget, cut = DIFF_CAP, False
+    print("  Changes:")
+    for tid in ids:
+        for r in con.execute("SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,)):
+            print("  %s %s %s +%d -%d" % (tid, r["kind"], r["path"], r["added"], r["removed"]))
+            text = r["diff"] or ""
+            if r["kind"] in ("added", "modified", "deleted") and text and budget > 0:
+                print(text[:budget].rstrip("\n"))
+                cut = cut or len(text) > budget
+                budget -= len(text)
+            elif r["kind"] in ("added", "modified", "deleted"):
+                cut = True
+    if cut:
+        print("  (diff shortened: board diff <ID> <path> shows the rest)")
+    what = mod or ids[0]
+    print("Then: board pass %s --close%s   or   board fail %s%s --reason \"what is wrong\"" % (
+        what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
+    if failed_any:
+        print("  %d check%s failed above: fail %s." % (failed_any, "" if failed_any == 1 else "s", "those tasks" if mod else "it"))
+
+
+def pass_many(con, a, me, ids, mod, close):
+    tasks = core.all_tasks(con)
+    att = attest_for(getattr(a, "attest", ""), ids)
+    for tid in ids:
+        t = tasks[tid]
+        if t["status"] != "testing" or t["reviewer"] != me:
+            raise core.Refuse("%s is %s, not under your review" % (tid, core.state_of(t, tasks).lower()))
+        probs = pass_problems(con, t, att[tid], mod is None)
+        if probs:
+            raise core.Refuse("; ".join(probs))
+    for tid in ids:
+        quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=getattr(a, "note", "") or ""), me)
+    print("PASSED %s%s." % (("module %s: " % mod) if mod else "", ", ".join(ids)))
+    if close:
+        close_tasks(con, me, ids, "passed review by %s" % me)
+    else:
+        files = sorted({f for tid in ids for f in (core.jl(tasks[tid]["changed"]) or core.jl(tasks[tid]["files"]))})
+        print("  Push now: board lock git; git add ONLY %s; one-line commit; git pull --rebase; git push; board unlock git;"
+              % " ".join(files))
+        print('  then: board done %s --result "pushed <short hash>"' % (mod or ids[0]))
+
+
+def close_tasks(con, me, ids, result):
+    for tid in ids:
+        quiet(core.cmd_done, con, argparse.Namespace(id=tid, force=False, no_review=False, result=result, changed=""), me)
+    with core.tx(con):
+        for tid in ids:
+            extra.clear_takeover(con, tid)
+    after = core.all_tasks(con)
+    free = sorted({x["id"] for tid in ids for x in core.dependants(tid, after) if x["status"] == "todo" and not core.unmet(x, after)})
+    print("DONE %s.%s" % (", ".join(ids), ("  Now unblocked: " + ", ".join(free)) if free else ""))
+    chain(con, me)
+
+
+def fail_module(con, a, me, mod):
+    tasks = core.all_tasks(con)
+    ids, _ = targets(con, tasks, mod, me)
+    named = [core.norm_id(x) for x in (getattr(a, "tasks", "") or "").split(",") if x.strip()]
+    if not named:
+        raise core.Refuse('name the failing tasks: board fail %s --tasks T3,T5 --reason "what is wrong"' % mod)
+    wrong = [x for x in named if x not in ids]
+    if wrong:
+        raise core.Refuse("%s not under your review in module %s (under review: %s)" % (", ".join(wrong), mod, ", ".join(ids)))
+    rest = [x for x in ids if x not in named]
+    att = attest_for(getattr(a, "attest", ""), rest)
+    for tid in rest:  # everything is checked before anything changes
+        probs = pass_problems(con, tasks[tid], att[tid], False)
+        if probs:
+            raise core.Refuse("the tasks you do not fail pass: " + "; ".join(probs))
+    one = wrap_fail(core.cmd_fail, modules=False)
+    for tid in named:
+        ns = argparse.Namespace(id=tid, reason=getattr(a, "reason", "") or "", force=False, note="",
+                                check=getattr(a, "check", 0) if len(named) == 1 else 0,
+                                at=getattr(a, "at", "") if len(named) == 1 else "",
+                                excerpt=getattr(a, "excerpt", "") if len(named) == 1 else "")
+        quiet(one, con, ns, me)
+    print("FAILED %s: back to %s with your reason." % (", ".join(named), ", ".join(sorted({tasks[x]["owner"] for x in named}))))
+    if rest:
+        for tid in rest:
+            quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=""), me)
+        print("PASSED %s." % ", ".join(rest))
+        if getattr(a, "close", False):
+            close_tasks(con, me, rest, "passed review by %s" % me)
+            return
+        print('  Push them, then: board done %s --result "pushed <short hash>"' % mod)
+    chain(con, me)
+
+
+def wrap_done(orig):
+    def run(con, a, me):
+        tasks = core.all_tasks(con)
+        mod = None if core.norm_id(a.id) in tasks else resolve_module(con, a.id)
+        if not mod:
+            return orig(con, a, me)
+        ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "passed" and t["reviewer"] == me]
+        if not ids:
+            raise core.Refuse("no passed task of module %s waits for you to finish it" % mod)
+        close_tasks(con, me, ids, a.result or "")
+    return run
+
+
+def wrap_submit(orig):
+    def run(con, a, me):
+        tid = core.norm_id(a.id)
+        t = core.all_tasks(con).get(tid)
+        if not t and resolve_module(con, a.id):
+            return batch_submit(con, a, me, resolve_module(con, a.id))
+        if t and t["status"] == "claimed" and t["owner"] == me and not (me == "owner" and getattr(a, "force", False)):
+            failed, total, lines = run_checks(con, tid, me)
+            if failed:
+                for line in lines:
+                    print(line)
+                raise core.Refuse("%d of %d checks of %s failed. Fix it and submit again." % (failed, total, tid))
+            if total:
+                print("checks: %d of %d passed (run by the board)" % (total, total))
+        orig(con, a, me)
+    return run
+
+
+def cmd_wait(con, a, me):
+    """Blocks until there is something for this agent (or nothing is left at all), then hands it over. One command
+    instead of a polling loop; it keeps the agent marked alive while it waits."""
+    if not me or me == "owner":
+        raise core.Refuse("board wait is for agents: board wait --as A1")
+    limit = a.timeout or WAIT_SECONDS
+    t0 = last_sweep = time.time()
+    while True:
+        tasks = core.all_tasks(con)
+        if core.active_task(tasks, me):
+            break
+        items, _, _ = offers(con, me)
+        if items or not any(t["status"] not in ("done", "proposed") for t in tasks.values()):
+            break
+        if time.time() - t0 >= limit:
+            print("Still nothing for you after %d s. Run board wait again." % limit)
+            return
+        time.sleep(2)
+        con.execute("UPDATE agents SET last_seen=? WHERE name=?", (time.time(), me))
+        if time.time() - last_sweep >= 30:
+            quiet(extra.sweep, con, me)
+            last_sweep = time.time()
+    tasks = core.all_tasks(con)
+    pings = core.collect_pings(con, me)
+    if pings:
+        print("== NEW SINCE YOUR LAST CHECK ==")
+        for ev in pings:
+            print("  " + core.ping_text(ev, tasks, me))
+    next_step(con, me)
+
+
+# ============================ batch work per module: fewer turns, the same rules per task (2026-11-24)
+
+def mine_claimed(con, me):
+    return [t["id"] for t in core.sorted_tasks(core.all_tasks(con)) if t["status"] == "claimed" and t["owner"] == me]
+
+
+def batch_claim(con, me, mod):
+    """Claim every task of the module that is ready now (and does not share a file with another one picked), and print
+    all their briefs. Each task keeps its own checks, diff and review; only the turns are saved."""
+    with core.tx(con):
+        tasks = core.all_tasks(con)
+        mine = core.active_task(tasks, me)
+        if mine:
+            raise core.Refuse("you are already on %s. Finish it first." % mine["id"])
+        seen = core.seen_map(con)
+        picked, held = [], []
+        for t in core.pick_ready(tasks):
+            if t["module"] != mod or (t["fix_by"] and t["fix_by"] != me and alive(con, t["fix_by"], seen)):
+                continue
+            files = [core.norm_path(f) for f in core.jl(t["files"])]
+            if any(core.overlap(x, y) for x in files for y in held):
+                continue
+            picked.append(t)
+            held += files
+        if not picked:
+            raise core.Refuse("nothing in module %s is ready to start right now" % mod)
+        now = time.time()
+        for t in picked:
+            con.execute("UPDATE tasks SET status='claimed', owner=?, claimed_at=?, fix_by=CASE WHEN fix_by=? THEN NULL "
+                        "ELSE fix_by END WHERE id=?", (me, now, me, t["id"]))
+            core.add_event(con, me, "claim", t["id"], batch=mod)
+    ids = [t["id"] for t in picked]
+    tasks = core.all_tasks(con)
+    for tid in ids:
+        extra.snapshot_task(con, tasks[tid])
+    core.say("%s TOOK %s (module %s)" % (me, ", ".join(ids), mod))
+    print("Claimed %s of module %s. Write them all, run each check, then: board submit %s --result \"one line\""
+          % (", ".join(ids), mod, mod))
+    for tid in ids:
+        show_brief(con, me, tid)
+    return ids
+
+
+def batch_submit(con, a, me, mod):
+    """Submit every task of the module you hold, in one go. The board runs every task's approved checks first; if one
+    fails, nothing is submitted."""
+    ids = mine_claimed(con, me)
+    tasks = core.all_tasks(con)
+    ids = [i for i in ids if tasks[i]["module"] == mod]
+    if not ids:
+        raise core.Refuse("you hold no task of module %s" % mod)
+    bad = []
+    for tid in ids:
+        extra.auto_takeover(con, tasks[tid], me)
+        extra.require_takeover(core.all_tasks(con)[tid], me)
+        failed, total, lines = run_checks(con, tid, me)
+        if failed:
+            bad.append(tid)
+            for line in lines:
+                print("%s %s" % (tid, line))
+    if bad:
+        raise core.Refuse("checks of %s failed, so nothing was submitted. Fix them and run board submit %s again."
+                          % (", ".join(bad), mod))
+    for tid in ids:
+        t = core.all_tasks(con)[tid]
+        changed = extra.capture_diffs(con, t, "submit")
+        quiet(core.cmd_submit, con, argparse.Namespace(id=tid, force=False, result=getattr(a, "result", "") or "",
+                                                       changed=",".join(changed), how=getattr(a, "how", "") or
+                                                       "the board runs each task's approved checks"), me)
+        with core.tx(con):
+            extra.clear_takeover(con, tid)
+    print("Submitted %s (module %s); every approved check passed in a board run." % (", ".join(ids), mod))
+    chain(con, me)
 
 
 # ------------------------------------------------------------ patches and registration
@@ -869,7 +1291,8 @@ def register(sub, cmd):
     ORIG["render_status"] = core.render_status
     if COMPACT:
         core.render_status = render_status_compact
-    core.AGENT_CMDS.update({"verify", "edit"})
+    core.AGENT_CMDS.update({"verify", "edit", "wait"})
+    patch_flow()
     extra.chain = chain
     patch_after_claim()
     patch_pings()
@@ -908,7 +1331,9 @@ def register(sub, cmd):
     sp.add_argument("action", choices=["add", "approve", "remove", "list"])
     sp.add_argument("task")
     sp.add_argument("rest", nargs="*")
-    sp.add_argument("--cmd", default="", help="command to run (only runs once the owner approves it)")
+    sp.add_argument("--cmd", dest="check_cmd", default="", help="command to run (only runs once the owner approves it)")
+    sp = cmd("wait", cmd_wait, "wait (without polling) until there is work or a review for you")
+    sp.add_argument("--timeout", type=float, default=0, help="seconds (default %d)" % WAIT_SECONDS)
     sp = cmd("verify", cmd_verify, "run the approved automatic checks of the task you are testing")
     sp.add_argument("id")
     sp.add_argument("--timeout", type=float, default=0)
@@ -925,12 +1350,15 @@ def register(sub, cmd):
     opt("fail", "--check", type=int, default=0)
     opt("fail", "--at", default="")
     opt("fail", "--excerpt", default="")
+    opt("fail", "--tasks", default="", help="module review: the tasks that fail (the rest pass)")
+    opt("fail", "--close", action="store_true", help="module review: finish the passing tasks too")
+    opt("pass", "--close", action="store_true", help="pass and finish in one step (nothing to push)")
     if "fail" in sub.choices:
         for act in sub.choices["fail"]._actions:
             if act.dest == "reason":
                 act.required, act.default = False, ""
     for name, w in (("status", wrap_status), ("claim", wrap_claim), ("add", wrap_add), ("test", wrap_test),
-                    ("pass", wrap_pass), ("fail", wrap_fail)):
+                    ("pass", wrap_pass), ("fail", wrap_fail), ("submit", wrap_submit), ("done", wrap_done)):
         s = sub.choices.get(name)
         if s is not None:
             s.set_defaults(fn=w(s.get_default("fn")))

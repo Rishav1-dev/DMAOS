@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run once inside the Docker container (and again if the container is ever rebuilt):
-#   sh /workspace/oportunity-finder/context/board/install.sh
+#   sh /workspace/oportunity-finder/DMAOS-staging/DMAOS/install.sh
 # It installs nothing from the internet. It only makes the "board" command available.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
