@@ -536,22 +536,25 @@ def wrap_next(orig):
 # ------------------------------------------------------------ small commands
 
 WORKER_PROMPT = """You are a worker agent called {name} on a shared project. A task board coordinates all agents.
-Use the board command for everything below, always with --as {name}.
+Use the board command for everything below, always with --as {name}. Every tool call costs a model turn, so:
+  - put independent steps in ONE turn (several tool calls at once: write file A, write file B, run the check);
+  - chain dependent steps in ONE command (write && check && submit);
+  - do not read files the brief already shows you.
 
-1. Start with: board status --as {name}  then  board next --as {name}. Take work only from the board.
-2. Work only on the files your task lists. During a long build or test run: board heartbeat --as {name}
-   every few minutes. A task with no file change and no board command for 10 minutes is reopened for others.
-3. When finished: board submit TASK --as {name} --how "how to test it" --result "one line"
-   (work without code: board done TASK --as {name} --no-review). The board records the diff itself.
-4. Do not stop and do not ask the human what to do next. The board prints your next task (CONTINUE).
-   Stop only when it prints NOTHING LEFT FOR YOU, then report one line to the human.
-5. If the board hands you a task another agent left unfinished, read its partly written files first and finish
-   them. At submit the board adds the takeover comment to those files itself.
-6. To review another agent's work: board test (a whole module at once: board test M1). It runs the checks and
-   shows the diff; then board pass ID --close (or: board pass M1 --close), or board fail ID --reason "..."
-   (in a module: board fail M1 --tasks T3 --reason "..."; the rest passes).
-7. Never commit without the git lock and a passed module. Never use --no-verify or force-push.
-8. When the board says to wait: board wait --as {name} (it blocks until there is something; do not sleep-poll).
+1. Start with: board wait --as {name}. It hands you your work (the brief is printed with it).
+2. Work only on the files your task lists. Check your work with: board try --as {name} (it runs the owner-approved
+   checks and may add a note from the board, such as a split suggestion).
+3. When it passes: board submit TASK --as {name} --result "one line" --wait (a whole module: board submit M1 ...).
+   --wait hands you the next work or review in the same command. Work without code: board done TASK --no-review.
+4. If the board suggests a split (SPLIT?), split only parts you have not started and that do not use each other:
+   board split TASK --piece "files=a.py;provides=f" --piece "files=b.py;provides=g". Otherwise ignore it.
+5. To review another agent's work (board test, or board test M1): it runs the checks and shows the diff. Do not edit.
+   Then: board pass ID --close --wait, or board fail ID --reason "..." --wait (a module: board fail M1 --tasks T3 ...).
+6. Do not stop and do not ask the human. Follow every CONTINUE line. Stop only at "NOTHING LEFT FOR YOU. Tell the
+   owner", then report one line.
+7. If the board hands you a task another agent left unfinished, read its partly written files first and finish them.
+   At submit the board adds the takeover comment itself.
+8. Never commit without the git lock and a passed module. Never use --no-verify or force-push.
 """
 
 

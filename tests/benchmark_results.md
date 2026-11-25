@@ -75,3 +75,22 @@ Ratios C / A: **added tokens 2.68**, **time 1.8**. Start-up really is paid once:
 Ratios C / A: **added tokens 1.78** (small warm job: 2.68; cold jobs: 2.65), **time 0.93**.
 
 Why not half the time: A2 finished its module (expressions, codecs, diffs) at +70 s; A1's module held the biggest task (JSON, 233 lines) and finished at +95 s. Each agent writes code at about the same speed as the single agent, so the larger module sets the end. A split by actual size would end near +70 s plus the review (about 8 s), about 0.65 of the single agent's time. The board's own time was small: `pass` 0.4 s; `submit` 4.3 s (it runs the real checks); `wait` is idle waiting.
+
+## 28 tasks, fresh lean agents (board-worker), board balancing automatic, 1 vs 2 (2026-11-25)
+
+Tasks: `BENCHMARK_TASKS.md` T1-T10, `_WARM.md` W1-W4, `_LARGE.md` L1-L6, `_XL.md` X1-X8. The board shared them out itself when the team was named (A1: 12 tasks, 143 units; A2: 16 tasks, 147 units). Goals: tokens under 2x, time near 0.5x.
+
+| Arm | Time (s) | Tokens | Tool calls | Tasks | Notes |
+|---|---|---|---|---|---|
+| A: 1 fresh agent, no board | 308 | 79,337 | 13 | 28/28 | |
+| C: 2 fresh agents, board | 357 (board: first claim to last done 350) | 131,790 (A1 67,218 + A2 64,572) | 37 | 28/28 | 2 module reviews, 0 fails |
+
+Ratios C / A: **tokens 1.66 (goal under 2: met)**, **time 1.16 (goal about 0.5: not met)**.
+
+Why the time missed:
+- **A2's half** (16 tasks) was submitted at +150 s, which is 0.49 of the single agent's time.
+- **A1's half** stalled on a fault in the benchmark, not in the board: the X3 check banned the word `http`, which an exact `urllib.parse` copy needs. A1 refused to dodge the ban, the permission system blocked a dodge attempt, and A1 stopped to ask. The check was fixed and A1 was resumed; A1's half was submitted at +333 s.
+- **Waiting:** A2 then waited about 3 minutes for A1.
+- **A side effect of the same fault:** the split suggestion fired for all 12 of A1's tasks at once, including ones already passing. Fixed afterwards: one suggestion per command, and only for a task that does not pass yet.
+- **One more fault in the benchmark:** the L2 check banned `compile` (it also caught `re.compile`). A2 worked around it legitimately. Fixed afterwards.
+- **Rerun:** a rerun with the fixed checks is needed before the time figure means anything.

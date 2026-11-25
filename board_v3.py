@@ -10,6 +10,7 @@ Parts:
   step 6  acceptance checks, `board verify`, failure routing
 """
 import argparse
+import board_plan as plan
 import contextlib
 import io
 import hashlib
@@ -32,6 +33,7 @@ CAP = 5
 COMPACT = os.environ.get("BOARD_VERBOSE") != "1"
 IMPLICIT = [False]    # True when the agent did not type --as (identity came from the environment)
 FULL_STATUS = [False]
+WAITING = [False]   # a --wait command is running: it waits by itself afterwards
 ORIG = {}             # functions of the core that this module wraps
 
 
@@ -49,6 +51,7 @@ CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task T
     excerpt TEXT, by_agent TEXT, ts REAL);
 """)
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
+    plan.migrate(con)
     for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT")):
         if col not in have:
             try:
@@ -334,6 +337,8 @@ def offers(con, me):
     seen = core.seen_map(con)
 
     def mine(t):
+        if t["for_agent"]:
+            return t["for_agent"] == me  # a split-off piece is reserved for the agent it was given to
         return (not mod) or (t["module"] in (None, "", mod))
 
     def goes_back(t):  # a failed module returns to its author while the author is around
@@ -349,7 +354,7 @@ def offers(con, me):
     items += [("start", t) for t in ready if mine(t) and not goes_back(t)]
     items.sort(key=lambda it: 0 if it[1]["fix_by"] == me else 1)
     if not items and mod and setting(con, "cross_module") == "on":
-        items = [("cross", t) for t in inc + ready if not mine(t) and not goes_back(t)]
+        items = [("cross", t) for t in inc + ready if not mine(t) and not goes_back(t) and not t["for_agent"]]
     return items[:CAP], len(items), tasks
 
 
@@ -385,7 +390,9 @@ def next_step(con, me, show_none=True, best=True):
     if not me or me == "owner" or core.active_task(tasks, me):
         return
     if not items:
-        if show_none and any(x["status"] not in ("done", "proposed") for x in tasks.values()):
+        if show_none and WAITING[0] and any(x["status"] not in ("done", "proposed") for x in tasks.values()):
+            pass  # the command goes on waiting by itself (--wait)
+        elif show_none and any(x["status"] not in ("done", "proposed") for x in tasks.values()):
             print("NOTHING LEFT FOR YOU right now; other work is still open. Wait for it without polling: board wait")
         elif show_none:
             print("NOTHING LEFT FOR YOU. Tell the owner one line only (for example: 'T1 done, nothing else is free') and stop.")
@@ -404,15 +411,16 @@ def next_step(con, me, show_none=True, best=True):
         if kind == "test":
             what = t["module"] or t["id"]
             print("CONTINUE: you are reviewing %s. Do not ask the owner. Read the checks and changes above, then "
-                  "board pass %s --close  or  board fail %s%s --reason \"...\"" % (
+                  "board pass %s --close --wait  or  board fail %s%s --reason \"...\" --wait" % (
                       what, what, what, " --tasks T.." if t["module"] else ""))
         elif len(mine_claimed(con, me)) > 1:
             ids = mine_claimed(con, me)
-            print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, run each check, then submit "
-                  "them together: board submit %s --result \"one line\"" % (", ".join(ids), t["module"], t["module"]))
+            print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, check them with board try %s, "
+                  "then submit them together: board submit %s --wait --result \"one line\"" % (
+                      ", ".join(ids), t["module"], t["module"], t["module"]))
         else:
-            print("CONTINUE: you are on %s. Do not ask the owner. Work it, then board submit it. When you stop, tell "
-                  "the owner one line only, for example: 'T1 done'." % t["id"])
+            print("CONTINUE: you are on %s. Do not ask the owner. Work it, check it with board try, then board submit "
+                  "it --wait. When you stop, tell the owner one line only, for example: 'T1 done'." % t["id"])
         now_tasks = core.all_tasks(con)
         rest = [x for x in rest if now_tasks[x["id"]]["status"] == "todo"]
         if rest:
@@ -434,6 +442,7 @@ def chain(con, me):
 
 def wrap_status(orig):
     def run(con, a, me):
+        plan.auto_balance(con)
         FULL_STATUS[0] = bool(getattr(a, "full", False))
         orig(con, a, me)
         next_step(con, me, best=False)
@@ -455,7 +464,9 @@ def wrap_claim(orig):
             t = tasks[tid]
             if t["fix_by"] and t["fix_by"] != me and alive(con, t["fix_by"]):
                 raise core.Refuse("%s failed its test and goes back to %s to fix" % (tid, t["fix_by"]))
-            if mod and t["module"] not in (None, "", mod):
+            if t["for_agent"] and t["for_agent"] != me and me != "owner":
+                raise core.Refuse("%s is a split-off part reserved for %s" % (tid, t["for_agent"]))
+            if mod and t["module"] not in (None, "", mod) and t["for_agent"] != me:
                 items, _, _ = offers(con, me)
                 if not any(k == "cross" and x["id"] == tid for k, x in items):
                     raise core.Refuse("%s belongs to module %s; yours is %s%s" % (
@@ -507,6 +518,7 @@ def wrap_add(orig):
             with core.tx(con):
                 con.execute("UPDATE tasks SET module=?, brief=?, ctx=? WHERE id=?",
                             (mod, (a.brief or "")[:2000], json.dumps(parse_ctx(a.ctx)), row["id"]))
+        plan.auto_balance(con)
     return run
 
 
@@ -552,15 +564,20 @@ def cmd_module(con, a, me):
 
 
 def cmd_setting(con, a, me):
+    defaults = {"cross_module": "off", "auto_balance": "on", "agents": ""}
     if not a.value:
-        print("%s = %s" % (a.key, setting(con, a.key, "off")))
+        print("%s = %s" % (a.key, setting(con, a.key, defaults.get(a.key, "off")) or "(not set)"))
         return
     require_owner(me, "board setting")
-    if a.key != "cross_module" or a.value not in ("on", "off"):
-        raise core.Refuse("the only setting is: cross_module on|off")
+    ok = (a.key in ("cross_module", "auto_balance") and a.value in ("on", "off")) or a.key == "agents"
+    if not ok:
+        raise core.Refuse("settings: cross_module on|off, auto_balance on|off, agents A1,A2,...")
+    value = ",".join(core.norm_id(x) for x in a.value.split(",") if x.strip()) if a.key == "agents" else a.value
     with core.tx(con):
-        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (a.key, a.value))
-    print("cross_module = %s" % a.value)
+        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (a.key, value))
+    print("%s = %s" % (a.key, value))
+    if a.key in ("agents", "auto_balance"):
+        plan.auto_balance(con)
 
 
 # ============================================================== step 3: task briefs
@@ -1043,7 +1060,7 @@ def review_sheet(con, me, ids, mod):
     if cut:
         print("  (diff shortened: board diff <ID> <path> shows the rest)")
     what = mod or ids[0]
-    print("Then: board pass %s --close%s   or   board fail %s%s --reason \"what is wrong\"" % (
+    print("Then: board pass %s --close%s --wait   or   board fail %s%s --reason \"what is wrong\" --wait" % (
         what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
     if failed_any:
         print("  %d check%s failed above: fail %s." % (failed_any, "" if failed_any == 1 else "s", "those tasks" if mod else "it"))
@@ -1137,10 +1154,17 @@ def wrap_submit(orig):
         if not t and resolve_module(con, a.id):
             return batch_submit(con, a, me, resolve_module(con, a.id))
         if t and t["status"] == "claimed" and t["owner"] == me and not (me == "owner" and getattr(a, "force", False)):
+            prob = plan.independence_problem(con, t)
+            if prob:
+                raise core.Refuse(prob)
+            if plan.children(con, tid) and not plan.parts_ready(con, tid):
+                print("checks of %s run once every split part is submitted" % tid)
+                return orig(con, a, me)
             failed, total, lines = run_checks(con, tid, me)
             if failed:
                 for line in lines:
                     print(line)
+                plan.split_hint(con, me)
                 raise core.Refuse("%d of %d checks of %s failed. Fix it and submit again." % (failed, total, tid))
             if total:
                 print("checks: %d of %d passed (run by the board)" % (total, total))
@@ -1153,6 +1177,7 @@ def cmd_wait(con, a, me):
     instead of a polling loop; it keeps the agent marked alive while it waits."""
     if not me or me == "owner":
         raise core.Refuse("board wait is for agents: board wait --as A1")
+    plan.auto_balance(con)
     limit = a.timeout or WAIT_SECONDS
     t0 = last_sweep = time.time()
     while True:
@@ -1198,6 +1223,8 @@ def batch_claim(con, me, mod):
         for t in core.pick_ready(tasks):
             if t["module"] != mod or (t["fix_by"] and t["fix_by"] != me and alive(con, t["fix_by"], seen)):
                 continue
+            if t["for_agent"] and t["for_agent"] != me:
+                continue
             files = [core.norm_path(f) for f in core.jl(t["files"])]
             if any(core.overlap(x, y) for x in files for y in held):
                 continue
@@ -1234,6 +1261,11 @@ def batch_submit(con, a, me, mod):
     for tid in ids:
         extra.auto_takeover(con, tasks[tid], me)
         extra.require_takeover(core.all_tasks(con)[tid], me)
+        prob = plan.independence_problem(con, core.all_tasks(con)[tid])
+        if prob:
+            raise core.Refuse(prob + "; nothing was submitted")
+        if plan.children(con, tid) and not plan.parts_ready(con, tid):
+            continue  # its checks run once every split part is submitted
         failed, total, lines = run_checks(con, tid, me)
         if failed:
             bad.append(tid)
@@ -1268,6 +1300,11 @@ def patch_events():
     orig = core.event_core
 
     def event_core(ev, tasks):
+        if ev["kind"] == "auto_balance":
+            d = json.loads(ev["detail"] or "{}")
+            return "board shared out the open work: %s (load %s)" % (
+                "; ".join("%s %s" % (k, ",".join(v)) for k, v in sorted(d.get("gave", {}).items())),
+                ", ".join("%s %s" % kv for kv in sorted(d.get("load", {}).items())))
         if ev["kind"] == "auth_flag":
             d = json.loads(ev["detail"] or "{}")
             return "SECURITY: %s failed ID checks from OS user %s within %s min. Review: board admin failures" % (
@@ -1292,6 +1329,8 @@ def register(sub, cmd):
     if COMPACT:
         core.render_status = render_status_compact
     core.AGENT_CMDS.update({"verify", "edit", "wait"})
+    plan.core, plan.v3 = core, sys.modules[__name__]
+    plan.register(sub, cmd)
     patch_flow()
     extra.chain = chain
     patch_after_claim()
@@ -1353,6 +1392,8 @@ def register(sub, cmd):
     opt("fail", "--tasks", default="", help="module review: the tasks that fail (the rest pass)")
     opt("fail", "--close", action="store_true", help="module review: finish the passing tasks too")
     opt("pass", "--close", action="store_true", help="pass and finish in one step (nothing to push)")
+    for name in ("submit", "pass", "fail"):
+        opt(name, "--wait", action="store_true", help="afterwards, wait (without polling) for the next work")
     if "fail" in sub.choices:
         for act in sub.choices["fail"]._actions:
             if act.dest == "reason":
@@ -1366,3 +1407,26 @@ def register(sub, cmd):
         s = sub.choices.get(name)
         if s is not None and any(act.dest == dest for act in s._actions):
             s.set_defaults(fn=guard_owner_flags(s.get_default("fn"), (dest,)))
+    for name in ("submit", "pass", "fail"):
+        s = sub.choices.get(name)
+        if s is not None:
+            s.set_defaults(fn=with_wait(s.get_default("fn")))
+    s = sub.choices.get("heartbeat")
+    if s is not None:
+        orig_hb = s.get_default("fn")
+
+        def heartbeat(con, a, me):
+            orig_hb(con, a, me)
+            plan.split_hint(con, me)
+        s.set_defaults(fn=heartbeat)
+
+
+def with_wait(orig):
+    """submit/pass/fail --wait: the command, then board wait, in ONE tool call (one model turn fewer)."""
+    def run(con, a, me):
+        wait = bool(getattr(a, "wait", False))
+        WAITING[0] = wait
+        orig(con, a, me)
+        if wait:
+            cmd_wait(con, argparse.Namespace(timeout=0), me)
+    return run

@@ -2,7 +2,7 @@
 import os, random, re, sys
 sys.path.insert(0, ".")
 src = open("board_expr.py").read()
-if os.environ.get("BENCH_ALLOW_STDLIB") != "1" and re.search(r"\b(eval|exec|compile|ast|__import__|importlib)\b", src):
+if os.environ.get("BENCH_ALLOW_STDLIB") != "1" and re.search(r"\b(eval|exec|ast|__import__|importlib)\b|(?<!re\.)\bcompile\b", src):
     raise SystemExit("L2 FAIL: board_expr.py may not use eval, exec, compile, ast or importlib")
 import board_expr as m  # noqa: E402
 R = random.Random(11)

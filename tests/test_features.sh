@@ -67,7 +67,7 @@ ok "submit accepted with the note" "$out" "Submitted"
 
 echo "== sub-agent names and worker prompt"
 out=$($B prompt --as A1.2)
-ok "worker prompt carries the sub-agent name" "$out" "board status --as A1.2"
+ok "worker prompt carries the sub-agent name" "$out" "board wait --as A1.2"
 $B status --as A1.2 >/dev/null
 ok "sub-agent is listed" "$($B status)" "A1.2"
 

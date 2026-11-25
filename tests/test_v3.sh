@@ -107,7 +107,7 @@ c=$($B status --as A2 | wc -c); v=$(BOARD_VERBOSE=1 $B status --as A2 | wc -c)
 ok "compact status is shorter than BOARD_VERBOSE=1" "$r" "^shorter"
 out=$(BOARD_AGENT=A2 $B prompt)
 no "no --as in hints when BOARD_AGENT is set and --as was not typed" "$out" "--as A2"
-ok "the hints are still there" "$out" "board status"
+ok "the hints are still there" "$out" "board wait"
 ok "hints keep --as when it was typed" "$(BOARD_AGENT=A2 $B prompt --as A2)" "--as A2"
 ok "hints keep --as without BOARD_AGENT" "$($B prompt --as A2)" "--as A2"
 
@@ -308,6 +308,84 @@ sleep 4
 out=$(BOARD_INACTIVE_MINUTES=0.05 $B status --full --as A2)
 ok "a silent agent loses every task it held" "$out" "T1.*INCOMPLETE"
 ok "including the untouched one" "$out" "T2.*INCOMPLETE"
+
+echo "== board try, effort estimates, split suggestions and independent splits"
+fresh
+mkdir -p $T/proj/lib/m1
+printf 'import sys\nsys.path.insert(0, "lib/m1")\nimport a, b\nassert a.f() + b.g() == 3\n' > $T/proj/lib/m1/check.py
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B module assign A1 M1 --as owner >/dev/null
+$B add "Two parts" --module M1 --files lib/m1/a.py,lib/m1/b.py --brief "a.f() returns 1 and b.g() returns 2" --as owner >/dev/null
+$B check add T1 "both parts work together" --cmd "python3 lib/m1/check.py" --as owner >/dev/null
+ok "try needs a task you hold" "$($B try --as A1)" "you hold no such task"
+$B claim T1 --as A1 >/dev/null
+out=$($B try --as A1)
+ok "try runs your own task's approved checks" "$out" "T1 check 1 FAIL"
+ok "try sums up" "$out" "1 of 1 checks failed"
+out=$($B estimate T1)
+ok "estimate shows the task's effort" "$out" "T1   M1"
+ok "estimate counts the checks" "$out" "checks [0-9]* asserts"
+$B status --as A2 >/dev/null
+export BOARD_SPLIT_MIN_SECONDS=0 BOARD_SPLIT_FACTOR=0
+ok "a long-running task with a free agent gets a split suggestion" "$($B try --as A1)" "SPLIT? T1 has run"
+no "only one suggestion per task" "$($B try --as A1)" "SPLIT?"
+unset BOARD_SPLIT_MIN_SECONDS BOARD_SPLIT_FACTOR
+ok "pieces may not share a file" "$($B split T1 --piece 'files=lib/m1/a.py' --piece 'files=lib/m1/a.py' --to A2 --as A1)" "share a file"
+ok "pieces must cover the task's files" "$($B split T1 --piece 'files=lib/m1/a.py' --piece 'files=lib/m1/x.py' --to A2 --as A1)" "must cover exactly"
+ok "pieces must be independent" "$($B split T1 --piece 'files=lib/m1/a.py;provides=f;uses=g' --piece 'files=lib/m1/b.py;provides=g' --to A2 --as A1)" "not independent"
+sleep 1; printf '# started\n' > $T/proj/lib/m1/b.py
+ok "a started part cannot go to another agent" "$($B split T1 --piece 'files=lib/m1/a.py;provides=f' --piece 'files=lib/m1/b.py;provides=g' --to A2 --as A1)" "already changed since the claim"
+rm -f $T/proj/lib/m1/b.py
+ok "only the task's agent splits it" "$($B split T1 --piece 'files=lib/m1/a.py' --piece 'files=lib/m1/b.py' --to A2 --as A3)" "only the agent working on T1"
+out=$($B split T1 --piece 'files=lib/m1/a.py;provides=f' --piece 'files=lib/m1/b.py;provides=g' --to A2 --as A1)
+ok "an independent split is accepted" "$out" "Split T1: you keep lib/m1/a.py; T2 (lib/m1/b.py) goes to A2"
+ok "the split-off part is reserved" "$($B claim T2 --as A3)" "reserved for A2"
+ok "its agent gets it even outside its own module" "$($B status --as A2)" "CONTINUE: you are on T2"
+printf 'def f():\n    return 1\n' > $T/proj/lib/m1/a.py
+out=$($B submit T1 --result "a" --as A1)
+ok "the parent's checks wait for its parts" "$out" "checks of T1 run once every split part is submitted"
+printf 'import a\ndef g():\n    return 2\n' > $T/proj/lib/m1/b.py
+ok "a part that imports its sibling is refused at submit" "$($B submit T2 --result "b" --as A2)" "imports a, which belongs to T1"
+printf 'def g():\n    return 2\n' > $T/proj/lib/m1/b.py
+out=$($B submit T2 --result "b" --wait --as A2)
+ok "submit --wait goes straight on to the next work" "$out" "REVIEWING module M1: T1"
+ok "the parent's checks run on the combined result" "$out" "check 1 PASS"
+out=$(BOARD_WAIT_SECONDS=3 $B pass M1 --close --wait --as A2)
+ok "pass --close --wait finishes and then waits" "$out" "DONE T1"
+ok "the waiting ends by itself" "$out" "Still nothing for you after 3 s"
+out=$($B test M1 --as A1)
+ok "the other agent reviews the split-off part" "$out" "REVIEWING module M1: T2"
+ok "and closes it" "$($B pass M1 --close --as A1)" "DONE T2"
+
+echo "== board balance: about the same effort for every agent"
+fresh
+for i in 1 2 3 4; do $B add "Job $i" --files lib/j$i.py --brief "$(printf 'x%.0s' $(seq 1 $((i * 300))))" --as owner >/dev/null; done
+$B add "Job 5" --files lib/j1.py --as owner >/dev/null
+out=$($B balance --agents A1,A2)
+ok "balance shows a plan per agent" "$out" "^A1 .*units"
+ok "tasks that share a file stay together" "$out" "T1+T5\|T5+T1"
+ok "applying the plan is owner-only" "$($B balance --agents A1,A2 --apply --as A1)" "owner-only"
+ok "the owner applies it" "$($B balance --agents A1,A2 --apply --as owner)" "Applied"
+ok "each agent now has its own module" "$($B module list)" "W-A2 .*agents A2"
+
+echo "== automatic balancing (on by default; acts once the owner names the team)"
+fresh
+for i in 1 2 3 4; do $B add "Job $i" --files lib/j$i.py --brief "$(printf 'x%.0s' $(seq 1 $((i * 400))))" --as owner >/dev/null; done
+ok "without a named team nothing is split" "$($B module list)" "No modules yet"
+ok "only the owner names the team" "$($B setting agents A1,A2 --as A1)" "owner-only"
+$B setting agents A1,A2 --as owner >/dev/null
+ml=$($B module list)
+ok "naming the team splits the work into one module per agent" "$ml" "W-A1 .*agents A1"
+ok "the second agent gets its own module" "$ml" "W-A2 .*agents A2"
+load=$($B estimate | grep '^LOAD')
+ok "the loads are close" "$load" "A1 .*A2"
+$B add "Job 5" --files lib/j5.py --as owner >/dev/null
+ok "a task added later is placed automatically" "$($B estimate T5)" "T5   W-A"
+out=$($B wait --timeout 3 --as A1)
+ok "an agent takes its whole share at once" "$out" "CONTINUE: you have"
+$B setting auto_balance off --as owner >/dev/null
+$B add "Job 6" --files lib/j6.py --as owner >/dev/null
+no "auto_balance off leaves new tasks unassigned" "$($B estimate T6)" "T6   W-A"
 
 echo
 echo "FAILED CHECKS: $FAILS"
