@@ -94,3 +94,20 @@ Why the time missed:
 - **A side effect of the same fault:** the split suggestion fired for all 12 of A1's tasks at once, including ones already passing. Fixed afterwards: one suggestion per command, and only for a task that does not pass yet.
 - **One more fault in the benchmark:** the L2 check banned `compile` (it also caught `re.compile`). A2 worked around it legitimately. Fixed afterwards.
 - **Rerun:** a rerun with the fixed checks is needed before the time figure means anything.
+
+## Warm lean agents, 1 vs 2, a big job (G1-G10, about 7 minutes for one agent), board balancing automatic (2026-11-26)
+
+Tasks: `BENCHMARK_TASKS_G.md` (DEFLATE, regex engine, TOML, struct, SHA-256/HMAC/PBKDF2, textwrap, tokenizer, Base85, calendars, NormalDist). Each is checked against the real module; only importing that module is banned, so the X3 kind of fault cannot recur. Agents: the same warm board-worker agents as the 28-task run. Tokens = growth during this job.
+
+| Arm | Time (s) | Added tokens | Tool calls | Tasks | Notes |
+|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 431 | 71,823 (79,337 to 151,160) | 7 | 10/10 | |
+| C: 2 warm agents, board | 322 (board: first claim to last done 312) | 75,507 (A1 +31,318, A2 +44,189) | 23 | 10/10 | board split: A1 4 tasks (45.9 units), A2 6 (53.4); 2 module reviews, 0 fails |
+
+Ratios C / A: **tokens 1.05 (goal under 2: met)**, **time 0.75 (goal about 0.5: not met)**.
+
+Why the time is 0.75 and not 0.5:
+- **Uneven split:** A1 submitted at +242 s and A2 at +297 s. The estimate put A2 16% heavier, and it really was: A1 waited about 55 s.
+- **Board agents spent longer per task than the single agent:** A1 50 to 60 s, A2 about 50 s, against 43 s. A1, for one, fuzz-tested well beyond the checks (3,000 inputs, 400 stdlib files). That is thorough work, but slower.
+- **The review adds about 15 s at the end.**
+- **A perfect split of this work would have ended near 230 s, about 0.54.**

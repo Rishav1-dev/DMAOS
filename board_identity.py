@@ -11,8 +11,10 @@ An identity is a 20-character ID of letters and digits.
   * Failed checks are logged (never the string that was presented, only its 2-character ending and the OS user) and
     three failures from one OS user within ten minutes raise a flag to the owner.
 
-The ID of an agent is written to a file that only that agent's own OS user can read. Until the enforced-identity step
-the rest of the board still uses plain labels; this module is the foundation and the owner's `board admin` tool.
+Enforced identity (R6, BOARD_ID_DIR set by the setup script): an agent's ID is written to a root-only store and the
+agent never sees, holds or types it. On every command the root board service learns the caller's OS user from the
+kernel, picks that user's ID from the store and hands it to the board, which checks the hash AND the OS user.
+Cooperative mode (no BOARD_ID_DIR): the ID goes to a file only that agent's OS user can read, and labels are trusted.
 """
 import hashlib
 import os
@@ -99,14 +101,21 @@ def record_failure(con, os_user, label, cmd, reason):
             core.add_event(con, "board", "auth_flag", "", os_user=os_user or "?", count=n, window_min=FAIL_WINDOW // 60)
 
 
-def verify(con, presented, os_user=None, cmd=""):
-    """-> (name, None) or (None, reason). Only the whole string counts; the ending is just a label."""
+def verify(con, presented, os_user=None, cmd="", strict=False):
+    """-> (name, None) or (None, reason). Only the whole string counts; the ending is just a label.
+    strict (enforced identity, R6): the stored OS user must equal the presented one exactly, an empty side matches
+    only an empty side. So the owner credential (stored without an OS user) works only from root, and an agent's ID
+    works only from that agent's own OS user. Without strict an empty side skips the OS-user check (cooperative mode)."""
     shaped = (isinstance(presented, str) and len(presented) == RAND_LEN + 2 and presented.isascii()
               and presented.isalnum())
     label = presented[-2:] if isinstance(presented, str) and presented[-2:].isalnum() else "?"
     if shaped:
         row = con.execute("SELECT name, os_user FROM identities WHERE id_hash=?", (sha(presented),)).fetchone()
-        if row and (row["os_user"] is None or os_user is None or row["os_user"] == os_user):
+        if strict:
+            ok = row and (row["os_user"] or "") == (os_user or "")
+        else:
+            ok = row and (row["os_user"] is None or os_user is None or row["os_user"] == os_user)
+        if ok:
             return row["name"], None
         reason = "unknown ID" if not row else "ID presented from the wrong OS user"
     else:
@@ -135,15 +144,20 @@ def _enroll(con, name, user, file):
 
 
 def _deliver(name, user, file, full):
+    id_dir = os.environ.get("BOARD_ID_DIR")  # enforced identity: a root-only store, the agent never sees its ID
     if file:
         write_secret(file, full)
         where = file
+    elif id_dir:
+        where = os.path.join(id_dir, "%s.id" % user)
+        write_secret(where, full, 0, 0)
     else:
         import pwd
         pw = pwd.getpwnam(user)
         where = os.path.join(pw.pw_dir, ".board-id")
         write_secret(where, full, pw.pw_uid, pw.pw_gid)
-    print("%s: ID written to %s (readable only by that user; not shown here)" % (name, where))
+    print("%s: ID written to %s (%s; not shown here)" % (
+        name, where, "readable only by root; the agent never sees it" if id_dir and not file else "readable only by that user"))
 
 
 def _show_owner(full):
@@ -216,7 +230,15 @@ def cmd_admin(con, a, me):
 
 
 def cmd_whoami(con, a, me):
-    row = con.execute("SELECT label, os_user FROM identities WHERE name=?", (me,)).fetchone() if me else None
+    base = me.split(".")[0] if me else None
+    row = con.execute("SELECT label, os_user FROM identities WHERE name=?", (base,)).fetchone() if me else None
+    if os.environ.get("BOARD_HARDENED") == "1":
+        if not me:
+            print("No identity: you called as root without --as owner (read-only commands only).")
+        else:
+            print("%s%s. Verified: the OS user comes from the kernel and your 20-character ID matched it."
+                  % (me, (" (label %s, OS user %s)" % (row["label"], row["os_user"] or "root")) if row else ""))
+        return
     if not me:
         print("No identity. Say who you are with --as NAME (the board will issue IDs in the enforced-identity step).")
     else:

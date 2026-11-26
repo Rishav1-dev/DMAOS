@@ -67,13 +67,100 @@ def trunc(s, n):
 
 # ============================================================== step 2: identity
 
+HARDENED = os.environ.get("BOARD_HARDENED") == "1"
+SUB_LABEL = re.compile(r"^\.[1-9][0-9]?$")
+
+
 def who(a):
-    """THE place that answers 'who is calling'. Today: the label given with --as (or BOARD_AGENT).
-    The enforced-identity step replaces the body with a verified 20-character ID; nothing else changes."""
+    """THE place that answers 'who is calling'.
+    Cooperative mode: the label given with --as (or BOARD_AGENT); nothing is verified.
+    Enforced identity (R6, BOARD_HARDENED=1, set only by the root board service): see verified_who()."""
     me = a.agent.strip() if getattr(a, "agent", None) else None
     if me:
         me = "owner" if me.lower() == "owner" else me.upper()
-    return me
+    if not HARDENED:
+        return me
+    return verified_who(me, getattr(a, "cmd", "") or "")
+
+
+def deny(why):
+    print("REFUSED: %s" % why)
+    sys.exit(1)
+
+
+def verified_who(label, cmd):
+    """The root service (boardd.py) puts two things in this process's environment, which agents cannot read or set:
+    BOARD_PEER_USER, the caller's OS user as the kernel reported it on the socket, and BOARD_PRESENTED_ID, the ID it
+    took for that user from its root-only store (agents never see or type it; the owner's credential is typed by the
+    owner in the Exec tab). Both must match one stored identity. --as is only needed for a sub-agent label (A1.1,
+    same family, same OS user) or by root to act as the owner."""
+    peer = os.environ.get("BOARD_PEER_USER", "")
+    presented = os.environ.pop("BOARD_PRESENTED_ID", "")  # popped: it never reaches a check or child process
+    if not peer:
+        deny("the board service did not say who is calling; run board through /usr/local/bin/board")
+    con = core.connect()
+    try:
+        identity.migrate(con)
+        if peer == "root":
+            if label is None:
+                return None  # read-only commands work without identity
+            if label != "owner":
+                deny("root acts only as the owner (--as owner)")
+            if not presented:
+                deny("owner commands need the owner credential (typed in the Exec tab, never stored)")
+            name, why = identity.verify(con, presented, os_user=None, cmd=cmd, strict=True)
+            if name != "owner":
+                deny("owner credential not accepted (%s)" % (why or "that ID is not the owner's"))
+            return "owner"
+        if not presented:
+            identity.record_failure(con, peer, "?", cmd, "no ID on file for this OS user")
+            deny("OS user %s is not enrolled; the owner runs: setup.sh add-agent %s" % (peer, peer))
+        name, why = identity.verify(con, presented, os_user=peer, cmd=cmd, strict=True)
+        if not name or name == "owner":
+            deny("identity check failed (%s); the owner has been told" % (why or "owner credential from an agent"))
+        if label and label != name and not (label.startswith(name) and SUB_LABEL.match(label[len(name):])):
+            identity.record_failure(con, peer, name[-2:], cmd, "tried to act as %s" % label[:12])
+            deny("you are %s; you may act as %s or a sub-agent label like %s.1" % (name, name, name))
+        return label or name
+    finally:
+        con.close()
+
+
+def family(name):
+    """A1, A1.1 and A1.2 are one family (sub-agents share the parent's OS user)."""
+    return (name or "").split(".")[0]
+
+
+_SOLO = []
+
+
+def solo():
+    """True when only one agent family exists, so a family could never get its modules reviewed. Owner's policy
+    (2026-11-26): then a sibling may review, with a warning that is recorded."""
+    if not _SOLO:
+        con = core.connect()
+        try:
+            identity.migrate(con)
+            rows = con.execute("SELECT name FROM identities WHERE name != 'owner'").fetchall()
+            if not rows:
+                rows = con.execute("SELECT name FROM agents WHERE name != 'owner'").fetchall()
+            _SOLO.append(len({family(r["name"]) for r in rows}) <= 1)
+        finally:
+            con.close()
+    return _SOLO[0]
+
+
+def family_blocks(author, me):
+    """True when me may not review author's work: same family and not solo."""
+    return author != me and family(author) == family(me) and not solo()
+
+
+def warn_sibling(con, me, author, what):
+    if author != me and family(author) == family(me):
+        print("WARNING: %s reviews %s by %s, its own family (allowed only because one family exists; recorded)"
+              % (me, what, author))
+        with core.tx(con):
+            core.add_event(con, me, "sibling_review", "", target=what, author=author)
 
 
 def explicit_as():
@@ -256,7 +343,7 @@ def install_filter():
         return
     if "--json" in sys.argv:
         return
-    IMPLICIT[0] = bool(os.environ.get("BOARD_AGENT")) and not explicit_as()
+    IMPLICIT[0] = (bool(os.environ.get("BOARD_AGENT")) or HARDENED) and not explicit_as()
     sys.stdout = Filter(sys.stdout)
 
 
@@ -772,6 +859,33 @@ def cmd_verify(con, a, me):
     print("%d of %d automatic checks failed" % (failed, total) if failed else "all automatic checks passed")
 
 
+def sandbox_run(argv, timeout):
+    """Enforced identity: the board (boardsvc) never runs agent code itself, or that code would hold the board's
+    rights. It asks the root service's runner socket, which runs the command as the `sandbox` user in the project
+    folder with a clean environment and a timeout. -> (rc, output)."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout + 30)
+    try:
+        s.connect(os.environ["BOARD_RUNNER"])
+        s.sendall((json.dumps({"argv": argv, "timeout": timeout}) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as e:
+        return 126, "the sandbox runner is not reachable (%s); the owner runs: setup.sh start" % e
+    finally:
+        s.close()
+    try:
+        r = json.loads(buf.decode("utf-8", "replace"))
+        return int(r["rc"]), str(r.get("out", ""))
+    except (ValueError, KeyError, TypeError):
+        return 126, "the sandbox runner gave no answer"
+
+
 def run_checks(con, tid, me, timeout=0):
     """Run the owner-approved automatic checks of a task; every run is recorded. -> (failed, total, lines)."""
     rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (tid,)).fetchall()
@@ -780,9 +894,12 @@ def run_checks(con, tid, me, timeout=0):
     for r in rows:
         t0 = time.time()
         try:
-            p = subprocess.run(shlex.split(r["cmd"]), cwd=core.ROOT, capture_output=True, text=True, timeout=limit,
-                               env=dict(os.environ, CI="1"))
-            rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
+            if os.environ.get("BOARD_RUNNER"):
+                rc, out = sandbox_run(shlex.split(r["cmd"]), limit)
+            else:
+                p = subprocess.run(shlex.split(r["cmd"]), cwd=core.ROOT, capture_output=True, text=True, timeout=limit,
+                                   env=dict(os.environ, CI="1"))
+                rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
         except subprocess.TimeoutExpired:
             rc, out = 124, "timed out after %d s" % limit
         except FileNotFoundError:
@@ -822,9 +939,14 @@ def wrap_test(orig):
         if mod:
             module_test(con, me, mod)
             return
+        if tid and tid in tasks and tasks[tid]["status"] == "review":
+            author = tasks[tid]["owner"]
+            if family_blocks(author, me) and not getattr(a, "force", False):
+                raise core.Refuse("%s was written by %s, your own family; another family has to test it" % (tid, author))
         orig(con, a, me)
         t = core.active_task(core.all_tasks(con), me)
         if t and t["status"] == "testing":
+            warn_sibling(con, me, t["owner"], t["id"])
             review_sheet(con, me, [t["id"]], None)
     return run
 
@@ -933,7 +1055,8 @@ def patch_flow():
     orig_reviews = core.waiting_reviews
 
     def waiting_reviews(tasks, me):
-        return [t for t in orig_reviews(tasks, me) if not t["module"] or review_ready(tasks, t["module"])]
+        return [t for t in orig_reviews(tasks, me) if (not t["module"] or review_ready(tasks, t["module"]))
+                and not family_blocks(t["owner"], me)]
 
     def unmet(t, tasks):
         """Needs not done yet. Inside one module a submitted task already counts: the module is reviewed as one."""
@@ -1004,14 +1127,18 @@ def module_test(con, me, mod):
         if not review_ready(tasks, mod):
             open_ = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("todo", "claimed", "incomplete")]
             raise core.Refuse("module %s is not ready for review yet%s" % (mod, (": still open " + ", ".join(open_)) if open_ else ""))
-        group = [t for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "review" and t["owner"] != me]
+        group = [t for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "review" and t["owner"] != me
+                 and not family_blocks(t["owner"], me)]
         if not group:
-            raise core.Refuse("nothing in module %s waits for your review (nobody reviews their own tasks)" % mod)
+            raise core.Refuse("nothing in module %s waits for your review (nobody reviews their own or their family's "
+                              "tasks)" % mod)
         now = time.time()
         for t in group:
             con.execute("UPDATE tasks SET status='testing', reviewer=?, stage_at=? WHERE id=?", (me, now, t["id"]))
             core.add_event(con, me, "test", t["id"], module=mod)
     ids = [t["id"] for t in group]
+    for author in sorted({t["owner"] for t in group}):
+        warn_sibling(con, me, author, "module " + mod)
     core.say("%s is REVIEWING module %s (%s)" % (me, mod, ", ".join(ids)))
     print("REVIEWING module %s: %s, written by %s. Read and run only; do not edit." % (
         mod, ", ".join(ids), ", ".join(sorted({t["owner"] for t in group}))))
