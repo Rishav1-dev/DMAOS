@@ -7,6 +7,7 @@
 #   sh setup.sh install [--yes]        users, permissions, code to /opt/dmaos, database to boardsvc, IDs, service
 #   sh setup.sh start   [--yes]        after a container restart: recreate missing users and dirs, start the service
 #   sh setup.sh stop    [--yes]        stop the service (agents then get "service not running")
+#   sh setup.sh restart [--yes]        stop and start the service (after an update)
 #   sh setup.sh status                 what is installed and running (read-only)
 #   sh setup.sh verify                 the wall checks (runs read attempts as each user; changes nothing)
 #   sh setup.sh add-agent agentN [--yes]   one more agent (N = the next number, 1 to 9)
@@ -41,6 +42,8 @@ RUNDIR=/run/dmaos
 RUNNERDIR=/run/dmaos-runner
 LOGDIR=/var/log/dmaos
 PIDFILE=$RUNDIR/boardd.pid
+DASHPID=$DBDIR/dashboard.pid          # written by the dashboard itself (boardsvc cannot write /run/dmaos)
+DASH_PORT=${DASH_PORT:-4747}
 DC_VERSION=${DC_VERSION:-0.3.1}
 CLIENT=/usr/local/bin/board
 
@@ -57,11 +60,12 @@ if [ -f "$CONFDIR/board.env" ] && [ "$CMD" != install ] && [ "$CMD" != update ];
   saved=$(sed -n 's/^AGENTS=//p' "$CONFDIR/board.env")
   AGENTS=${saved:-$AGENTS}
 fi
-YES=0; INSTALL_DC=0; ARG=""
+YES=0; INSTALL_DC=0; FULL=0; ARG=""
 for x in "$@"; do
   case "$x" in
     --yes) YES=1 ;;
     --install-dc) INSTALL_DC=1 ;;
+    --full) FULL=1 ;;
     -*) echo "unknown option $x" >&2; exit 2 ;;
     *) ARG=$x ;;
   esac
@@ -127,6 +131,10 @@ users() {
     n=$(agent_num "$a"); [ -n "$n" ] || die "agent names are agent1 ... agent9, not $a"
     ensure_user "$a" $((UID_OWNER + n)) "/home/$a" /bin/bash dmaos,boardusers
   done
+  # homes closed to everyone else: VS Code keeps its server and connection tokens in the owner's home, and an
+  # agent has no business in another agent's home
+  if [ -d /home/owner ]; then run chmod 0700 "/home/owner"; fi
+  for a in $AGENTS; do if [ -d "/home/$a" ]; then run chmod 0700 "/home/$a"; fi; done
   # useradd leaves the password locked; make sure of it
   for u in boardsvc sandbox owner $AGENTS; do
     if id "$u" >/dev/null 2>&1; then run passwd -q -l "$u"; fi
@@ -135,13 +143,13 @@ users() {
 
 # ------------------------------------------------------------------ code, database, config
 
-CODE_FILES="board.py board_extra.py board_v3.py board_plan.py board_identity.py board_web.py board.config.json LICENSE"
+CODE_FILES="board.py board_extra.py board_v3.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
 
 stage_code() {  # dest
   mkdir -p "$1/setup" "$1/dashboard"
   for f in $CODE_FILES; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$1/$f"; done
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
-  cp "$ME/boardd.py" "$ME/board_client.py" "$ME/setup.sh" "$1/setup/"
+  cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$1/setup/"  # from SRC, never run
 }
 
 install_code() {
@@ -197,6 +205,7 @@ RUN_DIR=$RUNDIR
 RUNNER_DIR=$RUNNERDIR
 LOG=$LOGDIR/boardd.log
 AGENTS=$AGENTS
+SRC=$SRC
 EOF
     chmod 0644 "$CONFDIR/board.env.tmp"; mv "$CONFDIR/board.env.tmp" "$CONFDIR/board.env"
   fi
@@ -231,7 +240,7 @@ install_client() {
     [ $YES = 1 ] && readlink "$CLIENT" > "$CONFDIR/board.previous-link"
   fi
   run rm -f "$CLIENT"
-  run cp "$ME/board_client.py" "$CLIENT"
+  run cp "$SRC/setup/board_client.py" "$CLIENT"
   run chown root:root "$CLIENT"
   run chmod 0755 "$CLIENT"
 }
@@ -284,7 +293,7 @@ running() {
 }
 
 start_service() {
-  if running; then say "Service: already running (pid $(cat "$PIDFILE"))"; return 0; fi
+  if running; then say "Service: already running (pid $(cat "$PIDFILE"))"; start_dashboard; return 0; fi
   plan "start $CODE/setup/boardd.py as root (it runs the board as boardsvc and checks as sandbox)"
   if [ $YES = 1 ]; then
     setsid python3 "$CODE/setup/boardd.py" </dev/null >>"$LOGDIR/boardd.out" 2>&1 &
@@ -293,11 +302,40 @@ start_service() {
     if running && [ -S "$RUNDIR/board.sock" ]; then say "  running (pid $(cat "$PIDFILE"))"
     else die "the service did not start; see $LOGDIR/boardd.out"; fi
   fi
+  start_dashboard
 }
 
 stop_service() {
   if running; then run kill "$(cat "$PIDFILE")"; else say "Service: not running"; fi
   [ $YES = 1 ] && rm -f "$PIDFILE"
+  stop_dashboard
+  return 0
+}
+
+# ------------------------------------------------------------------ dashboard (read-only, as boardsvc)
+
+dash_running() {
+  [ -f "$DASHPID" ] || return 1
+  dpid=$(cat "$DASHPID" 2>/dev/null) || return 1
+  [ -n "$dpid" ] && [ -r "/proc/$dpid/cmdline" ] || return 1   # the process has gone: no error, just "not running"
+  tr '\0' ' ' < "/proc/$dpid/cmdline" 2>/dev/null | grep -q "board.py serve"
+}
+
+start_dashboard() {
+  if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"; return 0; fi
+  plan "start the dashboard (read-only, as boardsvc) on port $DASH_PORT"
+  if [ $YES = 1 ]; then
+    runuser -u boardsvc -- sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$DASHPID" \
+      env HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
+      setsid python3 "$CODE/board.py" serve --host 0.0.0.0 --port "$DASH_PORT" </dev/null >>"$LOGDIR/dashboard.out" 2>&1 &
+    i=0; while [ $i -lt 15 ] && ! dash_running; do sleep 0.2; i=$((i + 1)); done
+    if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"
+    else warn "the dashboard did not start (is port $DASH_PORT in use?); see $LOGDIR/dashboard.out"; fi
+  fi
+}
+
+stop_dashboard() {
+  if dash_running; then run kill "$(cat "$DASHPID")"; fi
   return 0
 }
 
@@ -367,7 +405,13 @@ verify() {
     try_as "$a" no  "cannot act as the owner"         "$CLIENT" whoami --as owner
     try_as "$a" yes "can write the project"           test -w "$PROJECT"
   done
+  for a in $AGENTS; do try_as "$a" no "cannot list the owner's home" ls /home/owner; done
   set -- $AGENTS
+  if [ $# -ge 2 ]; then try_as "$1" no "cannot list another agent's home" ls "/home/$2"; fi
+  # VS Code (attached as owner) opens local sockets; none may be usable by an agent
+  open=$(find /tmp /run -maxdepth 3 -type s -user owner \( -perm -o+w -o \( -group dmaos -perm -g+w \) \) 2>/dev/null)
+  if [ -z "$open" ]; then say "  ok    no socket of the owner is open to agents"
+  else say "  FAIL  sockets of the owner open to agents: $open"; FAILS=$((FAILS + 1)); fi
   if [ $# -ge 2 ]; then
     try_as "$1" no "cannot act as $2's label"         "$CLIENT" whoami --as "A$(agent_num "$2")"
   fi
@@ -401,8 +445,22 @@ case "$CMD" in
     ;;
   stop)
     need_root; stop_service ;;
+  restart)
+    need_root
+    [ -f "$CONFDIR/board.env" ] && [ -d "$CODE" ] || die "not installed: run setup.sh install first"
+    stop_service
+    i=0; while [ $YES = 1 ] && running && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+    users; run_dirs   # like start: wall changes in a new setup.sh (users, homes, folders) apply on every restart
+    start_service
+    ;;
   status)
     need_root
+    if running; then say "Board service: RUNNING (pid $(cat "$PIDFILE"))"
+    else say "Board service: STOPPED   start it: board service start --owner"; fi
+    if dash_running; then say "Dashboard: RUNNING  http://localhost:$DASH_PORT"
+    else say "Dashboard: STOPPED   it starts with the service"; fi
+    say "Agents: $(ls "$IDDIR" 2>/dev/null | grep -c '\.id$') enrolled (board agent list)"
+    if [ $FULL = 0 ]; then say "Details: board service status --full"; exit 0; fi
     for u in boardsvc sandbox owner $AGENTS; do
       if id "$u" >/dev/null 2>&1; then say "user  $u: $(id "$u")"; else say "user  $u: missing"; fi
     done
@@ -436,7 +494,13 @@ case "$CMD" in
     say "Diff from the installed code ($CODE) to the source ($SRC):"
     diff -ru -x INSTALLED.md5 "$CODE" "$tmp" || true
     rm -rf "$tmp"
-    if [ $YES = 1 ]; then install_code; say "Restart the service to load it: setup.sh stop --yes && setup.sh start --yes"
+    if [ $YES = 1 ]; then
+      install_code
+      # remember the source folder (board update uses it) and refresh the client (/usr/local/bin/board)
+      if grep -q '^SRC=' "$CONFDIR/board.env"; then sed -i "s|^SRC=.*|SRC=$SRC|" "$CONFDIR/board.env"
+      else echo "SRC=$SRC" >> "$CONFDIR/board.env"; fi
+      install_client
+      say "Load it with one command: board service restart --yes   (board update --yes does both next time)"
     else say "Read the diff above. To install it: setup.sh update --yes"; fi
     ;;
   uninstall)

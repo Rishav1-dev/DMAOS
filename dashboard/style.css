@@ -107,3 +107,7 @@ table.code tr.del{background:rgba(255,107,107,.13)}
 table.code tr.hunk td{color:var(--accent);background:rgba(110,168,255,.09);padding-top:3px;padding-bottom:3px}
 table.code tr.meta td{color:var(--mut)}
 .note{padding:16px;color:var(--mut)}
+
+/* diffs: changes no task declared, listed apart */
+.outside{margin-top:14px;border-top:1px dashed var(--line);padding-top:4px}
+.outside h2{color:var(--warn)}

@@ -355,22 +355,22 @@ def undeclared_since(since, tracked, limit=40):
     return out
 
 
-def capture_diffs(con, t, stage):
-    """Diff the task's files against the claim-time snapshot and store the result. Returns the changed paths."""
+def file_diffs(con, t):
+    """The task's files against its claim-time snapshot: (paths looked at, [(path, kind, added, removed, diff)]).
+    Nothing is stored: capture_diffs stores it at submit, the dashboard shows it live while the task runs."""
     tid = t["id"]
     snaps = {r["path"]: r["content"] for r in con.execute("SELECT path, content FROM snapshots WHERE task=?", (tid,))
              if r["path"]}
     declared = core.jl(t["files"])
     paths = sorted(set(snaps) | set(tracked_files(declared + core.jl(t["changed"]))))
-    rows, changed = [], []
+    out = []
     for p in paths:
         full = os.path.join(core.ROOT, p)
         base = snaps.get(p)
         exists = os.path.isfile(full)
         if sensitive(p):
             if exists and mtime(p) >= (t["claimed_at"] or 0):
-                rows.append((tid, p, "withheld", 0, 0, "(sensitive file: content is never stored or shown)", stage, time.time()))
-                changed.append(p)
+                out.append((p, "withheld", 0, 0, "(sensitive file: content is never stored or shown)"))
             continue
         if not exists:
             if base is None:
@@ -380,8 +380,7 @@ def capture_diffs(con, t, stage):
             cur, why = read_text(full)
             if cur is None:
                 if mtime(p) >= (t["claimed_at"] or 0):
-                    rows.append((tid, p, "binary", 0, 0, "(%s file: no text diff)" % why, stage, time.time()))
-                    changed.append(p)
+                    out.append((p, "binary", 0, 0, "(%s file: no text diff)" % why))
                 continue
             kind = "added" if base is None else "modified"
         if base is not None and base == cur:
@@ -394,11 +393,28 @@ def capture_diffs(con, t, stage):
             diff = diff[:MAX_DIFF_CHARS] + "\n... diff truncated ...\n"
         add = sum(1 for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
         rem = sum(1 for ln in diff.splitlines() if ln.startswith("-") and not ln.startswith("---"))
-        rows.append((tid, p, kind, add, rem, diff, stage, time.time()))
-        changed.append(p)
-    tracked = set(paths)
+        out.append((p, kind, add, rem, diff))
+    return paths, out
+
+
+def declared_anywhere(con):
+    """Every file some task on the board declared (its changes belong to that task, never to another one)."""
+    out = set()
+    for r in con.execute("SELECT files FROM tasks"):
+        out.update(tracked_files(core.jl(r["files"])))
+    return out
+
+
+def capture_diffs(con, t, stage):
+    """Diff the task's files against the claim-time snapshot and store the result. Returns the changed paths."""
+    tid = t["id"]
+    paths, found = file_diffs(con, t)
+    now = time.time()
+    rows = [(tid, p, kind, add, rem, diff, stage, now) for p, kind, add, rem, diff in found]
+    changed = [p for p, _, _, _, _ in found]
+    tracked = set(paths) | declared_anywhere(con)  # another task's file is that task's business, not this one's
     for p in undeclared_since(t["claimed_at"] or time.time(), tracked):
-        rows.append((tid, p, "undeclared", 0, 0, "(changed while this task ran, but not declared by it)", stage, time.time()))
+        rows.append((tid, p, "undeclared", 0, 0, "(changed while this task ran; no task declared it)", stage, now))
     with core.tx(con):
         con.execute("DELETE FROM diffs WHERE task=?", (tid,))
         con.executemany("INSERT INTO diffs(task,path,kind,added,removed,diff,stage,at) VALUES(?,?,?,?,?,?,?,?)", rows)
@@ -541,6 +557,7 @@ Use the board command for everything below, always with --as {name}. Every tool 
   - chain dependent steps in ONE command (write && check && submit);
   - do not read files the brief already shows you.
 
+0. If the board says PLANNING, follow it: interview the owner, write the plan (board plan format), board plan submit PATH.
 1. Start with: board wait --as {name}. It hands you your work (the brief is printed with it).
 2. Work only on the files your task lists. Check your work with: board try --as {name} (it runs the owner-approved
    checks and may add a note from the board, such as a split suggestion).

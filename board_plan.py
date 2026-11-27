@@ -112,7 +112,13 @@ def features(con, t):
     return spec / 400.0, asserts, heavy, _code_score(t)
 
 
+SIZE_UNITS = {"S": 1, "M": 2, "L": 4}  # the size a plan gave the task (planning phase)
+
+
 def units(con, t):
+    size = t["size"] if "size" in t.keys() else None
+    if size in SIZE_UNITS:
+        return float(SIZE_UNITS[size])
     s, a, h, b = features(con, t)
     return round(1 + s + 0.15 * a + 3 * h + 0.1 * b, 2)
 
@@ -219,6 +225,7 @@ def cmd_balance(con, a, me):
             "tasks %s" % "+".join(ids) for _, k, n, ids in plan[ag]) or "-"))
     if not a.apply:
         print("(a plan only: board balance --agents %s --apply --as owner applies it)" % ",".join(agents))
+        print("To leave it as it is: do nothing")
         return
     v3.require_owner(me, "board balance --apply")
     with core.tx(con):

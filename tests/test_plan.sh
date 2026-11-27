@@ -1,0 +1,347 @@
+#!/bin/sh
+# Tests for the planning phase (board_project.py): naming, the plan file parser and validator, the phase gate,
+# board plan submit/show/reject/approve, additions, owner footers. Throwaway boards under /tmp only.
+#   sh DMAOS-staging/DMAOS/tests/test_plan.sh
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$HERE/.." && pwd)"
+B="python3 $SRC/board.py"
+T=/tmp/board-plan-tests
+FAILS=0
+ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -14; FAILS=$((FAILS+1)); fi; }
+no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | head -14; FAILS=$((FAILS+1)); else echo "PASS  $1"; fi; }
+unset BOARD_AGENT BOARD_VERBOSE BOARD_ACCEPT_UNSIGNED BOARD_ENFORCE BOARD_AUTO_NEXT BOARD_HARDENED BOARD_PEER_USER \
+      BOARD_PRESENTED_ID BOARD_RUNNER BOARD_ID_DIR
+fresh() {
+  rm -rf $T; mkdir -p $T/proj/src/auth $T/proj/src/cart $T/out $T/db
+  export BOARD_DB=$T/db/b.db BOARD_OUT=$T/out BOARD_ROOT=$T/proj BOARD_CONTAINER_LOG=$T/log.txt
+}
+# PY 'python code using p (board_project)'
+PY() { python3 -c "import sys, json; sys.path.insert(0, '$SRC'); import board_project as p
+$1" 2>&1; }
+sql() { python3 -c "import sqlite3, sys; c = sqlite3.connect('$T/db/b.db'); c.execute(sys.argv[1]); c.commit()" "$1"; }
+
+echo "== naming"
+ok "letters 1 26 27 28 52 53 702" "$(PY 'print(*[p.module_letters(n) for n in (1, 26, 27, 28, 52, 53, 702)])')" "^A Z AA BA ZA AB ZZ$"
+ok "numbers invert letters" "$(PY 'print(p.module_number("BA"), p.module_number("ZA"), p.module_number("A1"), p.module_number(""))')" "^28 52 0 0$"
+ok "every number round-trips" "$(PY 'print(all(p.module_number(p.module_letters(n)) == n for n in range(1, 800)))')" "^True$"
+ok "task parts" "$(PY 'print(p.task_parts("TAA12"), p.task_parts("T5"), p.task_parts("TA0"))')" "^('AA', 12) None None$"
+fresh
+$B add "Login" --files src/auth/login.py --as owner >/dev/null
+sql "UPDATE tasks SET id='TA1'"
+ok "compact claim line keeps TA1" "$($B claim TA1 --as A1)" 'Claimed TA1 "Login"'
+
+echo "== parser"
+# PYF 'code' args...: python with board_project as p and board as core
+PYF() { c=$1; shift; python3 -c "import sys, json; sys.path.insert(0, '$SRC'); import board as core, board_project as p; p.core = core
+$c" "$@" 2>&1; }
+parsef() { PYF "plan, errs = p.parse(open(sys.argv[1], encoding='utf-8', newline='').read())
+print('\n'.join(errs) if errs else 'OK ' + json.dumps(plan, sort_keys=True))" "$1"; }
+P=/tmp/board-plan-samples; rm -rf $P; mkdir -p $P  # outside $T: fresh() deletes $T
+cat > $P/good.plan <<'EOF'
+# comments and blank lines are ignored
+
+project: Shop app | estimate: about 30 hours for 2 agents
+module A: Auth | folders: src/auth/ | about: login, logout, sessions
+--TA1: Login form | files: src/auth/login.py | size: M | about: form posts to /login, errors shown inline
+----check: python3 -m pytest tests/test_login.py
+----check manual: the error message is readable on mobile
+--TA2: Logout | files: src/auth/logout.py | needs: TA1 | size: S
+module B: Cart | folders: src/cart/
+--TB1: Cart model | files: src/cart/model.py | needs: TA1 | size: L
+EOF
+out=$(parsef $P/good.plan)
+ok "the sample plan parses" "$out" "^OK "
+ok "it has the tasks in order" "$(PYF 'plan, e = p.parse(open(sys.argv[1]).read()); print([t["id"] for m in plan["modules"] for t in m["tasks"]])' $P/good.plan)" "\['TA1', 'TA2', 'TB1'\]"
+ok "fields land where they belong" "$(PYF 'plan, e = p.parse(open(sys.argv[1]).read()); m = plan["modules"][0]; t = m["tasks"][0]; print(plan["project"], "|", plan["estimate"], "|", m["letters"], m["title"], m["folders"], m["about"], "|", t["files"], t["size"], t["needs"], m["tasks"][1]["needs"], t["about"])' $P/good.plan)" "^Shop app | about 30 hours for 2 agents | A Auth \['src/auth/'\] login, logout, sessions | \['src/auth/login.py'\] M \[\] \['TA1'\] form posts to /login, errors shown inline$"
+ok "checks: automatic and manual" "$(PYF 'plan, e = p.parse(open(sys.argv[1]).read()); print(plan["modules"][0]["tasks"][0]["checks"])' $P/good.plan)" "\[{'cmd': 'python3 -m pytest tests/test_login.py', 'text': 'python3 -m pytest tests/test_login.py'}, {'cmd': '', 'text': 'the error message is readable on mobile'}\]"
+
+bad() {  # bad NAME EXPECTED BODY (printf format)
+  printf "$3" > $P/bad.plan; ok "error: $1" "$(parsef $P/bad.plan)" "$2"; }
+bad "project must come first" "^line 1: the project: line must come first, once" 'module A: X | folders: a/\nproject: P\n'
+bad "only one project line" "^line 2: the project: line must come first, once" 'project: P\nproject: Q\n'
+bad "task before any module" "^line 2: a task must come after a module line" 'project: P\n--TA1: x | files: a/x | size: S\n'
+bad "check before any task" "^line 3: a check must come after a task line" 'project: P\nmodule A: X | folders: a/\n----check: ls\n'
+bad "unreadable line" "^line 3: cannot read this line" 'project: P\nmodule A: X | folders: a/\nhello world\n'
+bad "unknown field" "^line 3: unknown field 'colour'" 'project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S | colour: red\n'
+bad "missing files" "^line 3: missing files" 'project: P\nmodule A: X | folders: a/\n--TA1: x | size: S\n'
+bad "missing size" "^line 3: missing size" 'project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x\n'
+bad "missing folders" "^line 2: missing folders" 'project: P\nmodule A: X\n'
+bad "missing title" "^line 3: missing title" 'project: P\nmodule A: X | folders: a/\n--TA1: | files: a/x | size: S\n'
+bad "bad size" "^line 3: size must be S, M or L" 'project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: XL\n'
+bad "module out of order" "^line 2: module B comes before module A" 'project: P\nmodule B: X | folders: b/\n'
+bad "task out of order" "^line 4: TA3 comes before TA2" 'project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S\n--TA3: y | files: a/y | size: S\n'
+bad "task under the wrong module" "^line 3: TB1 belongs to module B, not A" 'project: P\nmodule A: X | folders: a/\n--TB1: x | files: a/x | size: S\n'
+bad "folder with .." "^line 2: folder ../x must be relative, without .." 'project: P\nmodule A: X | folders: ../x\n'
+bad "absolute folder" "^line 2: folder /etc must be relative, without .." 'project: P\nmodule A: X | folders: /etc\n'
+long=$(python3 -c "print('x' * 301)")
+bad "title too long" "^line 3: text longer than 300 characters" "$(printf 'project: P\nmodule A: X | folders: a/\n--TA1: %s | files: a/x | size: S\n' "$long")"
+printf 'project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S\n--TA3: y | files: a/y | size: S\n----check: ls\nnonsense\n' > $P/many.plan
+ok "every problem is reported at once" "$(parsef $P/many.plan | wc -l | tr -d ' ')" "^2$"
+
+echo "== parser: inputs people will really send"
+python3 -c "import sys; s = open(sys.argv[1]).read().replace(' | ', ' |\t').replace('\n', '  \r\n'); open(sys.argv[2], 'w', newline='').write(s)" $P/good.plan $P/crlf.plan
+ok "Windows line endings, tabs and trailing spaces parse" "$(parsef $P/crlf.plan)" "^OK "
+ok "Windows line endings, tabs and trailing spaces parse the same" "$(parsef $P/crlf.plan)" "^$(parsef $P/good.plan | sed 's/[][\\.*^$]/\\&/g')$"
+printf 'PROJECT: p\nmodule a: auth | Folders: src/auth/\n--ta1: login | FILES: src/auth/l.py | Size: m\n' > $P/lower.plan
+ok "lower-case IDs and field names are accepted" "$(PYF 'plan, e = p.parse(open(sys.argv[1]).read()); print(e, plan["modules"][0]["letters"], plan["modules"][0]["tasks"][0]["id"], plan["modules"][0]["tasks"][0]["size"])' $P/lower.plan)" "^\[\] A TA1 M$"
+printf 'project: p\nmodule A: x | folders: a/\n--TA1: y | files: a/y | size: S\n----check: grep x a.py | wc -l\n' > $P/pipe.plan
+ok "a | inside a check command stays in the command" "$(PYF 'plan, e = p.parse(open(sys.argv[1]).read()); print(plan["modules"][0]["tasks"][0]["checks"][0]["cmd"])' $P/pipe.plan)" "^grep x a.py | wc -l$"
+
+echo "== reading the plan file"
+fresh
+readf() { PYF "
+try:
+    print('READ ' + p.read_plan_file(sys.argv[1], sys.argv[2])[:20])
+except core.Refuse as e:
+    print('REFUSED: %s' % e)" "$1" "$T/proj"; }
+echo "SECRET-MARKER-123" > /tmp/board-plan-outside.txt
+cp $P/good.plan $T/proj/plan.txt 2>/dev/null || { mkdir -p $P; }
+cat > $T/proj/plan.txt <<'EOF'
+project: P
+EOF
+ok "a file inside the project is read (relative path)" "$(readf plan.txt)" "^READ project: P"
+ok "an absolute path inside the project is read" "$(readf $T/proj/plan.txt)" "^READ project: P"
+out=$(readf /tmp/board-plan-outside.txt)
+ok "a file outside the project is refused" "$out" "the plan file must be inside the project folder"
+no "... and its content is not echoed" "$out" "SECRET-MARKER"
+ln -s /tmp/board-plan-outside.txt $T/proj/link.plan
+out=$(readf link.plan)
+ok "a link pointing outside is refused" "$out" "the plan file must be inside the project folder"
+no "... and its content is not echoed" "$out" "SECRET-MARKER"
+ok "../ out of the project is refused" "$(readf ../db/b.db)" "the plan file must be inside the project folder"
+ok "a folder is not a plan file" "$(readf src)" "the plan file is not a regular file"
+python3 -c "open('$T/proj/big.plan', 'w').write('x' * (2 * 1024 * 1024 + 1))"
+ok "a file over 2 MB is refused" "$(readf big.plan)" "the plan file is larger than 2 MB"
+python3 -c "open('$T/proj/bin.plan', 'wb').write(b'project: P\x00\xff\xfe SECRET-MARKER')"
+out=$(readf bin.plan)
+ok "a binary file is refused" "$out" "the plan file is not text"
+no "... and its content is not echoed" "$out" "SECRET-MARKER"
+
+echo "== validation"
+# checkp FILE [addition]: errors from check_text on the current board, or [] when clean
+checkp() { python3 -c "import sys; sys.path.insert(0, '$SRC'); import board as core, board_extra as extra; extra.core = core
+v3 = extra.v3(); import board_project as p; p.core, p.v3 = core, v3
+con = core.connect(); plan, errs = p.check_text(con, open(sys.argv[1]).read(), sys.argv[2] == 'add')
+print('\n'.join(errs) if errs else '[]')" "$1" "${2:-new}" 2>&1; }
+newboard() { fresh; $B status --as owner >/dev/null 2>&1; }
+V=$T/v.plan
+vplan() { printf "$1" > $V; }
+newboard
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\nmodule B: Cart | folders: src/cart/\n--TB1: b | files: src/cart/b.py | needs: TA1 | size: M\n'
+ok "a clean two-module plan has no problems" "$(checkp $V)" "^\[\]$"
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\nmodule B: Admin | folders: src/auth/admin/\n--TB1: b | files: src/auth/admin/b.py | size: S\n'
+ok "nested folders overlap" "$(checkp $V)" "^line 4: folder src/auth/admin/ overlaps module A's folder src/auth/"
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/cart/x.py | size: S\n'
+ok "a file outside its module" "$(checkp $V)" "^line 3: src/cart/x.py is outside module A's folders"
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | needs: TZ9 | size: S\n'
+ok "an unknown need" "$(checkp $V)" "^line 3: TA1 needs TZ9, which does not exist"
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | needs: TA2 | size: S\n--TA2: b | files: src/auth/b.py | needs: TA1 | size: S\n'
+ok "a dependency loop is named" "$(checkp $V)" "^dependency loop: TA1 -> TA2 -> TA1$"
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\n--TA2: b | files: src/auth/b.py | size: S\nmodule B: Cart | folders: src/cart/\n--TB1: c | files: src/cart/c.py | size: S\n'
+sql "INSERT INTO settings(key, value) VALUES('plan_max_modules', '1')"
+ok "module limit" "$(checkp $V)" "too many modules: 2 (limit 1)"
+sql "UPDATE settings SET value='9' WHERE key='plan_max_modules'"
+sql "INSERT INTO settings(key, value) VALUES('plan_max_module_tasks', '1')"
+ok "tasks-per-module limit" "$(checkp $V)" "module A has too many tasks: 2 (limit 1)"
+sql "UPDATE settings SET value='9' WHERE key='plan_max_module_tasks'"
+sql "INSERT INTO settings(key, value) VALUES('plan_max_tasks', '2')"
+ok "task limit" "$(checkp $V)" "too many tasks: 3 (limit 2)"
+newboard
+$B add "old work" --files x.py --as owner >/dev/null
+vplan 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\n'
+ok "a new project plan on a board that has work is refused" "$(checkp $V)" "the board already has work: submit this as an addition in the work phase"
+
+echo "== validation: additions"
+newboard
+$B module add A --paths src/auth/ --as owner >/dev/null
+$B add "a1" --files src/auth/a1.py --module A --as owner >/dev/null; sql "UPDATE tasks SET id='TA1' WHERE id='T1'"
+$B add "a2" --files src/auth/a2.py --module A --needs TA1 --as owner >/dev/null; sql "UPDATE tasks SET id='TA2' WHERE id='T2'"
+vplan 'project: P\nmodule A\n--TA3: a3 | files: src/auth/a3.py | needs: TA2 | size: S\nmodule B: Cart | folders: src/cart/\n--TB1: b | files: src/cart/b.py | needs: TA1 | size: M\n'
+ok "an addition continuing A and adding B is clean" "$(checkp $V add)" "^\[\]$"
+vplan 'project: P\nmodule A: Auth again | folders: src/x/\n'
+ok "a titled existing module is refused" "$(checkp $V add)" "^line 2: module A already exists (use a bare 'module A' line to add tasks)"
+vplan 'project: P\nmodule Q\n--TQ1: q | files: q.py | size: S\n'
+ok "a bare unknown module is refused" "$(checkp $V add)" "^line 2: module Q does not exist yet"
+vplan 'project: P\nmodule A\n--TA4: a4 | files: src/auth/a4.py | size: S\n'
+ok "an addition must continue the numbering" "$(checkp $V add)" "^line 3: TA4 comes before TA3"
+vplan 'project: P\nmodule C: Skip | folders: src/c/\n'
+ok "an addition must continue the lettering" "$(checkp $V add)" "^line 2: module C comes before module B"
+vplan 'project: P\nmodule A\n--TA3: a3 | files: src/cart/z.py | size: S\n'
+ok "an addition's files stay inside the board's folders" "$(checkp $V add)" "^line 3: src/cart/z.py is outside module A's folders"
+vplan 'project: P\nmodule B: Under A | folders: src/auth/b/\n'
+ok "an addition's folders cannot overlap the board's" "$(checkp $V add)" "^line 2: folder src/auth/b/ overlaps module A's folder src/auth"
+
+echo "== phase and gate"
+fresh
+ok "a fresh board is in planning" "$($B setting phase)" "^phase = planning$"
+ok "the first agent becomes the planner" "$($B status --as A1)" "^PLANNING: you are the planner. Ask the owner what the project is, how big, its parts. Then write the plan file (format: board plan format) and run board plan submit PATH.$"
+ok "the planner is told again on every command" "$($B whoami --as A1)" "^PLANNING: you are the planner"
+ok "another agent is told who is planning" "$($B status --as A2)" "^A1 is planning the project with the owner; run board wait$"
+out=$($B claim TA1 --as A2)
+ok "work commands are refused in planning" "$out" "REFUSED: the board is in planning (A1 is planning with the owner): run board wait"
+ok "the planner's work commands are refused too" "$($B add "x" --files a.py --as A1)" "REFUSED: the board is in planning"
+no "allowed commands still work in planning" "$($B whoami --as A2)" "REFUSED"
+ok "the owner can switch the phase" "$($B setting phase work --as owner)" "^phase = work$"
+no "in the work phase nobody is gated" "$($B status --as A2)" "is planning"
+ok "an agent cannot switch the phase" "$($B setting phase planning --as A2)" "owner-only"
+ok "only planning or work are phases" "$($B setting phase later --as owner)" "REFUSED"
+$B setting phase planning --as owner >/dev/null
+ok "back in planning the planner is remembered" "$($B status --as A2)" "^A1 is planning"
+$B setting phase work --as owner >/dev/null
+fresh
+$B add "old work" --files a.py --as owner >/dev/null
+ok "a board that starts with the owner's tasks is in work" "$($B setting phase)" "^phase = work$"
+no "and shows no planning banner" "$($B status --as A1)" "PLANNING"
+
+echo "== plan flow"
+fresh
+$B status --as A1 >/dev/null
+ok "plan format prints the format with the example" "$($B plan format --as A1)" "module A: Auth | folders: src/auth/"
+printf 'project: Shop app\nmodule A: Auth | folders: src/auth/\n--TA1: Login | files: src/cart/x.py | size: S\n--TA3: y | files: src/auth/y.py | size: S\n' > $T/proj/plan.txt
+out=$($B plan submit plan.txt --as A1)
+ok "a plan with problems is not accepted, with the count" "$out" "^PLAN NOT ACCEPTED: 2 problems$"
+ok "... and each problem with its line" "$out" "^line 4: TA3 comes before TA2$"
+ok "nothing is stored for a refused plan" "$($B plan show --as owner)" "^No plan is waiting.$"
+ok "only the planner submits in planning" "$($B plan submit plan.txt --as A2)" "only the planner (A1) submits the plan"
+out=$($B plan submit /tmp/board-plan-outside.txt --as A1)
+ok "a plan outside the project is refused" "$out" "the plan file must be inside the project folder"
+no "... without showing its content" "$out" "SECRET-MARKER"
+cp $P/good.plan $T/proj/plan.txt
+out=$($B plan submit plan.txt --as A1)
+ok "a clean plan gets the summary" "$out" '^PLAN v1 from A1: "Shop app", 2 modules, 3 tasks, 2 draft checks$'
+ok "... with both estimates" "$out" "^  planner's estimate: about 30 hours for 2 agents | board's estimate: about .* h for 2 agents$"
+ok "... a line per module" "$out" "^  A Auth (src/auth/) 2 tasks, needs nothing outside A$"
+ok "... cross-module needs named" "$out" "^  B Cart (src/cart/) 1 tasks, needs A$"
+ok "... the distinct check commands" "$out" "^  automatic check commands (distinct): python3 -m pytest tests/test_login.py$"
+ok "... and the planner is told what to say to the owner" "$out" "^Tell the owner: board plan show --owner$"
+ok "the planner's banner says it waits for the owner" "$($B status --as A1)" "^PLAN v1 is waiting for the owner. Tell the owner: board plan show --owner$"
+ok "plan show is owner-only" "$($B plan show --as A1)" "owner-only"
+out=$($B plan show --as owner)
+ok "the owner sees the summary" "$out" '^PLAN v1 from A1'
+ok "... ending with the approve line" "$out" "^To approve:                 board plan approve --owner$"
+ok "... the approve-with-checks line" "$out" "^To approve with its checks: board plan approve --with-checks --owner$"
+ok "... and the reject line" "$out" '^To reject:                  board plan reject --owner --reason "what is wrong"$'
+ok "rejecting needs a reason" "$($B plan reject --as owner)" 'a reason is required: --reason "what is wrong"'
+ok "an agent cannot reject" "$($B plan reject --as A2 --reason x)" "owner-only"
+ok "the owner rejects with a reason" "$($B plan reject --as owner --reason 'B needs a payment task')" "^PLAN v1 rejected. The planner sees your reason on its next board command.$"
+ok "the planner gets the reason first" "$($B status --as A1 | head -1)" "^PLAN REJECTED by the owner: B needs a payment task. Fix the file and run board plan submit PATH again.$"
+no "... only once" "$($B status --as A1)" "PLAN REJECTED"
+printf -- '--TB2: Payment | files: src/cart/pay.py | needs: TB1 | size: M\n' >> $T/proj/plan.txt
+out=$($B plan submit plan.txt --as A1)
+ok "the resubmitted summary leads with what changed" "$out" "^  changed since v1 (rejected): B +1 tasks$"
+$B plan submit plan.txt --as A1 >/dev/null
+ok "a newer submit supersedes the waiting one" "$($B plan show --as owner)" "^PLAN v3 from A1"
+ok "the superseded version is marked" "$(python3 -c "import sqlite3; print(sqlite3.connect('$T/db/b.db').execute('SELECT status FROM plans WHERE ver=2').fetchone()[0])")" "^superseded$"
+$B wait --as A2 --timeout 40 > $T/wait.txt 2>&1 &
+WPID=$!
+sleep 3
+ok "an agent waiting in planning is still waiting" "$(kill -0 $WPID 2>/dev/null && echo waiting)" "^waiting$"
+out=$($B plan approve --as A1)
+ok "an agent cannot approve" "$out" "owner-only"
+out=$($B plan approve --as owner)
+ok "approve creates everything" "$out" "^PLAN v3 APPROVED: 2 modules and 4 tasks created, 2 checks left as drafts. The board is in the work phase.$"
+wait $WPID
+ok "the waiting agent woke up with work" "$(cat $T/wait.txt)" "T[AB][0-9]"
+ok "the phase is work" "$($B setting phase)" "^phase = work$"
+out=$($B module list)
+ok "module A has its folder" "$out" "^A  paths src/auth"
+ok "module B has its folder" "$out" "^B  paths src/cart"
+ok "the brief carries the about text" "$($B brief TA1 --as owner)" "form posts to /login"
+ok "checks are drafts" "$($B check list TA1 --as owner)" "DRAFT"
+ok "needs were kept" "$($B show TB2 --as owner)" "TB1"
+ok "sizes were kept" "$(python3 -c "import sqlite3; print(sqlite3.connect('$T/db/b.db').execute(\"SELECT size FROM tasks WHERE id='TB1'\").fetchone()[0])")" "^L$"
+ok "nothing is left waiting" "$($B plan show --as owner)" "^No plan is waiting.$"
+fresh
+$B status --as A1 >/dev/null
+cp $P/good.plan $T/proj/plan.txt
+$B plan submit plan.txt --as A1 >/dev/null
+ok "approve --with-checks approves the checks" "$($B plan approve --with-checks --as owner)" "2 checks approved"
+no "... so none is a draft" "$($B check list TA1 --as owner)" "DRAFT"
+fresh
+$B status --as A1 >/dev/null
+ok "the owner can release the planner" "$($B plan release --as owner)" "^Planning released: the next agent to use the board becomes the planner.$"
+ok "the next agent becomes the planner" "$($B status --as A2)" "^PLANNING: you are the planner"
+
+echo "== additions"
+fresh
+$B status --as A1 >/dev/null
+cp $P/good.plan $T/proj/plan.txt
+$B plan submit plan.txt --as A1 >/dev/null
+$B plan approve --as owner >/dev/null
+printf 'project: More\nmodule A\n--TA3: Reset password | files: src/auth/reset.py | needs: TA1 | size: S\nmodule C: Orders | folders: src/orders/\n--TC1: Orders | files: src/orders/o.py | needs: TB1 | size: M\n' > $T/proj/add.txt
+out=$($B plan submit add.txt --as A2)
+ok "any agent submits an addition in the work phase" "$out" '^PLAN v2 from A2: "More", 2 modules, 2 tasks, 0 draft checks (an addition to the running board)$'
+ok "the existing module is shown as an addition" "$out" "^  A (existing) + 1 tasks, needs nothing outside A$"
+ok "the owner rejects the addition" "$($B plan reject --as owner --reason 'C is out of scope')" "^PLAN v2 rejected"
+ok "the rejected addition reaches its author in the work phase" "$($B status --as A2)" "^PLAN REJECTED by the owner: C is out of scope."
+$B plan submit add.txt --as A2 >/dev/null
+ok "an approved addition adds exactly its modules and tasks" "$($B plan approve --as owner)" "^PLAN v3 APPROVED: 1 modules and 2 tasks created, 0 checks left as drafts. The board is in the work phase.$"
+ok "the new task is on the board" "$($B show TA3 --as owner)" "Reset password"
+ok "the new module is on the board" "$($B module list)" "^C  paths src/orders"
+printf 'project: More\nmodule A\n--TA5: x | files: src/auth/x.py | size: S\n' > $T/proj/add2.txt
+ok "an addition must continue the module's numbering" "$($B plan submit add2.txt --as A2)" "^line 3: TA5 comes before TA4$"
+printf 'project: More\nmodule A\n--TA4: Needs TA3 | files: src/auth/n.py | needs: TA3 | size: S\n' > $T/proj/add3.txt
+$B plan submit add3.txt --as A2 >/dev/null
+$B remove TA3 --as owner >/dev/null
+out=$($B plan approve --as owner)
+ok "an addition is checked again when it is approved" "$out" "TA4 needs TA3, which does not exist"
+ok "... and nothing is created" "$out" "nothing was created"
+ok "... TA4 is not on the board" "$($B show TA4 --as owner 2>&1)" "REFUSED"
+fresh
+$B setting phase work --as owner >/dev/null
+$B module add A --paths src/auth/ --as owner >/dev/null
+ok "board add --module A names the task TA1" "$($B add "Extra" --files src/auth/x.py --module A --as owner)" "^ADDED TA1 "
+ok "the next one is TA2" "$($B add "Extra 2" --files src/auth/y.py --module A --as owner)" "^ADDED TA2 "
+ok "the renamed task keeps its module" "$(python3 -c "import sqlite3; print(sqlite3.connect('$T/db/b.db').execute(\"SELECT module FROM tasks WHERE id='TA2'\").fetchone()[0])")" "^A$"
+ok "board add without a module keeps the old T<n> names" "$($B add "Loose" --files z.py --as owner)" "^ADDED T[0-9][0-9]* "
+$B module add M1 --paths lib/ --as owner >/dev/null
+ok "a module with an old-style name keeps T<n> too" "$($B add "Old" --files lib/o.py --module M1 --as owner)" "^ADDED T[0-9][0-9]* "
+
+echo "== owner footer, sizes, prompt"
+fresh
+$B status --as A1 >/dev/null
+cp $P/good.plan $T/proj/plan.txt
+$B plan submit plan.txt --as A1 >/dev/null
+ok "a waiting plan is in the owner's status" "$($B status --as owner)" "^PLAN v1 is waiting: board plan show --owner$"
+$B plan approve --with-checks --as owner >/dev/null
+no "a board with nothing to decide shows no footer" "$($B status --as owner)" "To approve"
+$B add "Idea" --files src/auth/idea.py --as A2 >/dev/null
+out=$($B status --as owner)
+ok "proposed tasks are listed" "$out" "^Proposed tasks: T[A-Z]*[0-9]*$"
+ok "... with the approve line" "$out" "^  To approve: board approve T[A-Z]*[0-9]* --owner$"
+ok "... and the reject line" "$out" "^  To reject:  board remove T[A-Z]*[0-9]* --owner$"
+$B check add TA2 "logout clears the session" --cmd "true" --as A1 >/dev/null
+out=$($B status --as owner)
+ok "draft checks are counted" "$out" "^Draft checks waiting: 1 (tasks TA2)$"
+ok "... with the approve line" "$out" "^  To approve: board check approve TA2 1 --owner$"
+ok "... and the reject line" "$out" "^  To reject:  board check remove TA2 1 --owner$"
+python3 -c "import sqlite3, time, json; c = sqlite3.connect('$T/db/b.db'); c.execute('INSERT INTO events(ts, actor, kind, task, detail) VALUES(?,?,?,?,?)', (time.time(), 'board', 'auth_flag', '', json.dumps({'os_user': 'agent9', 'count': 3, 'window_min': 10}))); c.commit()"
+out=$($B status --as owner)
+ok "flagged failed ID checks are counted" "$out" "^Failed ID checks flagged: 1$"
+ok "... with where to review them" "$out" "^  To review: board admin failures (root, Exec tab)$"
+ok "... and how to cut an agent off" "$out" "^  To cut an agent off: sh /opt/dmaos/setup/setup.sh regen NAME --yes$"
+no "agents never see the owner footer" "$($B status --as A2)" "To approve"
+ok "a planned L task is 4 units" "$($B estimate TB1 --as owner)" "TB1 .* 4.0 units"
+ok "a planned M task is 2 units" "$($B estimate TA1 --as owner)" "TA1 .* 2.0 units"
+ok "the balance plan says how to leave it" "$($B balance --agents A1,A2 --as owner)" "^To leave it as it is: do nothing$"
+ok "the worker prompt explains planning" "$($B prompt --as A1)" "If the board says PLANNING, follow it: interview the owner, write the plan (board plan format), board plan submit PATH."
+
+echo "== review fixes"
+fresh
+$B admin init >/dev/null 2>&1
+$B admin enroll A1 --user agent1 --file $T/a1.id >/dev/null
+HA1="env BOARD_HARDENED=1 BOARD_PEER_USER=agent1 BOARD_PRESENTED_ID=$(cat $T/a1.id)"
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\n--TA2: b | files: src/auth/b.py | size: S\n----check: true\n' > $T/proj/p.txt
+out=$($HA1 $B plan submit p.txt)
+ok "hardened mode: the planner's line for the owner keeps --owner" "$out" "^Tell the owner: board plan show --owner$"
+no "hardened mode: agents' own hints still drop --as" "$($HA1 $B prompt)" "--as A1"
+$B plan approve --as owner >/dev/null
+$B remove TA2 --as owner >/dev/null
+printf 'project: P\nmodule A\n--TA2: again | files: src/auth/c.py | size: S\n----check: true\n' > $T/proj/q.txt
+ok "a removed task's ID is never reused by a plan" "$($HA1 $B plan submit q.txt)" "^line 3: TA2 comes before TA3$"
+ok "... nor by board add --module" "$($B add "Again" --files src/auth/d.py --module A --as owner)" "^ADDED TA3 "
+
+echo
+echo "FAILED CHECKS: $FAILS"
+[ $FAILS = 0 ]

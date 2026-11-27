@@ -11,6 +11,8 @@ Parts:
 """
 import argparse
 import board_plan as plan
+import board_project as project
+import board_help as helpmod
 import contextlib
 import io
 import hashlib
@@ -52,7 +54,9 @@ CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task T
 """)
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
     plan.migrate(con)
-    for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT")):
+    project.migrate(con)
+    for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT"),
+                     ("size", "TEXT")):
         if col not in have:
             try:
                 con.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, ddl))
@@ -260,6 +264,7 @@ def _R(pattern, repl):
 
 # Phrases cut out of any line (they only repeat what the agent already knows).
 SUBS = [
+    _R(r" --as owner\b", " --owner"),  # the owner's one flag (--as owner still works)
     _R(r" It is taken - do not start it\.", ""),
     _R(r" Nothing else is free right now\.", ""),
     _R(r" The other agents? hears? about it on their next board command\.", ""),
@@ -271,23 +276,23 @@ RULES = [
     _R(r"^  The other agents? hears? about it on their next board command\.$", None),
     _R(r"^  You are free now: board next.*$", None),
     _R(r"^  Next: board next --as \S+$", None),
-    _R(r'^CLAIMED (T\d+) "(.*)" for \S+\.$', r'Claimed \1 "\2".'),
+    _R(r'^CLAIMED (T[A-Z]*\d+) "(.*)" for \S+\.$', r'Claimed \1 "\2".'),
     _R(r"^  Files held by you: (.*)$", r"  Files: \1"),
     _R(r"^  Waiting for you: (.*)$", r"  Unblocks: \1"),
-    _R(r"^  When finished: board done (T\d+) .*$", r'  Finish: board submit \1 --how "..." --result "..."'),
-    _R(r"^SUBMITTED (T\d+) \(.*\) for testing\.\s*$", r"Submitted \1 for testing."),
+    _R(r"^  When finished: board done (T[A-Z]*\d+) .*$", r'  Finish: board submit \1 --how "..." --result "..."'),
+    _R(r"^SUBMITTED (T[A-Z]*\d+) \(.*\) for testing\.\s*$", r"Submitted \1 for testing."),
     _R(r"^  Do not edit these files while they are being tested: (.*)$", r"  Hands off until the verdict: \1"),
     _R(r"^  Their result note: (.*)$", r"  Result: \1"),
     _R(r"^  How to test: (.*)$", r"  How: \1"),
     _R(r"^  Read and run only\. Do NOT edit these files\.$", "  Read and run only; do not edit."),
-    _R(r'^  Then:  board pass (T\d+) --as \S+\s+or\s+board fail \S+ --as \S+ --reason .*$',
+    _R(r'^  Then:  board pass (T[A-Z]*\d+) --as \S+\s+or\s+board fail \S+ --as \S+ --reason .*$',
        r'  Then: board pass \1  or  board fail \1 --reason "..."'),
-    _R(r"^FAILED (T\d+)\. It is back in the queue.*$", r"Failed \1: back to its author with your reason."),
+    _R(r"^FAILED (T[A-Z]*\d+)\. It is back in the queue.*$", r"Failed \1: back to its author with your reason."),
     _R(r"^LOCKED '(\w+)' for \S+ \((.*?)\)\..*$", r"Locked \1 (\2)."),
     _R(r"^READY FOR YOU, best first.*$", "READY (best first):"),
-    _R(r"^Take one:  board claim (T\d+) --as \S+\s+\(or just:.*$", r"Take one: board claim \1"),
+    _R(r"^Take one:  board claim (T[A-Z]*\d+) --as \S+\s+\(or just:.*$", r"Take one: board claim \1"),
     _R(r"^alive: \S+\. Board commands and file changes both count.*$", "alive (a task is reopened after quiet minutes)"),
-    _R(r'^REFUSED: (T\d+) must be tested by the other agent before it is pushed: .*$',
+    _R(r'^REFUSED: (T[A-Z]*\d+) must be tested by the other agent before it is pushed: .*$',
        r'REFUSED: \1 needs another agent\'s test first: board submit \1 --how "..." --result "..."   (no code: board done \1 --no-review)'),
 ]
 
@@ -299,7 +304,7 @@ def apply_rules(line):
         if rx.match(line):
             return None if rep is None else rx.sub(rep, line)
     if IMPLICIT[0] and "board " in line:
-        line = re.sub(r" --as [A-Za-z0-9.]+", "", line)
+        line = re.sub(r" --as (?!owner\b)[A-Za-z0-9.]+", "", line)  # what the OWNER must type keeps --as owner
     return line
 
 
@@ -533,6 +538,9 @@ def wrap_status(orig):
         FULL_STATUS[0] = bool(getattr(a, "full", False))
         orig(con, a, me)
         next_step(con, me, best=False)
+        if me == "owner":
+            for line in project.owner_footer(con):
+                print(line)
     return run
 
 
@@ -562,6 +570,10 @@ def wrap_claim(orig):
             items, _, _ = offers(con, me)
             if items and items[0][0] != "test":
                 a.id = items[0][1]["id"]
+        if getattr(a, "force", False) and tid in tasks and tasks[tid]["status"] == "claimed" and tasks[tid]["owner"] != me:
+            # the owner takes a task over from an agent in one step (owner-only: guarded in register)
+            quiet(core.cmd_release, con, argparse.Namespace(id=tid, force=True), me)
+            print("TAKEN OVER %s from %s." % (tid, tasks[tid]["owner"]))
         orig(con, a, me)
         mine = core.active_task(core.all_tasks(con), me)
         if mine and mine["status"] == "claimed":
@@ -599,12 +611,24 @@ def wrap_add(orig):
             outside = [f for f in files if paths and not any(f == p or f.startswith(p + "/") for p in paths)]
             if outside:
                 raise core.Refuse("files outside module %s (%s): %s" % (mod, ", ".join(paths), ", ".join(outside)))
-        orig(con, a, me)
+        lettered = bool(mod and project.module_number(mod))
+        out = quiet(orig, con, a, me) if lettered else None
+        if not lettered:
+            orig(con, a, me)
         row = con.execute("SELECT id FROM tasks WHERE created_by=? ORDER BY n DESC LIMIT 1", (me,)).fetchone()
         if row:
+            tid = row["id"]
             with core.tx(con):
+                if lettered:  # a planned module's task is named TA<next>, like the plan's own tasks
+                    new = project.next_task_id(con, mod)
+                    con.execute("UPDATE tasks SET id=? WHERE id=?", (new, tid))
+                    con.execute("UPDATE events SET task=? WHERE task=?", (new, tid))
+                    out = re.sub(r"\b%s\b" % re.escape(tid), new, out)
+                    tid = new
                 con.execute("UPDATE tasks SET module=?, brief=?, ctx=? WHERE id=?",
-                            (mod, (a.brief or "")[:2000], json.dumps(parse_ctx(a.ctx)), row["id"]))
+                            (mod, (a.brief or "")[:2000], json.dumps(parse_ctx(a.ctx)), tid))
+        if out is not None:
+            sys.stdout.write(out)
         plan.auto_balance(con)
     return run
 
@@ -651,6 +675,16 @@ def cmd_module(con, a, me):
 
 
 def cmd_setting(con, a, me):
+    if a.key == "phase":
+        if not a.value:
+            print("phase = %s" % project.phase(con))
+            return
+        require_owner(me, "board setting")
+        if a.value not in ("planning", "work"):
+            raise core.Refuse("the phase is planning or work")
+        project.set_setting(con, "phase", a.value)
+        print("phase = %s" % a.value)
+        return
     defaults = {"cross_module": "off", "auto_balance": "on", "agents": ""}
     if not a.value:
         print("%s = %s" % (a.key, setting(con, a.key, defaults.get(a.key, "off")) or "(not set)"))
@@ -926,6 +960,20 @@ def wrap_test(orig):
         tasks = core.all_tasks(con)
         raw = getattr(a, "id", None)
         tid = core.norm_id(raw) if raw else None
+        mine = core.active_task(tasks, me)
+        if mine and mine["status"] == "testing" and mine["reviewer"] == me:
+            # a review already under way (often started by the board itself after submit or --wait):
+            # asking for it again shows it again; asking for anything else says what to finish first
+            mod = mine["module"]
+            ids = [t["id"] for t in core.sorted_tasks(tasks) if t["status"] == "testing" and t["reviewer"] == me
+                   and (t["module"] == mod if mod else t["id"] == mine["id"])]
+            what, name = ("module %s" % mod, mod) if mod else (mine["id"], mine["id"])
+            if not raw or tid in ids or (mod and resolve_module(con, raw) == mod):
+                print("REVIEWING %s (already yours): %s" % (what, ", ".join(ids)))
+                review_sheet(con, me, ids, mod)
+                return
+            raise core.Refuse("you are already reviewing %s (%s): finish it first with board pass %s or board fail %s "
+                              "--reason \"...\"" % (what, ", ".join(ids), name, name))
         mod = None
         if tid and tid not in tasks:
             mod = resolve_module(con, raw)
@@ -1304,6 +1352,8 @@ def cmd_wait(con, a, me):
     instead of a polling loop; it keeps the agent marked alive while it waits."""
     if not me or me == "owner":
         raise core.Refuse("board wait is for agents: board wait --as A1")
+    if project.phase(con) == "planning" and not project.wait_planning(con, a, me):
+        return
     plan.auto_balance(con)
     limit = a.timeout or WAIT_SECONDS
     t0 = last_sweep = time.time()
@@ -1458,6 +1508,8 @@ def register(sub, cmd):
     core.AGENT_CMDS.update({"verify", "edit", "wait"})
     plan.core, plan.v3 = core, sys.modules[__name__]
     plan.register(sub, cmd)
+    project.core, project.v3 = core, sys.modules[__name__]
+    project.register(sub, cmd)
     patch_flow()
     extra.chain = chain
     patch_after_claim()
@@ -1508,6 +1560,7 @@ def register(sub, cmd):
         s = sub.choices.get(name)
         if s is not None:
             s.add_argument(*flags, **kw)
+    opt("claim", "--force", action="store_true", help="owner only: take the task over from the agent holding it")
     opt("add", "--module", default="")
     opt("add", "--brief", default="")
     opt("add", "--ctx", default="")
@@ -1530,7 +1583,7 @@ def register(sub, cmd):
         s = sub.choices.get(name)
         if s is not None:
             s.set_defaults(fn=w(s.get_default("fn")))
-    for name, dest in (("claim", "ignore_files"), ("done", "force"), ("release", "force"), ("unlock", "force"), ("test", "force")):
+    for name, dest in (("claim", "ignore_files"), ("claim", "force"), ("done", "force"), ("release", "force"), ("unlock", "force"), ("test", "force")):
         s = sub.choices.get(name)
         if s is not None and any(act.dest == dest for act in s._actions):
             s.set_defaults(fn=guard_owner_flags(s.get_default("fn"), (dest,)))
@@ -1546,6 +1599,11 @@ def register(sub, cmd):
             orig_hb(con, a, me)
             plan.split_hint(con, me)
         s.set_defaults(fn=heartbeat)
+    helpmod.core = core
+    sys.argv[1:] = helpmod.owner_flag(sys.argv[1:])  # --owner works without the client too
+    helpmod.register(sub, cmd)
+    project.ALLOWED.update(("help",) + helpmod.OWNER_CMDS)  # they explain themselves in any phase
+    project.wrap_all(sub)  # last: the planning gate wraps every command
 
 
 def with_wait(orig):

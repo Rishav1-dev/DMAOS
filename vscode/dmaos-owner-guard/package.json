@@ -1,0 +1,24 @@
+{
+  "name": "dmaos-owner-guard",
+  "displayName": "DMAOS owner guard",
+  "description": "Warns the owner before editing a file the task board is still using. Reads the board's read-only dashboard; never changes the board.",
+  "version": "0.1.0",
+  "publisher": "dmaos",
+  "license": "MIT",
+  "engines": { "vscode": "^1.79.0" },
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "DMAOS owner guard",
+      "properties": {
+        "dmaosGuard.port": {
+          "type": "number",
+          "default": 4747,
+          "description": "Port of the board's read-only dashboard inside the container."
+        }
+      }
+    }
+  }
+}

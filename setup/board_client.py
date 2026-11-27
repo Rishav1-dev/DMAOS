@@ -20,6 +20,21 @@ import subprocess
 import sys
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
+OWNER_CMDS = ("agent", "service", "update", "check-walls")  # the same names as board_help.OWNER_CMDS
+REFUSAL = "owner command: run it as root in the Docker Desktop Exec tab"
+
+
+
+def owner_flag(argv):
+    """--owner, the owner's one flag: on owner commands and admin it means --yes (do it), on everything else
+    --as owner (root plus the owner credential are still checked). help --owner is help's own flag."""
+    if "--owner" not in argv or argv[:1] == ["help"]:
+        return list(argv)
+    to = ["--yes"] if argv[:1] and (argv[0] in OWNER_CMDS or argv[0] == "admin") else ["--as", "owner"]
+    out = []
+    for x in argv:
+        out.extend(to if x == "--owner" else [x])
+    return out
 
 
 def conf():
@@ -53,19 +68,80 @@ def recv_exact(s, n):
     return buf
 
 
+def run_admin(argv, c):
+    """board admin ... locally as root (identities live in the root-only store)."""
+    env = dict(os.environ, BOARD_DB=c["BOARD_DB"], BOARD_ROOT=c["PROJECT"], BOARD_OUT=c["BOARD_OUT"],
+               BOARD_ID_DIR=c["ID_DIR"], PYTHONDONTWRITEBYTECODE="1")
+    for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER"):
+        env.pop(k, None)
+    sys.stdout.flush()
+    rc = subprocess.call([sys.executable, os.path.join(c["CODE"], "board.py")] + argv, env=env)
+    # root may have created database side files; give them back to the service user
+    subprocess.call(["chown", "-R", "boardsvc:boardsvc", os.path.dirname(c["BOARD_DB"])], stderr=subprocess.DEVNULL)
+    return rc
+
+
+def call(cmd, env=None):
+    sys.stdout.flush()
+    return subprocess.call(cmd, env=env)
+
+
+def owner_command(argv, c):
+    """The owner's commands (board help --owner). None when argv is not one of them."""
+    if not argv or argv[0] not in OWNER_CMDS:
+        return None
+    if os.geteuid() != 0:
+        print(REFUSAL)
+        return 1
+    yes, words, skip = False, [], False
+    for x in argv:
+        if skip:
+            skip = False
+        elif x == "--yes":
+            yes = True
+        elif x == "--as":
+            skip = True  # a habitual --as owner: these commands need no identity, root is the check
+        elif not x.startswith("--as="):
+            words.append(x)
+    setup = ["sh", os.path.join(c["CODE"], "setup", "setup.sh")]
+    flag = ["--yes"] if yes else []
+    cmd, act, arg = words[0], (words[1:2] or [""])[0], words[2:3]
+    if cmd == "agent" and act == "add" and arg:
+        return call(setup + ["add-agent"] + arg + flag)
+    if cmd == "agent" and act == "new-id" and arg:
+        return call(setup + ["regen"] + arg + flag)
+    if cmd == "agent" and act in ("list", "failures") and not arg:
+        return run_admin(["admin", act], c)
+    if cmd == "service" and act == "status":
+        return call(setup + ["status"] + (["--full"] if "--full" in words else []))
+    if cmd == "service" and act in ("start", "stop", "restart"):
+        return call(setup + [act] + flag)
+    if cmd == "check-walls" and not act:
+        return call(setup + ["verify"])
+    if cmd == "update" and not act:
+        if not c.get("SRC"):
+            print("board update needs the source folder: run once  sh <board folder>/setup/setup.sh update --yes  "
+                  "(it records it)")
+            return 2
+        # the INSTALLED setup.sh (root-owned) reads the source folder; nothing from the agent-writable source
+        # folder is ever run as root here, so the diff the owner reads is the true one
+        rc = call(setup + ["update"] + flag, env=dict(os.environ, SRC=c["SRC"]))
+        if rc == 0 and yes:
+            rc = call(setup + ["restart", "--yes"])
+        return rc
+    print("unknown owner command. See: board help --owner")
+    return 2
+
+
 def main():
     c = conf()
-    argv = sys.argv[1:]
+    argv = owner_flag(sys.argv[1:])
     root = os.geteuid() == 0
-    if root and argv[:1] == ["admin"]:
-        env = dict(os.environ, BOARD_DB=c["BOARD_DB"], BOARD_ROOT=c["PROJECT"], BOARD_OUT=c["BOARD_OUT"],
-                   BOARD_ID_DIR=c["ID_DIR"], PYTHONDONTWRITEBYTECODE="1")
-        for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER"):
-            env.pop(k, None)
-        rc = subprocess.call([sys.executable, os.path.join(c["CODE"], "board.py")] + argv, env=env)
-        # root may have created database side files; give them back to the service user
-        subprocess.call(["chown", "-R", "boardsvc:boardsvc", os.path.dirname(c["BOARD_DB"])])
+    rc = owner_command(argv, c)
+    if rc is not None:
         return rc
+    if root and argv[:1] == ["admin"]:
+        return run_admin(argv, c)
     req = {"argv": argv, "env": {k: os.environ[k] for k in ("BOARD_VERBOSE",) if k in os.environ}}
     if root and wants_owner(argv):
         req["id"] = os.environ.get("BOARD_OWNER_ID") or getpass.getpass("Owner credential (input hidden): ")

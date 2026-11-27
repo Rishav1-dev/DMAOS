@@ -98,21 +98,28 @@ def diffs_index(con):
     for r in con.execute("SELECT task, path, kind, added, removed, stage, at FROM diffs WHERE path != '' "
                          "ORDER BY task, path"):
         files.setdefault(r["task"], []).append(dict(r))
+    declared = extra.declared_anywhere(con)
+    outside = {}
     out = []
     for t in sorted(tasks.values(), key=lambda x: x["n"]):
         fl = files.get(t["id"], [])
-        real = [f for f in fl if f["kind"] != "undeclared"]
+        for f in fl:  # a change no task declared: listed apart, never under a task
+            if f["kind"] == "undeclared" and f["path"] not in declared:
+                o = outside.setdefault(f["path"], {"path": f["path"], "at": f["at"], "while": []})
+                o["at"] = max(o["at"], f["at"])
+                o["while"].append(t["id"])
+        real = [f for f in fl if f["kind"] != "undeclared"]  # each task shows only its own files
         out.append({"id": t["id"], "title": t["title"], "state": core.state_of(t, tasks),
-                    "owner": t["owner"] or t["prev_owner"], "files": fl,
+                    "owner": t["owner"] or t["prev_owner"], "files": real,
                     "added": sum(f["added"] for f in real), "removed": sum(f["removed"] for f in real)})
-    res = {"now": time.time(), "tasks": out}
+    res = {"now": time.time(), "tasks": out, "outside": sorted(outside.values(), key=lambda o: -o["at"])}
     res.update(clock_info())
     return res
 
 
 def diff_task(con, tid):
     rows = con.execute("SELECT path, kind, added, removed, diff, stage, at FROM diffs WHERE task=? AND path != '' "
-                       "ORDER BY path", (tid,)).fetchall()
+                       "AND kind != 'undeclared' ORDER BY path", (tid,)).fetchall()
     return {"task": tid, "files": [dict(r) for r in rows]}
 
 

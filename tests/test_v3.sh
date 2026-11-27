@@ -14,6 +14,7 @@ fresh() {
   rm -rf $T; mkdir -p $T/proj/lib $T/out $T/db
   export BOARD_DB=$T/db/b.db BOARD_OUT=$T/out BOARD_ROOT=$T/proj BOARD_CONTAINER_LOG=$T/log.txt
   printf 'def a():\n    return 1\n' > $T/proj/lib/a.py
+  $B setting phase work --as owner >/dev/null  # old suites test the work phase (planning has its own suite)
 }
 tamper() { python3 -c "
 import sys; p = sys.argv[1]; s = open(p).read(); assert 'Module A' in s; open(p, 'w').write(s.replace('Module A', 'Hacked A'))" "$1"; }
@@ -386,6 +387,37 @@ ok "an agent takes its whole share at once" "$out" "CONTINUE: you have"
 $B setting auto_balance off --as owner >/dev/null
 $B add "Job 6" --files lib/j6.py --as owner >/dev/null
 no "auto_balance off leaves new tasks unassigned" "$($B estimate T6)" "T6   W-A"
+
+echo "== a review already under way is shown again, not refused"
+fresh
+mkdir -p $T/proj/lib/m1
+$B module add M1 --paths lib/m1/ --as owner >/dev/null
+$B add "f1" --files lib/m1/f1.py --module M1 --as owner >/dev/null
+$B add "loose" --files lib/l.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+printf 'x = 1\n' > $T/proj/lib/m1/f1.py
+BOARD_AUTO_NEXT=0 $B submit T1 --how x --result y --as A1 >/dev/null
+$B test M1 --as A2 >/dev/null
+out=$($B test M1 --as A2)
+no "testing the module you already review is not refused" "$out" "REFUSED"
+ok "... it shows the review again" "$out" "REVIEWING module M1 (already yours): T1"
+ok "... with the review sheet" "$out" "board pass"
+no "testing the same task id again is not refused" "$($B test T1 --as A2)" "REFUSED"
+out=$($B test T2 --as A2)
+ok "asking for other work says what you are reviewing" "$out" "you are already reviewing module M1 (T1)"
+ok "... and how to finish it" "$out" "board pass M1"
+
+echo "== the owner takes a task over: claim --force"
+fresh
+$B add "one" --files lib/a.py --as owner >/dev/null
+$B add "two" --files lib/b.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+ok "an agent cannot use claim --force" "$($B claim T1 --force --as A2)" "owner-only"
+out=$($B claim T1 --force --as owner)
+ok "the owner takes over an agent's task in one step" "$out" "laimed T1"
+ok "... and holds it now" "$(python3 -c "import sqlite3; print(sqlite3.connect('$T/db/b.db').execute(\"select owner, status from tasks where id='T1'\").fetchone())")" "('owner', 'claimed')"
+$B release T1 --as owner >/dev/null
+ok "claim --force with --owner on a free task is a normal claim" "$($B claim T2 --force --owner)" "laimed T2"
 
 echo
 echo "FAILED CHECKS: $FAILS"

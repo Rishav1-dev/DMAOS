@@ -21,7 +21,7 @@
   function renderTasks() {
     if (!idx) return '<p class="note">Loading...</p>';
     if (!idx.tasks.length) return '<p class="note">No tasks yet.</p>';
-    return idx.tasks.map(function (t) {
+    var list = idx.tasks.map(function (t) {
       var real = t.files.filter(function (f) { return f.kind !== 'undeclared'; });
       var meta = real.length ? '<span class="plus">+' + t.added + '</span> <span class="minus">-' + t.removed + '</span> &middot; ' +
         real.length + ' file' + (real.length === 1 ? '' : 's') : 'no diff yet';
@@ -29,6 +29,15 @@
         '<span class="av">' + (t.owner ? L.avatarSVG(t.owner, { size: 32, uid: 'd' + t.id }) : '') + '</span>' +
         '<div class="grow"><div class="t">' + esc(t.id) + ' &middot; ' + esc(t.title) + '</div><div class="m">' + meta + '</div></div></div>';
     }).join('');
+    var out = idx.outside || [];
+    if (out.length) {
+      list += '<div class="outside"><h2>Changed outside any task</h2><p class="note">No task declared these files. Check who changed them.</p>' +
+        out.map(function (o) {
+          return '<div class="item"><div class="grow"><div class="path">' + esc(o.path) + '</div><div class="m">' +
+            L.clock(o.at, idx.tz_minutes) + ' &middot; while ' + esc(o['while'].join(', ')) + ' ran</div></div></div>';
+        }).join('') + '</div>';
+    }
+    return list;
   }
 
   function fileRow(f, i) {
@@ -42,14 +51,7 @@
     var t = curTask();
     if (!t) return '<p class="note">Pick a task on the left.</p>';
     if (!t.files.length) return '<p class="note">No diff recorded for ' + esc(t.id) + ' yet. The board stores it when the agent runs <code>board submit</code> or <code>board done</code>.</p>';
-    var real = [], other = [];
-    t.files.forEach(function (f, i) { (f.kind === 'undeclared' ? other : real).push([f, i]); });
-    var html = real.map(function (p) { return fileRow(p[0], p[1]); }).join('');
-    if (other.length) {
-      html += '<p class="note"><b>Also changed while this task ran</b> (not declared by it)</p>' +
-        other.map(function (p) { return fileRow(p[0], p[1]); }).join('');
-    }
-    return html;
+    return t.files.map(function (f, i) { return fileRow(f, i); }).join('');
   }
 
   function renderViewer() {
