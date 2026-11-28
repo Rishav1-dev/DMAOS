@@ -1552,7 +1552,8 @@ def patch_pings():
     orig = core.collect_pings
 
     def collect_pings(con, me):
-        return sorted(orig(con, me), key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
+        evs = [e for e in orig(con, me) if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
+        return sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
     core.collect_pings = collect_pings
 
 
@@ -1613,14 +1614,21 @@ def register(sub, cmd):
     switch.install(extra)  # paused boards do not sweep; the switch notice comes first (no extra agent turn)
 
     def admin(con, a, me):  # pause/resume belong to project switching; the rest is the identity tool
-        if a.action in ("pause", "resume"):
+        if a.action in ("pause", "resume", "joined"):
             if os.geteuid() != 0:
                 raise core.Refuse("admin commands run as root, from the owner's Docker Desktop Exec tab")
+            if a.action == "joined":  # dmaos-connect: a session became this agent (the owner is told)
+                with core.tx(con):
+                    core.add_event(con, "board", "agent_joined", "", agent=a.name, how=a.how, tool=a.tool)
+                return print("noted: %s %s" % (a.name, a.how))
             return (switch.cmd_pause if a.action == "pause" else switch.cmd_resume)(con, a, me)
         return identity.cmd_admin(con, a, me)
     sp = cmd("admin", admin, "owner tools, root only: identities, failed ID checks, reset, project pause/resume")
-    sp.add_argument("action", choices=["init", "enroll", "regen", "list", "failures", "reset-board", "pause", "resume"])
+    sp.add_argument("action", choices=["init", "enroll", "regen", "list", "failures", "reset-board", "pause", "resume",
+                                           "joined"])
     sp.add_argument("--to", default="", help="pause: the project switched to")
+    sp.add_argument("--how", default="", help="joined: new, free, resume or chosen")
+    sp.add_argument("--tool", default="", help="joined: the AI tool's name")
     sp.add_argument("name", nargs="?", default="")
     sp.add_argument("--agents", default="", help="OSUSER:NAME pairs, e.g. agent1:A1,agent2:A2")
     sp.add_argument("--user", default="")

@@ -211,6 +211,11 @@ def event_text(ev, tasks, d):
         if d.get("partial"):
             s += "; partly written: " + ", ".join(d["partial"][:5])
         return s
+    if k == "agent_joined":
+        tool = d.get("tool") or "agent"
+        if d.get("how") == "resume":
+            return "%s came back (%s) and continues its claimed work" % (d.get("agent"), tool)
+        return "%s joined (%s)%s" % (d.get("agent"), tool, ", a new agent" if d.get("how") == "new" else "")
     if k == "test_abandoned":
         return "board put %s%s back in the test queue: %s was inactive for %s min" % (
             ev["task"], title, d.get("was"), d.get("idle_min"))

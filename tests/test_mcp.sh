@@ -1,0 +1,207 @@
+#!/bin/sh
+# Tests for the MCP server agents connect through (setup/mcp_server.py) and dmaos-connect (setup/dmaos_connect.py).
+# Throwaway folders under /tmp only; a fake board command; never the live board.
+#   sh tests/test_mcp.sh [server|connect|agentdir]
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$HERE/.." && pwd)"
+T=/tmp/board-mcp-tests
+PART=${1:-all}
+FAILS=0
+ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); fi; }
+no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); else echo "PASS  $1"; fi; }
+want() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+D() { python3 $HERE/mcp_drv.py "$1" 2>&1; }
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+INITED='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+call() { printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"%s","arguments":%s}}' "$1" "$2" "$3"; }
+
+if want server; then
+  echo "== server: the MCP handshake, five tools, each tool, errors"
+  rm -rf $T; mkdir -p $T/proj $T/bin
+  chmod 755 $T $T/proj $T/bin
+  printf '#!/bin/sh\nif [ "$1" = prompt ]; then echo "You are a worker agent called A9 on a shared project."; exit 0; fi\necho "BOARD $*"; exit 3\n' > $T/bin/board
+  chmod 755 $T/bin/board
+  export DMAOS_PROJECT=$T/proj DMAOS_BOARD_CMD=$T/bin/board
+  out=$(D "[$INIT]")
+  ok "initialize answers with the protocol version" "$out" '"protocolVersion": *"2025-06-18"'
+  ok "... names the server" "$out" '"name": *"dmaos"'
+  ok "... and gives the worker prompt as instructions" "$out" 'worker agent called A9'
+  ok "... and says it has tools" "$out" '"tools"'
+  out=$(D "[$INIT, $INITED, {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]")
+  ok "a notification gets no answer (two answers for two requests)" "$(printf '%s\n' "$out" | wc -l)" "^2$"
+  ok "tools/list has exactly five tools" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]))')" "^\['board', 'edit_file', 'read_file', 'shell', 'write_file'\]$"
+  ok "every tool has an input schema" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(all(t["inputSchema"]["type"]=="object" for t in json.load(sys.stdin)["result"]["tools"]))')" "^True$"
+  out=$(D "[$INIT, $(call 3 board '{"args":"claim TA1 --result \"two words\""}')]")
+  ok "board runs the board command with the arguments" "$out" 'BOARD claim TA1 --result two words'
+  ok "... and reports its exit code" "$out" 'exit code 3'
+  out=$(D "[$INIT, $(call 4 write_file '{"path":"a/b.txt","content":"one\ntwo\n"}')]")
+  ok "write_file writes inside the project (folders made)" "$(cat $T/proj/a/b.txt 2>&1)" "^one$"
+  out=$(D "[$INIT, $(call 5 read_file '{"path":"a/b.txt"}')]")
+  ok "read_file reads it back" "$out" 'one\\ntwo'
+  out=$(D "[$INIT, $(call 6 read_file '{"path":"a/b.txt","offset":1,"limit":1}')]")
+  ok "read_file offset/limit" "$out" '"text": *"two'
+  out=$(D "[$INIT, $(call 7 edit_file '{"path":"a/b.txt","old":"two","new":"TWO"}')]")
+  ok "edit_file replaces one exact match" "$(cat $T/proj/a/b.txt)" "TWO"
+  out=$(D "[$INIT, $(call 8 edit_file '{"path":"a/b.txt","old":"nope","new":"x"}')]")
+  ok "edit_file with no match is an error" "$out" '"isError": *true'
+  printf 'x\nx\n' > $T/proj/dup.txt
+  out=$(D "[$INIT, $(call 9 edit_file '{"path":"dup.txt","old":"x","new":"y"}')]")
+  ok "edit_file with two matches is an error" "$out" 'found 2 times'
+  out=$(D "[$INIT, $(call 10 shell '{"command":"pwd; echo hi >&2; exit 4"}')]")
+  ok "shell runs in the project folder" "$out" "$T/proj"
+  ok "... with stderr" "$out" 'hi'
+  ok "... and the exit code" "$out" 'exit code 4'
+  out=$(D "[$INIT, $(call 11 shell '{"command":"sleep 5","timeout":1}')]")
+  ok "shell stops at its timeout" "$out" 'timed out after 1 s'
+  out=$(D "[$INIT, $(call 12 shell '{"command":"head -c 100000 /dev/zero | tr \"\\\\0\" a"}')]")
+  ok "long output is cut, with a note" "$out" 'output cut'
+  out=$(D "[$INIT, $(call 13 nosuch '{}')]")
+  ok "an unknown tool is an error" "$out" 'unknown tool'
+  out=$(D '[{"jsonrpc":"2.0","id":14,"method":"no/such"}]')
+  ok "an unknown method is a JSON-RPC error" "$out" '"code": *-32601'
+  out=$(D '[{"jsonrpc":"2.0","id":15,"method":"ping"}]')
+  ok "ping answers" "$out" '"result": *{}'
+  echo root-only > $T/secret; chmod 600 $T/secret
+  out=$(DRV_PREFIX="runuser -u nobody --" D "[$INIT, $(call 16 read_file "{\"path\":\"$T/secret\"}")]")
+  ok "the OS walls hold: another user's file is refused" "$out" 'Permission denied'
+  no "... and its content is not shown" "$out" 'root-only'
+  ok "the server has no credential code" "$(grep -ciE 'oauth|api[_-]?key|token|password' $SRC/setup/mcp_server.py)" "^0$"
+fi
+
+if want connect; then
+  echo "== connect: every session its own agent; a dropped agent holding work comes back as itself"
+  PS() { python3 -c "import sys; sys.path.insert(0, '$SRC/setup'); import dmaos_connect as d; $1" 2>&1; }
+  ok "free slot first" "$(PS 'print(d.pick_slot(["agent1","agent2"], set(), {}, 9))')" "('agent1', 'free')"
+  ok "a live slot is never given twice" "$(PS 'print(d.pick_slot(["agent1","agent2"], {"agent1"}, {}, 9))')" "('agent2', 'free')"
+  ok "a dropped agent holding work comes back first" "$(PS 'print(d.pick_slot(["agent1","agent2"], set(), {"agent2": 5.0}, 9))')" "('agent2', 'resume')"
+  ok "... the one waiting longest" "$(PS 'print(d.pick_slot(["agent1","agent2"], set(), {"agent1": 9.0, "agent2": 5.0}, 9))')" "('agent2', 'resume')"
+  ok "... but never one that is live" "$(PS 'print(d.pick_slot(["agent1","agent2"], {"agent2"}, {"agent2": 5.0}, 9))')" "('agent1', 'free')"
+  ok "all live: a new agent with the next number" "$(PS 'print(d.pick_slot(["agent1","agent2"], {"agent1","agent2"}, {}, 9))')" "('agent3', 'new')"
+  ok "... filling a gap first" "$(PS 'print(d.pick_slot(["agent1","agent3"], {"agent1","agent3"}, {}, 9))')" "('agent2', 'new')"
+  ok "the cap stops new agents" "$(PS 'print(d.pick_slot(["agent1","agent2"], {"agent1","agent2"}, {}, 2))')" "(None, 'full')"
+  ok "a chosen agent that is free" "$(PS 'print(d.pick_slot(["agent1","agent2"], set(), {}, 9, want="agent2"))')" "('agent2', 'chosen')"
+  ok "a chosen agent that is live is refused" "$(PS 'print(d.pick_slot(["agent1","agent2"], {"agent2"}, {}, 9, want="agent2"))')" "(None, 'busy')"
+  ok "the label of a user" "$(PS 'print(d.label("agent7"))')" "^A7$"
+
+  # a throwaway board, project and run folder; the real agent1/agent2 users are only dropped to
+  C=$T/c; rm -rf $C; mkdir -p $C/proj $C/db $C/out $C/run $C/etc $C/bin
+  chmod 777 $C $C/proj
+  printf '#!/bin/sh\nif [ "$1" = prompt ]; then echo "worker agent called $(id -un)"; exit 0; fi\necho "BOARD $*"\n' > $C/bin/board
+  chmod 755 $C/bin $C/bin/board
+  cat > $C/board.env <<EOC
+PROJECT=$C/proj
+CODE=$SRC
+BOARD_DB=$C/db/b.db
+BOARD_OUT=$C/out
+RUN_DIR=$C/run
+ID_DIR=$C/etc/ids
+LOG=$C/log
+AGENTS=agent1 agent2
+PROJECTS_CONF=$C/etc/projects
+ACTIVE_FILE=$C/etc/active
+PROJECTS_DATA=$C/lib/projects
+PROJECTS_GIT=$C/gitdata
+SWITCH_NOTICE=$C/notice.json
+SERVICE_USER=root
+MCP_SERVER=$SRC/setup/mcp_server.py
+BOARD_CMD=$C/bin/board
+EOC
+  B="env BOARD_DB=$C/db/b.db BOARD_OUT=$C/out BOARD_ROOT=$C/proj python3 $SRC/board.py"
+  $B setting phase work --as owner >/dev/null
+  CX() { DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py $*" python3 $HERE/mcp_drv.py "[$INIT]" 2>&1; }
+  out=$(CX)
+  ok "a session gets the first free agent, as that Linux user" "$out" "worker agent called agent1"
+  out=$(DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py" python3 $HERE/mcp_drv.py "[$INIT]" 2>/dev/null)
+  ok "... and stdout carries only the MCP answer" "$out" '^{"jsonrpc"'
+  ok "the board heard that A1 joined" "$($B status --as owner --recent 5 2>&1)" "A1 joined"
+  # two sessions at once: the first stays open
+  ( sleep 4 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
+  sleep 1.5
+  ok "a second session while the first is open gets another agent" "$(CX)" "worker agent called agent2"
+  wait
+  $B add "held work" --files h.txt --as owner >/dev/null 2>&1
+  $B claim T1 --as A2 >/dev/null 2>&1
+  out=$(CX)
+  ok "a dropped agent holding work comes back as itself" "$out" "worker agent called agent2"
+  ok "... and the board says it came back" "$($B status --as owner --recent 5 2>&1)" "A2 came back"
+  ( sleep 4 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
+  sleep 1.5
+  ok "choosing an agent that is live is refused" "$(CX --agent A2)" "A2 is connected already"
+  ok "choosing a free agent works" "$(CX --agent A1)" "worker agent called agent1"
+  wait
+  out=$(runuser -u nobody -- env DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py </dev/null 2>&1)
+  ok "not root: refused" "$out" "dmaos-connect runs as root"
+  ok "dmaos-connect has no credential code" "$(grep -ciE 'oauth|api[_-]?key|password' $SRC/setup/dmaos_connect.py)" "^0$"
+  $B status --as A1 >/dev/null 2>&1
+  CX >/dev/null
+  out=$($B status --as A1 2>&1)
+  ok "... (A1 still gets its news)" "$out" "BOARD"
+  no "agents are not told about joins in their news (no extra tokens)" "$out" "joined\|came back"
+  ok "the owner is told in its news" "$($B status --as owner 2>&1)" "joined\|came back"
+fi
+
+if want race; then
+  echo "== race: two sessions starting at the same moment never get the same agent"
+  C=$T/r; rm -rf $C; mkdir -p $C/proj $C/db $C/out $C/run $C/etc $C/bin
+  chmod 777 $C $C/proj
+  printf '#!/bin/sh\nif [ "$1" = prompt ]; then echo "worker agent called $(id -un)"; exit 0; fi\necho "BOARD $*"\n' > $C/bin/board
+  chmod 755 $C/bin $C/bin/board
+  cat > $C/board.env <<EOC
+PROJECT=$C/proj
+CODE=$SRC
+BOARD_DB=$C/db/b.db
+BOARD_OUT=$C/out
+RUN_DIR=$C/run
+ID_DIR=$C/etc/ids
+LOG=$C/log
+AGENTS=agent1 agent2
+PROJECTS_CONF=$C/etc/projects
+ACTIVE_FILE=$C/etc/active
+PROJECTS_DATA=$C/lib/projects
+PROJECTS_GIT=$C/gitdata
+SWITCH_NOTICE=$C/notice.json
+SERVICE_USER=root
+MCP_SERVER=$SRC/setup/mcp_server.py
+BOARD_CMD=$C/bin/board
+EOC
+  env BOARD_DB=$C/db/b.db BOARD_OUT=$C/out BOARD_ROOT=$C/proj python3 $SRC/board.py setting phase work --as owner >/dev/null
+  for i in 1 2 3; do
+    rm -f $C/run/sessions/agent*
+    ( sleep 10 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
+    ( sleep 10 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
+    n=0; while [ $n -lt 16 ] && [ "$(ls $C/run/sessions 2>/dev/null | grep -c agent)" -lt 2 ]; do sleep 0.5; n=$((n+1)); done
+    ok "round $i: both agents are in use, once each" "$(ls $C/run/sessions | grep agent | tr '\n' ' ')" "^agent1 agent2 $"
+    wait
+  done
+fi
+
+if want agentdir; then
+  echo "== agent/: the folder a user starts Claude Code in (connects to DMAOS; the PC tools are off)"
+  J() { python3 -c "import json,sys; d=json.load(open('$SRC/agent/$1')); print($2)" 2>&1; }
+  ok "agent/.mcp.json is valid and names one server, dmaos" "$(J .mcp.json 'sorted(d["mcpServers"])')" "^\['dmaos'\]$"
+  ok "... started with docker exec -i into the container" "$(J .mcp.json 'd["mcpServers"]["dmaos"]["command"], d["mcpServers"]["dmaos"]["args"][:2]')" "^docker \['exec', '-i'\]$"
+  ok "... running dmaos-connect for a claude session" "$(J .mcp.json 'd["mcpServers"]["dmaos"]["args"][-2:]')" "^\['dmaos-connect', 'claude'\]$"
+  for tool in Bash Read Edit Write NotebookEdit Glob Grep; do
+    ok "settings deny the PC tool $tool" "$(J .claude/settings.json '"'$tool'" in d["permissions"]["deny"]')" "^True$"
+  done
+  ok "settings name only tools Claude Code has (no MultiEdit, no LS: it warns)" "$(J .claude/settings.json 'sorted(set(d["permissions"]["deny"]) & {"MultiEdit", "LS"})')" "^\[\]$"
+  ok "settings allow only the dmaos tools" "$(J .claude/settings.json 'd["permissions"]["allow"]')" "^\['mcp__dmaos__\*'\]$"
+  ok "settings enable the dmaos server of this folder" "$(J .claude/settings.json 'd["enabledMcpjsonServers"]')" "^\['dmaos'\]$"
+  ok "no paths and no credentials in agent/" "$(cat $SRC/agent/.mcp.json $SRC/agent/.claude/settings.json | grep -ciE '/workspace|/home|c:\\\\|oauth|api[_-]?key|token|password')" "^0$"
+fi
+
+if want install; then
+  echo "== install: setup.sh puts dmaos-connect (root only) and the MCP server (readable by agents) in place"
+  S=$(cat $SRC/setup/setup.sh)
+  ok "the code copy includes both new files" "$(sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh)" "dmaos_connect.py.*mcp_server.py\|mcp_server.py.*dmaos_connect.py"
+  ok "dmaos-connect is installed to /usr/local/sbin" "$S" 'cp "$SRC/setup/dmaos_connect.py" "$CONNECT"'
+  ok "... root only (0700)" "$S" 'chmod 0700 "$CONNECT"'
+  ok "the MCP server is installed for agents to run (0644)" "$S" 'chmod 0644 "$MCPSERVER"'
+  ok "install runs it" "$(grep -n 'install_client; ' $SRC/setup/setup.sh)" "install_connect"
+  ok "update refreshes it too" "$(sed -n '/remember the source folder/,+4p' $SRC/setup/setup.sh)" "install_connect"
+  ok "dmaos-connect finds the board code from the config, not a fixed path" "$(PS2=$(python3 -c "import sys; sys.path.insert(0, '$SRC/setup'); import dmaos_connect as d; print(d.code_dir('$T/c/board.env'))" 2>&1); echo "$PS2")" "^$SRC$"
+fi
+
+echo "$FAILS failed"
+[ $FAILS = 0 ]

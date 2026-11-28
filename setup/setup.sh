@@ -51,6 +51,9 @@ DASHPID=$DBDIR/dashboard.pid          # written by the dashboard itself (boardsv
 DASH_PORT=${DASH_PORT:-4747}
 DC_VERSION=${DC_VERSION:-0.3.1}
 CLIENT=/usr/local/bin/board
+CONNECT=/usr/local/sbin/dmaos-connect  # root only: how an AI tool session reaches DMAOS
+MCPDIR=/usr/local/lib/dmaos
+MCPSERVER=$MCPDIR/mcp_server.py  # agents run it as themselves
 
 # fixed ids, so files in Docker volumes keep their owners when the container is recreated
 UID_OWNER=2000; UID_BOARDSVC=2100; UID_SANDBOX=2200; GID_DMAOS=2300; GID_USERS=2301; UID_GITSVC=2400; UID_GITSYNC=2401
@@ -181,7 +184,8 @@ stage_code() {  # dest
   for f in $CODE_FILES; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$1/$f"; done
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
   cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$SRC/setup/gitops.py" \
-     "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$1/setup/"  # from SRC, never run
+     "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$SRC/setup/dmaos_connect.py" "$SRC/setup/mcp_server.py" \
+     "$1/setup/"  # from SRC, never run
 }
 
 install_code() {
@@ -367,6 +371,18 @@ install_client() {
   run cp "$SRC/setup/board_client.py" "$CLIENT"
   run chown root:root "$CLIENT"
   run chmod 0755 "$CLIENT"
+}
+
+install_connect() {
+  say "Agent connection: $CONNECT (root only) and the MCP server $MCPSERVER (agents run it as themselves):"
+  run cp "$SRC/setup/dmaos_connect.py" "$CONNECT"
+  run chown root:root "$CONNECT"
+  run chmod 0700 "$CONNECT"
+  run mkdir -p "$MCPDIR"
+  run chmod 0755 "$MCPDIR"
+  run cp "$SRC/setup/mcp_server.py" "$MCPSERVER"
+  run chown root:root "$MCPSERVER"
+  run chmod 0644 "$MCPSERVER"
 }
 
 # ------------------------------------------------------------------ identities
@@ -574,7 +590,7 @@ case "$CMD" in
       plan "ask the git details and the token first (the same questions as: board git setup --owner)"
       if [ $YES = 1 ]; then git_ask; fi
     fi
-    users; write_conf; run_dirs; install_code; move_db; project_perms; install_client; desktop_commander
+    users; write_conf; run_dirs; install_code; move_db; project_perms; install_client; install_connect; desktop_commander
     git_store; git_clone
     if [ $YES = 1 ]; then identities; start_service; smoke; final_notes
     else say "Then: issue IDs (board admin init), start the service, smoke-test. Add --yes to do all of it."; fi
@@ -663,7 +679,7 @@ case "$CMD" in
       # remember the source folder (board update uses it) and refresh the client (/usr/local/bin/board)
       if grep -q '^SRC=' "$CONFDIR/board.env"; then sed -i "s|^SRC=.*|SRC=$SRC|" "$CONFDIR/board.env"
       else echo "SRC=$SRC" >> "$CONFDIR/board.env"; fi
-      install_client
+      install_client; install_connect
       say "Load it with one command: board service restart --yes   (board update --yes does both next time)"
     else say "Read the diff above. To install it: setup.sh update --yes"; fi
     ;;

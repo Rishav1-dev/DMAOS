@@ -87,6 +87,36 @@ def call(cmd, env=None):
     return subprocess.call(cmd, env=env)
 
 
+def agent_help(c):
+    """board agent add help: how to add agents (Claude Code in a terminal, one terminal = one agent). Runs nothing."""
+    box = c.get("CONTAINER_NAME", "claude-safe-terminal")
+    src = c.get("SRC") or c.get("CODE", "/opt/dmaos")
+    print("""HOW TO ADD AGENTS (Claude Code in a terminal; each terminal is one agent)
+
+DMAOS never asks for, sees or stores your Claude sign-in or API key: you sign in to Claude Code yourself.
+
+Once, on your PC:
+  1. Install Claude Code (claude.com/claude-code) and sign in with your own plan or API key.
+  2. Copy the agent folder to your PC (PowerShell):
+       docker cp %(b)s:%(s)s/agent "$env:USERPROFILE\\dmaos-agent"
+     It holds two settings files: .mcp.json connects Claude Code to DMAOS, and .claude/settings.json
+     switches off Claude Code's own PC tools (Bash, Read, Edit, Write ...), so agents work only inside the container.
+
+Each agent (as many as you want, up to 9), in its own terminal:
+  cd "$env:USERPROFILE\\dmaos-agent"
+  claude
+  The board gives that session an agent (A1, A2 ...) by itself: no IDs, no config edits.
+  Type /mcp in it to see that dmaos is connected. You get "A3 joined" in your board news and a dashboard popup.
+  All sessions use your one account, so they share its usage limit.
+
+An agent dropped: run claude again in that folder. If that agent still holds claimed work, the new session
+comes back as the same agent (claude --continue also brings back its conversation).
+
+Example: two agents = two PowerShell windows, each running:
+  cd "$env:USERPROFILE\\dmaos-agent"; claude""" % {"b": box, "s": src.rstrip("/")})
+    return 0
+
+
 def owner_command(argv, c):
     """The owner's commands (board help --owner). None when argv is not one of them."""
     if not argv or argv[0] not in OWNER_CMDS:
@@ -107,6 +137,8 @@ def owner_command(argv, c):
     setup = ["sh", os.path.join(c["CODE"], "setup", "setup.sh")]
     flag = ["--yes"] if yes else []
     cmd, act, arg = words[0], (words[1:2] or [""])[0], words[2:3]
+    if cmd == "agent" and act == "add" and arg == ["help"]:
+        return agent_help(c)
     if cmd == "agent" and act == "add" and arg:
         return call(setup + ["add-agent"] + arg + flag)
     if cmd == "agent" and act == "new-id" and arg:

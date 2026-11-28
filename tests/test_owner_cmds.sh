@@ -64,6 +64,21 @@ chmod 755 $T $T/code $T/code/setup $T/src $T/src/setup
 C() { DMAOS_CONF=$T/board.env python3 $SRC/setup/board_client.py "$@" 2>&1 </dev/null; }
 $B status --as owner >/dev/null 2>&1
 ok "agent add shows the plan" "$(C agent add agent3)" "^SETUP add-agent agent3$"
+out=$(C agent add help)
+ok "agent add help: DMAOS never handles sign-ins" "$out" "DMAOS never asks for, sees or stores your Claude sign-in or API key"
+ok "agent add help: the user signs in to Claude Code themselves" "$out" "sign in with your own plan or API key"
+ok "agent add help: copy the agent folder from the container" "$out" "docker cp claude-safe-terminal:.*/agent"
+ok "agent add help: what the two files do" "$out" "switches off Claude Code's own PC tools"
+ok "agent add help: each agent is a terminal" "$out" '^  cd "$env:USERPROFILE\\dmaos-agent"$'
+ok "agent add help: ... running claude" "$out" "^  claude$"
+ok "agent add help: no IDs, no config edits" "$out" "no IDs, no config edits"
+ok "agent add help: check the connection" "$out" "/mcp"
+ok "agent add help: one account, one shared limit" "$out" "share its usage limit"
+ok "agent add help: a dropped agent comes back" "$out" "comes back as the same agent"
+ok "agent add help: an example" "$out" "^Example:"
+no "agent add help: no app instances any more" "$out" "user-data-dir"
+no "agent add help: runs nothing" "$out" "SETUP"
+ok "owner help lists agent add help" "$($B help --owner)" "board agent add help"
 ok "agent add --yes does it" "$(C agent add agent3 --yes)" "^SETUP add-agent agent3 --yes$"
 ok "a habitual --as owner is ignored" "$(C agent add agent3 --as owner --yes)" "^SETUP add-agent agent3 --yes$"
 ok "agent new-id" "$(C agent new-id A1 --yes)" "^SETUP regen A1 --yes$"

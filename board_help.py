@@ -36,6 +36,7 @@ def owner_flag(argv):
 OWNER_HEAD = ("OWNER COMMANDS (root, Docker Desktop Exec tab; without --owner a changing command only shows what it "
               "would do)")
 OWNER_HELP = [
+    ("board agent add help", "how to add agents: Claude Code in a terminal, one terminal = one agent"),
     ("board agent add agentN --owner", "create the agent's Linux user, issue its hidden ID, label it AN"),
     ("board agent list", "every agent: label, Linux user, when its ID was made"),
     ("board agent new-id A1|owner --owner", "replace an ID; the old one stops working at once"),

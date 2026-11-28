@@ -96,6 +96,12 @@ t('notices: a proposed task names the approve command', () => {
   assert.strictEqual(r.items[0].body, 'A1 proposed TA2 "Goodbye" - board approve TA2 --owner');
   assert.strictEqual(L.notices([ev(3, 'add', 'owner added TA3 "x"', 'TA3')], 2, 'p').items.length, 0);
 });
+t('notices: a new or returning agent pops up', () => {
+  assert.strictEqual(L.notices([ev(3, 'agent_joined', 'A3 joined (claude), a new agent')], 2, 'p').items[0].body,
+    'A3 joined (claude), a new agent');
+  assert.strictEqual(L.notices([ev(3, 'agent_joined', 'A2 came back (claude) and continues its claimed work')], 2, 'p')
+    .items.length, 1);
+});
 t('notices: more than 3 become one', () => {
   const r = L.notices([ev(6, 'done'), ev(5, 'done'), ev(4, 'done'), ev(3, 'done'), ev(2, 'done')], 1, 'p');
   assert.deepStrictEqual(r.items, [{ title: 'DMAOS · p', body: '5 updates on the board', tag: 'dmaos-burst' }]);

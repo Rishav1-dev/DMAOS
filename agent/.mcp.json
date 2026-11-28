@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dmaos": {
+      "command": "docker",
+      "args": ["exec", "-i", "claude-safe-terminal", "dmaos-connect", "claude"]
+    }
+  }
+}

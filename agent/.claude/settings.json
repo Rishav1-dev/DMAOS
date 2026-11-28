@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "deny": ["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"],
+    "allow": ["mcp__dmaos__*"]
+  },
+  "enabledMcpjsonServers": ["dmaos"]
+}
