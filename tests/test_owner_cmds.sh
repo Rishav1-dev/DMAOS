@@ -67,7 +67,8 @@ ok "agent add shows the plan" "$(C agent add agent3)" "^SETUP add-agent agent3$"
 out=$(C agent add help)
 ok "agent add help: DMAOS never handles sign-ins" "$out" "DMAOS never asks for, sees or stores your Claude sign-in or API key"
 ok "agent add help: the user signs in to Claude Code themselves" "$out" "sign in with your own plan or API key"
-ok "agent add help: copy the agent folder from the container" "$out" "docker cp claude-safe-terminal:.*/agent"
+ok "agent add help: compose install: the agent folder of your clone" "$out" "the agent folder of the DMAOS repository you cloned"
+ok "agent add help: copy the agent folder from the container" "$out" "docker cp dmaos:.*/agent"
 ok "agent add help: what the two files do" "$out" "switches off Claude Code's own PC tools"
 ok "agent add help: each agent is a terminal" "$out" '^  cd "$env:USERPROFILE\\dmaos-agent"$'
 ok "agent add help: ... running claude" "$out" "^  claude$"

@@ -89,7 +89,7 @@ def call(cmd, env=None):
 
 def agent_help(c):
     """board agent add help: how to add agents (Claude Code in a terminal, one terminal = one agent). Runs nothing."""
-    box = c.get("CONTAINER_NAME", "claude-safe-terminal")
+    box = c.get("CONTAINER_NAME", "dmaos")
     src = c.get("SRC") or c.get("CODE", "/opt/dmaos")
     print("""HOW TO ADD AGENTS (Claude Code in a terminal; each terminal is one agent)
 
@@ -97,7 +97,8 @@ DMAOS never asks for, sees or stores your Claude sign-in or API key: you sign in
 
 Once, on your PC:
   1. Install Claude Code (claude.com/claude-code) and sign in with your own plan or API key.
-  2. Copy the agent folder to your PC (PowerShell):
+  2. The agent folder: with the compose install it is the agent folder of the DMAOS repository you cloned
+     (use that folder below). Otherwise copy it to your PC (PowerShell):
        docker cp %(b)s:%(s)s/agent "$env:USERPROFILE\\dmaos-agent"
      It holds two settings files: .mcp.json connects Claude Code to DMAOS, and .claude/settings.json
      switches off Claude Code's own PC tools (Bash, Read, Edit, Write ...), so agents work only inside the container.

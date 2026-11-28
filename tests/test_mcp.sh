@@ -37,6 +37,8 @@ if want server; then
   ok "... and reports its exit code" "$out" 'exit code 3'
   out=$(D "[$INIT, $(call 4 write_file '{"path":"a/b.txt","content":"one\ntwo\n"}')]")
   ok "write_file writes inside the project (folders made)" "$(cat $T/proj/a/b.txt 2>&1)" "^one$"
+  ok "new files are group-writable (other agents of the project can edit them)" "$(stat -c %A $T/proj/a/b.txt)" "^-rw-rw-"
+  ok "... and so are new folders" "$(stat -c %A $T/proj/a)" "^drwxrwx"
   out=$(D "[$INIT, $(call 5 read_file '{"path":"a/b.txt"}')]")
   ok "read_file reads it back" "$out" 'one\\ntwo'
   out=$(D "[$INIT, $(call 6 read_file '{"path":"a/b.txt","offset":1,"limit":1}')]")

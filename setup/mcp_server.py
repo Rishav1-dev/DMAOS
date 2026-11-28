@@ -144,6 +144,7 @@ def answer(req):
 
 
 def main():
+    os.umask(0o002)  # files and folders an agent makes are group-writable: the other agents of the project can edit
     for line in sys.stdin:
         if not line.strip():
             continue

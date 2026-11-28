@@ -15,6 +15,7 @@
 #   sh setup.sh update [--yes]         show the diff between the installed code and the source folder, then install
 #   sh setup.sh git-setup [--yes]      R7: the repository, your git name and email, the push token (asked once)
 #   sh setup.sh git-status             R7: the git settings (never the token) and the board copy's last commit
+#   sh setup.sh project-clone [--yes]  compose: make the empty project folder a clone of the repository
 #   sh setup.sh uninstall [--yes]      undo: stop the service, give the database back to root, restore the old link
 #
 # Identity, in short: agents never see, hold or type an ID. Each agent's ID sits in /etc/dmaos/ids (root only).
@@ -67,6 +68,8 @@ if [ -f "$CONFDIR/board.env" ] && [ "$CMD" != install ] && [ "$CMD" != update ];
   BOARD_OUT=$(sed -n 's/^BOARD_OUT=//p' "$CONFDIR/board.env")
   saved=$(sed -n 's/^AGENTS=//p' "$CONFDIR/board.env")
   AGENTS=${saved:-$AGENTS}
+  saved=$(sed -n 's/^GIT_DIR=//p' "$CONFDIR/board.env"); GITDIR=${saved:-$GITDIR}
+  saved=$(sed -n 's/^GIT_CONF_DIR=//p' "$CONFDIR/board.env"); GITCONF=${saved:-$GITCONF}
 fi
 # Several projects (board project ...): the paths of the ACTIVE one. Read line by line, never eval'd. Without the
 # registry (one project, as before) nothing changes; this never creates the registry.
@@ -248,6 +251,7 @@ RUNS_DIR=$GITTOP/runs
 HELD_DIR=$GITTOP/held
 GIT_USER=gitsvc
 SYNC_USER=gitsync
+CONTAINER_NAME=${CONTAINER_NAME:-dmaos}
 EOF
     chmod 0644 "$CONFDIR/board.env.tmp"; mv "$CONFDIR/board.env.tmp" "$CONFDIR/board.env"
   fi
@@ -328,7 +332,8 @@ git_clone() {
   if [ $YES = 0 ] || [ ! -f "$GITCONF/settings" ]; then return 0; fi
   url=$(git_val URL)
   if [ -d "$GITDIR/.git" ]; then as_gitsvc -C "$GITDIR" remote set-url origin "$url"
-  else as_gitsvc clone -q "$url" "$GITDIR" || die "could not clone $url as gitsvc (check the URL and the token)"; fi
+  else as_gitsvc clone -q "$url" "$GITDIR" || die "could not clone $url as gitsvc: the URL or the token is wrong. Type them
+  again with: board git setup --owner   (compose: docker exec -it dmaos board git setup --owner), then run the setup again"; fi
   if as_gitsvc -C "$GITDIR" ls-remote -q origin >/dev/null 2>&1; then say "  login to GitHub works (tested as gitsvc)"
   else warn "GitHub refused the login: check the token (board git setup --owner asks again)"; fi
   say "  On GitHub, protect main (Settings, Branches or Rules): block force pushes and block deletions."
@@ -347,13 +352,18 @@ git_setup() {
   git_store; git_clone
 }
 
+setgid_dirs() {  # dir: every folder keeps group dmaos for new files. Run as group dmaos: the container has no
+  # CAP_FSETID, so root's own chmod g+s on a dmaos folder is silently dropped (root is not in that group)
+  setpriv --regid dmaos --clear-groups -- find "$1" -type d -exec chmod g+s {} +
+}
+
 project_perms() {
   say "Project folders: group dmaos, group-writable, new files keep the group (setgid dirs; no world-writable):"
   for d in "$PROJECT" "$BOARD_OUT"; do
     case "$d" in "$PROJECT"/*) continue ;; esac   # already covered by the project
     run chgrp -R dmaos "$d"
     run chmod -R g+rwX,o-w "$d"
-    if [ $YES = 1 ]; then find "$d" -type d -exec chmod g+s {} +; else plan "chmod g+s on every folder in $d"; fi
+    if [ $YES = 1 ]; then setgid_dirs "$d"; else plan "chmod g+s on every folder in $d"; fi
   done
   if [ $YES = 1 ] && [ "$(stat -c %G "$PROJECT")" != dmaos ]; then
     warn "the group did not stick on $PROJECT: it is probably a Windows bind mount, which ignores Linux owners."
@@ -480,9 +490,10 @@ stop_dashboard() {
   return 0
 }
 
-desktop_commander() {
-  say "desktop-commander (the agents' terminal helper; must be a pinned global install, not npx @latest):"
+desktop_commander() {  # optional: agents connect through DMAOS's own MCP server (section 48); only for the old route
   dc=$(command -v desktop-commander || true)
+  [ $INSTALL_DC = 0 ] && [ -z "$dc" ] && return 0
+  say "desktop-commander (optional terminal helper; a pinned global install, not npx @latest):"
   if [ -n "$dc" ]; then
     v=$(npm ls -g --depth=0 2>/dev/null | sed -n 's/.*@wonderwhy-er\/desktop-commander@//p')
     say "  installed: $dc (version ${v:-unknown})"
@@ -502,24 +513,19 @@ smoke() {
 }
 
 final_notes() {
-  dc=$(command -v desktop-commander || echo /usr/local/bin/desktop-commander)
   cat <<EOF
 
-Next steps for the owner (nothing below was changed by this script):
- 1. Keep the owner credential above in your password manager. Owner commands: board ... --as owner
-    (asks for it, hidden). Lost it? sh $CODE/setup/setup.sh regen owner --yes
- 2. HELD config blocks for the two Claude windows (apply only when you decide; back up each file first):
-      window A:  "docker-terminal": { "command": "docker", "args": ["exec", "-i", "-u", "agent1",
-                 "claude-safe-terminal", "sh", "-c", "umask 002; exec $dc"] }
-      window B:  the same with "agent2".
-    umask 002 keeps files agents create writable by the other agents (the image has no ACL tools).
-    Then fully quit both windows from the tray, reopen, and run whoami in each (A: agent1, B: agent2).
- 3. Git refuses a repository owned by another user. The board's own git runs are covered (the service passes
-    safe.directory for the project only, through the environment). For the agents' own git commands you choose:
-      git config --system --add safe.directory $PROJECT      (not run: it changes git config)
- 4. After every container restart:  sh $CODE/setup/setup.sh start --yes
-    After a container recreation:   sh <board folder>/setup/setup.sh install --yes   (IDs are reissued)
- 5. Check the walls:                sh $CODE/setup/setup.sh verify
+Next steps (nothing below was changed by this script):
+ 1. Keep the owner credential above in your password manager. Owner decisions ask for it, hidden:
+      board status --owner        (with compose, from your PC: docker exec -it dmaos board status --owner)
+    Lost it?  sh $CODE/setup/setup.sh regen owner --yes   (the old one stops working at once)
+ 2. Start agents on your PC: open a terminal in the agent folder of the DMAOS repository and run  claude
+    One terminal = one agent; the board names them A1, A2 ... by itself. DMAOS never asks for your AI sign-in:
+    you sign in to Claude Code yourself. More: board agent add help
+ 3. On GitHub, protect main of your project (block force pushes and deletions; no required pull requests).
+ 4. Check the walls:  sh $CODE/setup/setup.sh verify
+    With compose the container sets itself up again at every start; a hand-made container needs, after a
+    restart:  sh $CODE/setup/setup.sh start --yes
 Undo: sh $CODE/setup/setup.sh uninstall --yes  (users and $CODE are kept; it prints how to remove them)
 EOF
 }
@@ -594,6 +600,31 @@ case "$CMD" in
     git_store; git_clone
     if [ $YES = 1 ]; then identities; start_service; smoke; final_notes
     else say "Then: issue IDs (board admin init), start the service, smoke-test. Add --yes to do all of it."; fi
+    ;;
+  project-clone)
+    # compose: the agents' shared project folder becomes a clone of the repository, made from the board's own copy
+    # (so no token is needed here); its origin is the repository, as the R7 safety guard requires
+    need_root
+    url=$(git_val URL)
+    [ -n "$url" ] || die "git is not set up: board git setup --owner"
+    [ -d "$GITDIR/.git" ] || die "the board's copy $GITDIR is not cloned yet: board git setup --owner"
+    if [ -d "$PROJECT/.git" ]; then say "Project folder $PROJECT is a clone already: nothing to do"; exit 0; fi
+    [ -z "$(ls -A "$PROJECT" 2>/dev/null)" ] || die "$PROJECT is not empty and not a clone: move its files away first"
+    plan "clone $url into $PROJECT (from the board's copy; no token needed) and give it to group dmaos"
+    if [ $YES = 1 ]; then
+      mkdir -p "$PROJECT"
+      # the copy belongs to gitsvc: trust exactly that folder, through a throwaway global config (the clone's helper
+      # process reads it too); --no-local copies the files (a local clone would hard-link the board copy's own files)
+      tmpcfg=$(mktemp)
+      printf '[safe]\n\tdirectory = %s\n\tdirectory = %s/.git\n' "$GITDIR" "$GITDIR" > "$tmpcfg"
+      GIT_CONFIG_GLOBAL="$tmpcfg" git clone -q --no-local "$GITDIR" "$PROJECT" || { rm -f "$tmpcfg"; die "could not clone the board's copy into $PROJECT"; }
+      rm -f "$tmpcfg"
+      git -C "$PROJECT" remote set-url origin "$url"
+      chgrp -R dmaos "$PROJECT"
+      chmod -R g+rwX,o-w "$PROJECT"
+      setgid_dirs "$PROJECT"
+      say "  $PROJECT is a clone of $url"
+    fi
     ;;
   start)
     need_root

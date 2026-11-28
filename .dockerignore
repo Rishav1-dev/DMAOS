@@ -1,0 +1,12 @@
+.git
+.githooks
+__pycache__
+**/__pycache__
+TASKS.md
+board.html
+state.json
+tests/
+docs/
+vscode/
+agent/
+*.md

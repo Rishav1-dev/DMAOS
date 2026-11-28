@@ -1,0 +1,41 @@
+# DMAOS (Deterministic Multi-Agent Orchestration System): the whole board in one container.
+#   docker compose up -d --build                      build and start (again after every git pull)
+#   docker compose exec -it dmaos dmaos-setup         once: git first, then your owner credential (shown once)
+# Then start agents with Claude Code in the agent/ folder (see README). DMAOS never handles your AI sign-in.
+services:
+  dmaos:
+    build:
+      context: .
+      args:
+        EXTRA_PACKAGES: "${DMAOS_EXTRA_PACKAGES:-}"
+    image: dmaos:local
+    container_name: dmaos
+    restart: unless-stopped
+    environment:
+      PROJECT: /workspace/project
+      BOARD_OUT: /var/lib/board/out
+      CONTAINER_NAME: dmaos
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    pids_limit: 512
+    mem_limit: 8g
+    ports:
+      - "127.0.0.1:${DMAOS_PORT:-4747}:4747"
+    volumes:
+      - workspace:/workspace
+      - board:/var/lib/board
+      - config:/etc/dmaos
+      - gitdata:/var/lib/dmaos
+
+# Fixed names, so the data never depends on the folder name (and never mixes with a hand-made container's volumes).
+volumes:
+  workspace:
+    name: dmaos-workspace
+  board:
+    name: dmaos-board
+  config:
+    name: dmaos-config
+  gitdata:
+    name: dmaos-gitdata
