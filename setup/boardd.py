@@ -12,8 +12,13 @@ Started by the owner as root (setup.sh start). Standard library only. Two Unix s
       4. Output is streamed back in frames; the exit code comes last. If the client goes away the run is stopped.
 
   runner socket (root:boardsvc 0660; only boardsvc may use it)
-      Runs one owner-approved check command as the `sandbox` user, in the project folder, with a clean environment
-      and a timeout, so agent code never runs with the board's rights.
+      Runs one owner-approved check command as the `sandbox` user, with a clean environment and a timeout, so agent
+      code never runs with the board's rights. With a run id (R7) it runs in a fresh copy of that test copy (main +
+      the module's files), otherwise in the project folder. The sandbox user never gets the project group.
+
+  git socket (R7; root:boardsvc 0660; only boardsvc may use it)
+      The board's file and git work (setup/gitops.py): test copies, held bytes, commit and push as gitsvc with the
+      token only gitsvc can read, and the shared folder's pointer move as gitsync.
 
 The service never prints or logs an ID. Its log holds the OS user, the command name and the exit code.
 """
@@ -27,7 +32,11 @@ import socket
 import struct
 import subprocess
 import sys
+import shutil
 import time
+
+import gitops
+import projects
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
 MAX_CHILDREN = 32
@@ -74,7 +83,7 @@ def frame(conn, kind, payload):
     conn.sendall(kind + struct.pack(">I", len(payload)) + payload)
 
 
-def read_request(conn):
+def read_json(conn):
     conn.settimeout(10)
     buf = b""
     while b"\n" not in buf:
@@ -88,6 +97,11 @@ def read_request(conn):
     req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
     if not isinstance(req, dict):
         raise ValueError("bad request")
+    return req
+
+
+def read_request(conn):
+    req = read_json(conn)
     argv = req.get("argv")
     if not (isinstance(argv, list) and len(argv) <= 200 and all(isinstance(x, str) and len(x) <= 8192 for x in argv)):
         raise ValueError("bad argv")
@@ -103,10 +117,45 @@ def project_gid():
     return grp.getgrnam(C["PROJECT_GROUP"]).gr_gid
 
 
-def git_safe_env():
+def active_conf():
+    """The service config with the ACTIVE project's paths over it. Without a project registry (one project, as
+    before), it is the service config itself: the service never creates the registry on its own."""
+    try:
+        p = projects.load(CONF)
+    except OSError:
+        return dict(C)
+    if not os.path.isfile(p["ACTIVE_FILE"]):
+        return dict(p, **C)
+    # the active project's paths over the service config WITH its defaults (SANDBOX_USER, SERVICE_USER ...): an
+    # install older than R7 does not name them in board.env (found in the live trial: test copies stayed root's)
+    out = dict(C)
+    out.update(projects.service_env(p))
+    for k, v in C.items():
+        if not out.get(k):
+            out[k] = v
+    return out
+
+
+def git_safe_env(a):
     # Git refuses a repository owned by another user. This marks only the project as safe, for this process only,
     # through git's own environment mechanism; no git config file is changed.
-    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": C["PROJECT"]}
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": a["PROJECT"]}
+
+
+def git_conf(a=None):
+    """The gitops view of the active project (paths and users)."""
+    a = a or active_conf()
+    g = {k: a.get(k, "") for k in ("PROJECT", "SANDBOX_USER")}
+    g.update({"GIT_DIR": a.get("GIT_DIR", "/var/lib/dmaos/git/repo"), "GIT_CONF_DIR": a.get("GIT_CONF_DIR", "/etc/dmaos/git"),
+              "RUNS_DIR": a.get("RUNS_DIR", "/var/lib/dmaos/runs"), "HELD_DIR": a.get("HELD_DIR", "/var/lib/dmaos/held"),
+              # an install older than R7 has no such keys: never default to root
+              "GIT_USER": a.get("GIT_USER", "gitsvc"), "SYNC_USER": a.get("SYNC_USER", "gitsync"),
+              "BOARD_CONFIG": os.path.join(a["CODE"], "board.config.json")})
+    return g
+
+
+def git_ready(a=None):
+    return os.path.isfile(os.path.join(git_conf(a)["GIT_CONF_DIR"], "settings"))
 
 
 def read_id(user):
@@ -141,18 +190,41 @@ def handle_board(conn, uid):
         presented = req.get("id") if isinstance(req.get("id"), str) else ""
     else:
         presented = read_id(user)  # anything the client sent as an ID is ignored for agents
-    env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": os.path.dirname(C["BOARD_DB"]), "PYTHONDONTWRITEBYTECODE": "1",
-           "BOARD_DB": C["BOARD_DB"], "BOARD_ROOT": C["PROJECT"], "BOARD_OUT": C["BOARD_OUT"],
+    try:
+        a = active_conf()
+        mark = a.get("SWITCH_MARK") or os.path.join(C["RUN_DIR"], "switching")
+        if os.path.exists(mark):  # the owner is switching projects: nothing runs; board wait waits it out
+            if (req["argv"] or [""])[0] != "wait":
+                frame(conn, b"O", b"REFUSED: the owner is switching projects: board wait\n")
+                frame(conn, b"X", b"1")
+                log("board user=%s cmd=%s refused (switching)" % (user, (req["argv"] or ["-"])[0][:20]))
+                return
+            t1 = time.time()
+            while os.path.exists(mark) and time.time() - t1 < 600:
+                time.sleep(1)
+            a = active_conf()
+    except projects.ProjectError as e:
+        frame(conn, b"O", ("REFUSED: %s; the owner runs: board project list --owner\n" % e).encode())
+        frame(conn, b"X", b"1")
+        return
+    env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": os.path.dirname(a["BOARD_DB"]), "PYTHONDONTWRITEBYTECODE": "1",
+           "BOARD_DB": a["BOARD_DB"], "BOARD_ROOT": a["PROJECT"], "BOARD_OUT": a["BOARD_OUT"],
            "BOARD_HARDENED": "1", "BOARD_PEER_USER": user, "BOARD_PRESENTED_ID": presented,
            "BOARD_RUNNER": os.path.join(C["RUNNER_DIR"], "runner.sock")}
-    env.update(git_safe_env())
+    env.update(git_safe_env(a))
+    if git_ready(a):
+        env["BOARD_GIT"] = os.path.join(C["RUNNER_DIR"], "git.sock")
+    if a.get("SWITCH_NOTICE") and os.path.isfile(a["SWITCH_NOTICE"]):
+        env["BOARD_SWITCH_NOTICE"] = a["SWITCH_NOTICE"]
+    if a.get("PROJECT_NAME"):
+        env["BOARD_PROJECT_NAME"] = a["PROJECT_NAME"]
     cenv = req.get("env") if isinstance(req.get("env"), dict) else {}
     for k in CLIENT_ENV:
         if isinstance(cenv.get(k), str) and len(cenv[k]) < 100:
             env[k] = cenv[k]
     su, sg = ids_of(C["SERVICE_USER"])
     t0 = time.time()
-    p = subprocess.Popen([sys.executable, os.path.join(C["CODE"], "board.py")] + req["argv"], cwd=C["PROJECT"],
+    p = subprocess.Popen([sys.executable, os.path.join(C["CODE"], "board.py")] + req["argv"], cwd=a["PROJECT"],
                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          user=su, group=sg, extra_groups=[project_gid()], start_new_session=True, close_fds=True)
     out = p.stdout.fileno()
@@ -201,24 +273,35 @@ def handle_runner(conn, uid):
         timeout = float(req.get("timeout") or 120)
         if not argv:
             raise ValueError("empty command")
-    except (ValueError, OSError, KeyError, TypeError, socket.timeout) as e:
+        run_id = req.get("run") or ""
+        a = active_conf()
+        cwd = gitops.fresh_work_dir(git_conf(a), run_id) if run_id else a["PROJECT"]
+    except (ValueError, OSError, KeyError, TypeError, socket.timeout, gitops.GitopsError) as e:
         conn.sendall(json.dumps({"rc": 126, "out": "bad runner request: %s" % e}).encode())
         return
     xu, xg = ids_of(C["SANDBOX_USER"])
     home = pwd.getpwnam(C["SANDBOX_USER"]).pw_dir
     env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": home, "CI": "1"}
-    env.update(git_safe_env())
+    env.update(git_safe_env(a))
     t0 = time.time()
     try:
-        p = subprocess.Popen(argv, cwd=C["PROJECT"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, user=xu, group=xg, extra_groups=[project_gid()],
-                             start_new_session=True, close_fds=True)
-    except FileNotFoundError:
-        conn.sendall(json.dumps({"rc": 127, "out": "command not found: %s" % argv[0]}).encode())
-        return
-    except OSError as e:
-        conn.sendall(json.dumps({"rc": 126, "out": str(e)}).encode())
-        return
+        try:
+            p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, user=xu, group=xg, extra_groups=[],
+                                 start_new_session=True, close_fds=True)
+        except FileNotFoundError:
+            conn.sendall(json.dumps({"rc": 127, "out": "command not found: %s" % argv[0]}).encode())
+            return
+        except OSError as e:
+            conn.sendall(json.dumps({"rc": 126, "out": str(e)}).encode())
+            return
+        finish_check(conn, p, argv, timeout, t0)
+    finally:
+        if run_id:
+            shutil.rmtree(cwd, ignore_errors=True)
+
+
+def finish_check(conn, p, argv, timeout, t0):
     try:
         data, _ = p.communicate(timeout=timeout)
         rc = p.returncode
@@ -232,6 +315,23 @@ def handle_runner(conn, uid):
     text = data[-MAX_CHECK_OUTPUT:].decode("utf-8", "replace")
     conn.sendall(json.dumps({"rc": rc, "out": text}).encode())
     log("check as sandbox cmd=%s rc=%d secs=%.1f" % (os.path.basename(argv[0])[:20], rc, time.time() - t0))
+
+
+def handle_git(conn, uid):
+    su, _ = ids_of(C["SERVICE_USER"])
+    if uid != su:
+        log("git refused uid=%d" % uid)
+        return
+    t0 = time.time()
+    op = "?"
+    try:
+        req = read_json(conn)
+        op = str(req.get("op"))[:20]
+        res = dict(gitops.dispatch(git_conf(), req), ok=True)
+    except (gitops.GitopsError, ValueError, OSError, KeyError, TypeError, socket.timeout) as e:
+        res = {"ok": False, "error": gitops.redact(git_conf(), str(e))}
+    conn.sendall(json.dumps(res).encode())
+    log("git op=%s ok=%s state=%s secs=%.1f" % (op, res.get("ok"), res.get("state", "-"), time.time() - t0))
 
 
 def listen(path, group, mode):
@@ -256,12 +356,14 @@ def main():
         raise SystemExit("boardd runs as root (it drops to boardsvc and sandbox for the real work)")
     C.update(load_conf())
     board = listen(os.path.join(C["RUN_DIR"], "board.sock"), C["USERS_GROUP"], 0o660)
-    runner = listen(os.path.join(C["RUNNER_DIR"], "runner.sock"),
-                    grp.getgrgid(pwd.getpwnam(C["SERVICE_USER"]).pw_gid).gr_name, 0o660)
+    svc_group = grp.getgrgid(pwd.getpwnam(C["SERVICE_USER"]).pw_gid).gr_name
+    runner = listen(os.path.join(C["RUNNER_DIR"], "runner.sock"), svc_group, 0o660)
+    gitsock = listen(os.path.join(C["RUNNER_DIR"], "git.sock"), svc_group, 0o660)
+    handlers = {board: handle_board, runner: handle_runner, gitsock: handle_git}
     children = set()
 
     def stop(*_):
-        for s in (board, runner):
+        for s in (board, runner, gitsock):
             try:
                 os.unlink(s.getsockname())
             except OSError:
@@ -272,7 +374,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
     log("started pid=%d" % os.getpid())
     while True:
-        r, _, _ = select.select([board, runner], [], [], 5)
+        r, _, _ = select.select([board, runner, gitsock], [], [], 5)
         while children:  # reap finished handlers
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -291,11 +393,12 @@ def main():
             if pid == 0:
                 code = 0
                 try:
-                    board.close()
-                    runner.close()
+                    for x in handlers:
+                        if x is not s:
+                            x.close()
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
                     _, uid, _ = peer(conn)
-                    (handle_board if s is board else handle_runner)(conn, uid)
+                    handlers[s](conn, uid)
                 except Exception as e:  # never take the service down
                     log("handler error: %s" % type(e).__name__)
                     code = 1

@@ -571,7 +571,8 @@ Use the board command for everything below, always with --as {name}. Every tool 
    owner", then report one line.
 7. If the board hands you a task another agent left unfinished, read its partly written files first and finish them.
    At submit the board adds the takeover comment itself.
-8. Never commit without the git lock and a passed module. Never use --no-verify or force-push.
+8. When the owner has set up git, the board commits and pushes a module itself once it passes: never commit or push
+   yourself. Otherwise never commit without the git lock and a passed module. Never use --no-verify or force-push.
 """
 
 
@@ -628,7 +629,7 @@ def cmd_audit(con, a, me):
 
 
 def cmd_guard_commit(con, a, me):
-    """Called by the git pre-commit hook. A refusal (exit code 1) blocks the commit. Only active inside the Docker
+    """Called by .githooks/pre-commit. A refusal (exit code 1) blocks the commit. Only active inside the Docker
     sandbox (or with BOARD_ENFORCE=1): the owner's commits from his own PC are never blocked."""
     flag = os.environ.get("BOARD_ENFORCE")
     if flag == "0" or (flag != "1" and not os.path.exists("/.dockerenv")):

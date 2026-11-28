@@ -1152,11 +1152,21 @@ OWNER
 """
 
 
+class HintParser(argparse.ArgumentParser):
+    """A wrong command prints one error line and where the command lists are, not the whole usage dump.
+    Subparsers inherit this class, so every board command gets it."""
+
+    def error(self, message):
+        import board_help
+        sys.stderr.write(board_help.wrong_command(self.prog, message))
+        self.exit(2)
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--as", dest="agent", default=os.environ.get("BOARD_AGENT"),
                         help="who you are: A1, A2 or owner")
-    p = argparse.ArgumentParser(prog="board", description="Shared task board for agents.",
+    p = HintParser(prog="board", description="Shared task board for agents.",
                                 epilog=GUIDE, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
 

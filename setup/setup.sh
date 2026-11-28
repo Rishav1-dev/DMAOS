@@ -13,6 +13,8 @@
 #   sh setup.sh add-agent agentN [--yes]   one more agent (N = the next number, 1 to 9)
 #   sh setup.sh regen NAME [--yes]     new ID for A1, A2 ... or owner (the old one stops working at once)
 #   sh setup.sh update [--yes]         show the diff between the installed code and the source folder, then install
+#   sh setup.sh git-setup [--yes]      R7: the repository, your git name and email, the push token (asked once)
+#   sh setup.sh git-status             R7: the git settings (never the token) and the board copy's last commit
 #   sh setup.sh uninstall [--yes]      undo: stop the service, give the database back to root, restore the old link
 #
 # Identity, in short: agents never see, hold or type an ID. Each agent's ID sits in /etc/dmaos/ids (root only).
@@ -36,7 +38,10 @@ BOARD_OUT=${BOARD_OUT:-$SRC}
 AGENTS=${AGENTS:-"agent1 agent2"}
 CODE=${CODE:-/opt/dmaos}
 DBDIR=/var/lib/board
-CONFDIR=/etc/dmaos
+CONFDIR=${DMAOS_CONFDIR:-/etc/dmaos}
+GITCONF=$CONFDIR/git                  # R7: settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
+GITTOP=/var/lib/dmaos
+GITDIR=$GITTOP/git/repo               # the board's own copy of the repository (gitsvc 0700)
 IDDIR=$CONFDIR/ids
 RUNDIR=/run/dmaos
 RUNNERDIR=/run/dmaos-runner
@@ -48,7 +53,7 @@ DC_VERSION=${DC_VERSION:-0.3.1}
 CLIENT=/usr/local/bin/board
 
 # fixed ids, so files in Docker volumes keep their owners when the container is recreated
-UID_OWNER=2000; UID_BOARDSVC=2100; UID_SANDBOX=2200; GID_DMAOS=2300; GID_USERS=2301
+UID_OWNER=2000; UID_BOARDSVC=2100; UID_SANDBOX=2200; GID_DMAOS=2300; GID_USERS=2301; UID_GITSVC=2400; UID_GITSYNC=2401
 
 CMD=${1:-help}; [ $# -gt 0 ] && shift
 
@@ -59,6 +64,25 @@ if [ -f "$CONFDIR/board.env" ] && [ "$CMD" != install ] && [ "$CMD" != update ];
   BOARD_OUT=$(sed -n 's/^BOARD_OUT=//p' "$CONFDIR/board.env")
   saved=$(sed -n 's/^AGENTS=//p' "$CONFDIR/board.env")
   AGENTS=${saved:-$AGENTS}
+fi
+# Several projects (board project ...): the paths of the ACTIVE one. Read line by line, never eval'd. Without the
+# registry (one project, as before) nothing changes; this never creates the registry.
+ACTIVE_NAME=""
+if [ -f "$CONFDIR/active" ] && [ -f "$ME/projects.py" ] && [ "$CMD" != install ] && [ "$CMD" != update ]; then
+  envout=$(python3 "$ME/projects.py" --conf "$CONFDIR/board.env" env 2>/dev/null) || envout=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      PROJECT) PROJECT=$v ;;
+      BOARD_OUT) BOARD_OUT=$v ;;
+      BOARD_DB) DBDIR=$(dirname "$v") ;;
+      GIT_DIR) GITDIR=$v ;;
+      GIT_CONF_DIR) GITCONF=$v ;;
+      RUNS_DIR) GITTOP=$(dirname "$v") ;;
+      PROJECT_NAME) ACTIVE_NAME=$v ;;
+    esac
+  done <<EOF
+$envout
+EOF
 fi
 YES=0; INSTALL_DC=0; FULL=0; ARG=""
 for x in "$@"; do
@@ -103,15 +127,16 @@ ensure_group() {  # name gid
   fi
 }
 
-ensure_user() {  # name uid home shell groups(comma)
+ensure_user() {  # name uid home shell groups(comma, or - for none but its own)
   if id "$1" >/dev/null 2>&1; then
     [ "$(id -u "$1")" = "$2" ] || warn "user $1 exists with uid $(id -u "$1") (expected $2)"
-    run usermod -a -G "$5" "$1"
+    [ "$5" = - ] || run usermod -a -G "$5" "$1"
   else
+    g="-G $5"; [ "$5" = - ] && g=""
     if [ "$3" = none ]; then
-      run useradd -u "$2" -U -M -d "$DBDIR" -s "$4" -G "$5" "$1"
+      run useradd -u "$2" -U -M -d "$DBDIR" -s "$4" $g "$1"
     else
-      run useradd -u "$2" -U -m -d "$3" -s "$4" -G "$5" "$1"
+      run useradd -u "$2" -U -m -d "$3" -s "$4" $g "$1"
     fi
   fi
 }
@@ -123,7 +148,13 @@ users() {
   ensure_group dmaos $GID_DMAOS
   ensure_group boardusers $GID_USERS
   ensure_user boardsvc $UID_BOARDSVC none /usr/sbin/nologin dmaos
-  ensure_user sandbox $UID_SANDBOX /home/sandbox /usr/sbin/nologin dmaos
+  # R7: checks run in test copies, so the sandbox user needs no access to the shared project any more
+  ensure_user sandbox $UID_SANDBOX /home/sandbox /usr/sbin/nologin -
+  if id -nG sandbox 2>/dev/null | tr ' ' '\n' | grep -qx dmaos; then run gpasswd -d sandbox dmaos; fi
+  # R7: gitsvc alone reads the push token and pushes; gitsync moves the shared folder's git pointer with an
+  # agent's rights only (group dmaos), so a hook an agent planted there gains nothing
+  ensure_user gitsvc $UID_GITSVC none /usr/sbin/nologin -
+  ensure_user gitsync $UID_GITSYNC none /usr/sbin/nologin dmaos
   # owner = the VS Code attach user (edits files only). It is NOT in boardusers: board commands as the owner go
   # through the Exec tab as root with the owner credential, never through an editor terminal.
   ensure_user owner $UID_OWNER /home/owner /bin/bash dmaos
@@ -136,20 +167,21 @@ users() {
   if [ -d /home/owner ]; then run chmod 0700 "/home/owner"; fi
   for a in $AGENTS; do if [ -d "/home/$a" ]; then run chmod 0700 "/home/$a"; fi; done
   # useradd leaves the password locked; make sure of it
-  for u in boardsvc sandbox owner $AGENTS; do
+  for u in boardsvc sandbox gitsvc gitsync owner $AGENTS; do
     if id "$u" >/dev/null 2>&1; then run passwd -q -l "$u"; fi
   done
 }
 
 # ------------------------------------------------------------------ code, database, config
 
-CODE_FILES="board.py board_extra.py board_v3.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
+CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
 
 stage_code() {  # dest
   mkdir -p "$1/setup" "$1/dashboard"
   for f in $CODE_FILES; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$1/$f"; done
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
-  cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$1/setup/"  # from SRC, never run
+  cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$SRC/setup/gitops.py" \
+     "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$1/setup/"  # from SRC, never run
 }
 
 install_code() {
@@ -206,6 +238,12 @@ RUNNER_DIR=$RUNNERDIR
 LOG=$LOGDIR/boardd.log
 AGENTS=$AGENTS
 SRC=$SRC
+GIT_DIR=$GITDIR
+GIT_CONF_DIR=$GITCONF
+RUNS_DIR=$GITTOP/runs
+HELD_DIR=$GITTOP/held
+GIT_USER=gitsvc
+SYNC_USER=gitsync
 EOF
     chmod 0644 "$CONFDIR/board.env.tmp"; mv "$CONFDIR/board.env.tmp" "$CONFDIR/board.env"
   fi
@@ -217,6 +255,92 @@ run_dirs() {
   run chmod 0750 "$RUNDIR"
   run chown root:boardsvc "$RUNNERDIR"
   run chmod 0750 "$RUNNERDIR"
+  git_dirs
+}
+
+# ------------------------------------------------------------------ R7: git (the board commits and pushes)
+
+git_dirs() {
+  say "Git folders (R7): board copy $GITDIR (gitsvc 0700), test copies $GITTOP/runs, held bytes $GITTOP/held (root):"
+  run mkdir -p "$GITTOP/git" "$GITTOP/runs" "$GITTOP/held" "$GITCONF"
+  run chown root:root "$GITTOP" "$GITTOP/runs" "$GITTOP/held"
+  run chmod 0711 "$GITTOP" "$GITTOP/runs"
+  run chmod 0700 "$GITTOP/held"
+  if [ $YES = 0 ] || id gitsvc >/dev/null 2>&1; then
+    run chown gitsvc:gitsvc "$GITTOP/git"
+    run chmod 0700 "$GITTOP/git"
+    run chown root:gitsvc "$GITCONF"
+    run chmod 0750 "$GITCONF"
+    run cp "$ME/askpass.sh" "$GITCONF/askpass.sh"
+    run chown root:gitsvc "$GITCONF/askpass.sh"
+    run chmod 0750 "$GITCONF/askpass.sh"
+    if [ -f "$GITCONF/token" ]; then run chown gitsvc:gitsvc "$GITCONF/token"; run chmod 0600 "$GITCONF/token"; fi
+  fi
+}
+
+git_val() { if [ -f "$GITCONF/settings" ]; then sed -n "s/^$1=//p" "$GITCONF/settings" | head -1; fi; return 0; }
+
+git_ask() {  # asks the questions; the answers stay in shell variables until git_store
+  GQ_URL=$(git_val URL); GQ_NAME=$(git_val NAME); GQ_EMAIL=$(git_val EMAIL); GQ_TOKEN=""; GQ_SKIP=1
+  if [ $YES = 0 ]; then
+    plan "ask the repository URL, your git name and email, then the push token (hidden; Enter keeps a saved value)"
+    return 0
+  fi
+  if [ ! -t 0 ]; then warn "no terminal to ask in: run  board git setup --owner  in the Exec tab"; return 0; fi
+  say "Git for the board (asked once; Enter keeps the value in brackets):"
+  printf '  Repository URL (https://github.com/OWNER/REPO.git) [%s]: ' "$GQ_URL"; read -r x; GQ_URL=${x:-$GQ_URL}
+  printf '  Your git name, commits are made under it [%s]: ' "$GQ_NAME"; read -r x; GQ_NAME=${x:-$GQ_NAME}
+  printf '  Your git email [%s]: ' "$GQ_EMAIL"; read -r x; GQ_EMAIL=${x:-$GQ_EMAIL}
+  if [ -f "$GITCONF/token" ]; then printf '  Push token (hidden; Enter keeps the saved one): '
+  else printf '  Push token (hidden; a fine-grained token for this repository only, Contents: read and write): '; fi
+  stty -echo 2>/dev/null || true; read -r GQ_TOKEN; stty echo 2>/dev/null || true; echo
+  case "$GQ_URL" in https://*) ;; *) die "the repository URL must start with https://" ;; esac
+  [ -n "$GQ_NAME" ] && [ -n "$GQ_EMAIL" ] || die "your git name and email are needed"
+  [ -n "$GQ_TOKEN" ] || [ -f "$GITCONF/token" ] || die "a push token is needed"
+  GQ_SKIP=0
+}
+
+git_store() {
+  if [ $YES = 0 ] || [ "${GQ_SKIP:-1}" = 1 ]; then return 0; fi
+  git_dirs
+  printf '# written by setup.sh %s; no secrets here (the token is in ./token)\nURL=%s\nNAME=%s\nEMAIL=%s\nBRANCH=main\n' \
+    "$(date '+%Y-%m-%d %H:%M')" "$GQ_URL" "$GQ_NAME" "$GQ_EMAIL" > "$GITCONF/settings.tmp"
+  chmod 0644 "$GITCONF/settings.tmp"; mv "$GITCONF/settings.tmp" "$GITCONF/settings"
+  if [ -n "$GQ_TOKEN" ]; then
+    (umask 077; printf '%s\n' "$GQ_TOKEN" > "$GITCONF/token.tmp")
+    chown gitsvc:gitsvc "$GITCONF/token.tmp"; mv "$GITCONF/token.tmp" "$GITCONF/token"
+  fi
+  GQ_TOKEN=""
+  say "  saved: $GITCONF/settings; the token is readable only by gitsvc"
+}
+
+as_gitsvc() {
+  runuser -u gitsvc -- env HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    GIT_ASKPASS="$GITCONF/askpass.sh" DMAOS_GIT_TOKEN="$GITCONF/token" \
+    git -c credential.helper= -c core.hooksPath=/dev/null "$@"
+}
+
+git_clone() {
+  if [ $YES = 0 ] || [ ! -f "$GITCONF/settings" ]; then return 0; fi
+  url=$(git_val URL)
+  if [ -d "$GITDIR/.git" ]; then as_gitsvc -C "$GITDIR" remote set-url origin "$url"
+  else as_gitsvc clone -q "$url" "$GITDIR" || die "could not clone $url as gitsvc (check the URL and the token)"; fi
+  if as_gitsvc -C "$GITDIR" ls-remote -q origin >/dev/null 2>&1; then say "  login to GitHub works (tested as gitsvc)"
+  else warn "GitHub refused the login: check the token (board git setup --owner asks again)"; fi
+  say "  On GitHub, protect main (Settings, Branches or Rules): block force pushes and block deletions."
+  say "  Do not require pull requests: the board pushes straight to main."
+  say "  Then load it: board service restart --owner"
+}
+
+git_setup() {
+  need_root
+  git_ask
+  if [ $YES = 0 ]; then
+    plan "store them in $GITCONF (token readable only by gitsvc) and clone the repository into $GITDIR as gitsvc"
+    return 0
+  fi
+  [ "$GQ_SKIP" = 0 ] || exit 1
+  git_store; git_clone
 }
 
 project_perms() {
@@ -327,6 +451,7 @@ start_dashboard() {
   if [ $YES = 1 ]; then
     runuser -u boardsvc -- sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$DASHPID" \
       env HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
+      BOARD_PROJECT_NAME="$ACTIVE_NAME" \
       setsid python3 "$CODE/board.py" serve --host 0.0.0.0 --port "$DASH_PORT" </dev/null >>"$LOGDIR/dashboard.out" 2>&1 &
     i=0; while [ $i -lt 15 ] && ! dash_running; do sleep 0.2; i=$((i + 1)); done
     if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"
@@ -420,7 +545,18 @@ verify() {
   try_as boardsvc yes "can read the database"         test -r "$DBDIR/board.db"
   try_as sandbox  no  "cannot read the database"      cat "$DBDIR/board.db"
   try_as sandbox  no  "cannot read the board code"    cat "$CODE/board.py"
-  for u in boardsvc sandbox owner $AGENTS; do
+  try_as sandbox  no  "cannot write the project"      test -w "$PROJECT"
+  for a in $AGENTS; do
+    try_as "$a" no "cannot read the git token"        cat "$GITCONF/token"
+    try_as "$a" no "cannot list the board copy"       ls "$GITDIR"
+    try_as "$a" no "cannot list the held bytes"       ls "$GITTOP/held"
+  done
+  try_as boardsvc no  "cannot read the git token"     cat "$GITCONF/token"
+  if id gitsvc >/dev/null 2>&1; then
+    if [ "$(id -G gitsvc)" = "$(id -g gitsvc)" ]; then say "  ok    gitsvc is in no group but its own"
+    else say "  FAIL  gitsvc is in other groups: $(id -nG gitsvc)"; FAILS=$((FAILS + 1)); fi
+  fi
+  for u in boardsvc sandbox gitsvc gitsync owner $AGENTS; do
     if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then say "  FAIL  $u is in sudo"; FAILS=$((FAILS + 1)); fi
   done
   if running; then say "  ok    service running"; else say "  FAIL  service not running"; FAILS=$((FAILS + 1)); fi
@@ -433,7 +569,13 @@ verify() {
 case "$CMD" in
   install)
     preflight
+    if [ ! -f "$GITCONF/settings" ]; then
+      say "Git first: the board commits and pushes what passed review, so it asks for that before anything else."
+      plan "ask the git details and the token first (the same questions as: board git setup --owner)"
+      if [ $YES = 1 ]; then git_ask; fi
+    fi
     users; write_conf; run_dirs; install_code; move_db; project_perms; install_client; desktop_commander
+    git_store; git_clone
     if [ $YES = 1 ]; then identities; start_service; smoke; final_notes
     else say "Then: issue IDs (board admin init), start the service, smoke-test. Add --yes to do all of it."; fi
     ;;
@@ -455,11 +597,13 @@ case "$CMD" in
     ;;
   status)
     need_root
+    [ -f "$GITCONF/settings" ] || say "Git is not set up: board git setup --owner"
     if running; then say "Board service: RUNNING (pid $(cat "$PIDFILE"))"
     else say "Board service: STOPPED   start it: board service start --owner"; fi
     if dash_running; then say "Dashboard: RUNNING  http://localhost:$DASH_PORT"
     else say "Dashboard: STOPPED   it starts with the service"; fi
     say "Agents: $(ls "$IDDIR" 2>/dev/null | grep -c '\.id$') enrolled (board agent list)"
+    [ -n "$ACTIVE_NAME" ] && say "Project: $ACTIVE_NAME  $PROJECT"
     if [ $FULL = 0 ]; then say "Details: board service status --full"; exit 0; fi
     for u in boardsvc sandbox owner $AGENTS; do
       if id "$u" >/dev/null 2>&1; then say "user  $u: $(id "$u")"; else say "user  $u: missing"; fi
@@ -472,6 +616,26 @@ case "$CMD" in
     ;;
   verify)
     verify ;;
+  git-setup)
+    git_setup ;;
+  dashboard-restart)
+    need_root
+    stop_dashboard
+    i=0; while [ $YES = 1 ] && dash_running && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+    if [ $YES = 0 ]; then plan "stop the dashboard"; fi
+    start_dashboard
+    ;;
+  git-status)
+    need_root
+    if [ ! -f "$GITCONF/settings" ]; then say "Git is not set up: board git setup --owner"; exit 0; fi
+    say "Repository: $(git_val URL)"
+    say "Commits as: $(git_val NAME) <$(git_val EMAIL)>, branch $(git_val BRANCH)"
+    if [ -f "$GITCONF/token" ]; then say "Token:      saved ($(stat -c '%U %a' "$GITCONF/token"); never shown)"
+    else say "Token:      MISSING: board git setup --owner"; fi
+    if [ -d "$GITDIR/.git" ]; then say "Board copy: $(as_gitsvc -C "$GITDIR" log -1 --format='%h %s' 2>/dev/null || echo 'no commit yet')"
+    else say "Board copy: not cloned yet: board git setup --owner"; fi
+    say "Waiting pushes: board push list"
+    ;;
   add-agent)
     need_root
     n=$(agent_num "$ARG"); [ -n "$n" ] || die "usage: setup.sh add-agent agentN   (N = 1 to 9)"

@@ -59,4 +59,55 @@ t('clock applies the timezone offset', () => {
   assert.strictEqual(L.clock(1700000000, 330), '03:43');
   assert.strictEqual(L.clock(null, 330), '-');
 });
+const ev = (id, kind, text, task) => ({ id, kind, text: text || ('e' + id), task: task || 'T1', ts: 0, actor: 'A1' });
+t('notices: first load is silent', () => {
+  assert.deepStrictEqual(L.notices([ev(5, 'done', 'x')], null, 'p'), { lastId: 5, items: [] });
+  assert.deepStrictEqual(L.notices([], null, 'p'), { lastId: 0, items: [] });
+});
+t('notices: only new important events, oldest first', () => {
+  const r = L.notices([ev(8, 'pass', 'P'), ev(7, 'done', 'A1 FINISHED T1'), ev(6, 'msg', 'hi'), ev(5, 'done', 'old')], 5, 'p');
+  assert.strictEqual(r.lastId, 8);
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.items[0].title, 'DMAOS · p');
+  assert.strictEqual(r.items[0].body, 'A1 FINISHED T1');
+  assert.strictEqual(r.items[0].tag, 'dmaos-7');
+  const two = L.notices([ev(9, 'fail', 'F'), ev(8, 'done', 'D')], 7, 'p');
+  assert.deepStrictEqual(two.items.map(i => i.body), ['D', 'F']);
+});
+t('notices: held push names the owner command', () => {
+  const r = L.notices([ev(3, 'push_held', 'the push of B waits for the owner: sensitive path', 'TB1')], 2, 'p');
+  assert.ok(r.items[0].body.endsWith('board push approve B --owner'), r.items[0].body);
+  const g = L.notices([ev(3, 'push_gated', 'odd text', 'TB1')], 2, 'p');
+  assert.ok(g.items[0].body.endsWith('board push approve TB1 --owner'), g.items[0].body);
+});
+t('notices: plan submitted', () => {
+  const r = L.notices([ev(3, 'plan_submitted', 'x')], 2, 'p');
+  assert.strictEqual(r.items[0].body, 'Plan waiting for you: board plan approve --owner');
+});
+t('notices: pushes, reopened tasks and switches notify', () => {
+  const r = L.notices([ev(5, 'project_resumed'), ev(4, 'project_paused'), ev(3, 'incomplete')], 2, 'p');
+  assert.strictEqual(r.items.length, 3);
+  assert.deepStrictEqual(r.items.map(i => i.body), ['e3', 'Project paused: the owner switched projects', 'Project resumed']);
+  assert.strictEqual(L.notices([ev(3, 'push_pushed', 'the board pushed A (298a4c7)')], 2, 'p').items[0].body,
+    'the board pushed A (298a4c7)');
+});
+t('notices: a proposed task names the approve command', () => {
+  const r = L.notices([ev(3, 'add', 'A1 proposed TA2 "Goodbye"', 'TA2')], 2, 'p');
+  assert.strictEqual(r.items[0].body, 'A1 proposed TA2 "Goodbye" - board approve TA2 --owner');
+  assert.strictEqual(L.notices([ev(3, 'add', 'owner added TA3 "x"', 'TA3')], 2, 'p').items.length, 0);
+});
+t('notices: more than 3 become one', () => {
+  const r = L.notices([ev(6, 'done'), ev(5, 'done'), ev(4, 'done'), ev(3, 'done'), ev(2, 'done')], 1, 'p');
+  assert.deepStrictEqual(r.items, [{ title: 'DMAOS · p', body: '5 updates on the board', tag: 'dmaos-burst' }]);
+  assert.strictEqual(L.notices([ev(4, 'done'), ev(3, 'done'), ev(2, 'done')], 1, 'p').items.length, 3);
+});
+t('notices: resets when ids go backwards', () => {
+  assert.deepStrictEqual(L.notices([ev(3, 'done'), ev(2, 'done')], 50, 'p'), { lastId: 3, items: [] });
+});
+t('notices: body is plain text', () => {
+  assert.strictEqual(L.notices([ev(3, 'done', 'a & <b>')], 2, 'p').items[0].body, 'a & <b>');
+});
+t('notices: no project, title is DMAOS', () => {
+  assert.strictEqual(L.notices([ev(3, 'done')], 2, undefined).items[0].title, 'DMAOS');
+});
 console.log('\n' + n + ' checks passed');

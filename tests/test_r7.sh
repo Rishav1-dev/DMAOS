@@ -1,0 +1,407 @@
+#!/bin/sh
+# Tests for R7: board-made commits and pushes (setup/gitops.py, the git socket, board_git.py and the flow).
+# Throwaway folders under /tmp only; a local bare repository stands in for GitHub (no network, no real token).
+#   sh tests/test_r7.sh [copies|push|service|board|flow]
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$HERE/.." && pwd)"
+T=/tmp/board-r7-tests
+PART=${1:-all}
+FAILS=0
+ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); fi; }
+no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); else echo "PASS  $1"; fi; }
+nil() { if [ -z "$2" ]; then echo "PASS  $1"; else echo "FAIL  $1   (expected nothing)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); fi; }
+want() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+g() { python3 "$HERE/gitops_drv.py" "$T/conf" "$@" 2>&1; }
+G() { git -c user.name=seed -c user.email=seed@example.test "$@"; }
+unset BOARD_GIT BOARD_GIT_LOCAL BOARD_GIT_CONF BOARD_HARDENED BOARD_RUNNER
+
+# fresh: remote.git (GitHub) <- seed commit; copy = the board copy; proj = the shared folder (a clone too)
+fresh() {
+  rm -rf $T; mkdir -p $T/runs $T/held $T/gitconf
+  git init -q --bare -b main $T/remote.git
+  git init -q -b main $T/seed
+  mkdir -p $T/seed/lib
+  printf 'A = 1\n' > $T/seed/lib/a.py; printf 'old\n' > $T/seed/lib/old.py; printf 'node_modules/\n' > $T/seed/.gitignore
+  (cd $T/seed && git add -A && G commit -qm seed && git push -q "$T/remote.git" main)
+  git clone -q $T/remote.git $T/copy
+  git clone -q $T/remote.git $T/proj
+  cat > $T/conf <<EOC
+PROJECT=$T/proj
+GIT_DIR=$T/copy
+GIT_CONF_DIR=$T/gitconf
+RUNS_DIR=$T/runs
+HELD_DIR=$T/held
+BOARD_CONFIG=$T/board.config.json
+EOC
+  printf '{"test_links": ["node_modules"]}\n' > $T/board.config.json
+  printf 'URL=%s\nNAME=Owner Name\nEMAIL=owner@example.test\nBRANCH=main\n' "$T/remote.git" > $T/gitconf/settings
+  printf 'not-a-real-token-123\n' > $T/gitconf/token
+}
+
+if want copies; then
+  echo "== copies: safe reads, test copies, held bytes"
+  fresh
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  printf 'other\n' > $T/proj/lib/other.py
+  ln -s /etc/passwd $T/proj/lib/link.py
+  printf 'S=1\n' > $T/proj/.env
+  ok "a symlink is refused and named" "$(g safe_read lib/link.py)" "lib/link.py is a symbolic link"
+  ok "a path outside the project is refused" "$(g safe_read ../x)" "outside the project"
+  ok "an absolute path is refused" "$(g safe_read /etc/passwd)" "outside the project"
+  ok "a path inside .git is refused" "$(g safe_read .git/config)" "inside .git"
+  ok "a sensitive file is refused" "$(g safe_read .env)" "sensitive file"
+  ok "a regular file is read" "$(g safe_read lib/new.py)" "NEW = 2"
+  mkdir -p $T/outside; printf 'SECRET\n' > $T/outside/s.py; ln -s $T/outside $T/proj/linkdir
+  ok "a file under a symlinked folder is refused" "$(g safe_read linkdir/s.py)" "symbolic link"
+  rm $T/proj/linkdir
+  ok "an absent file reads as none" "$(g safe_read lib/gone.py)" "^NONE$"
+  rm $T/proj/lib/link.py $T/proj/lib/old.py
+  mkdir -p $T/proj/node_modules/x; printf 'm\n' > $T/proj/node_modules/x/i.js
+  ok "a folder expands to its files, deleted ones included, ignored ones not" "$(g expand lib/)" "^lib/a.py lib/new.py lib/old.py lib/other.py$"
+  ok "a file stays a file" "$(g expand lib/new.py)" "^lib/new.py$"
+  RUN=$(g build shared lib/new.py lib/old.py)
+  B=$T/runs/$RUN/base
+  ok "run id is 16 hex characters" "$RUN" "^[0-9a-f]\{16\}$"
+  ok "test copy has main's file" "$(cat $B/lib/a.py 2>&1)" "A = 1"
+  ok "test copy has the task's new file" "$(cat $B/lib/new.py 2>&1)" "NEW = 2"
+  ok "a file deleted by the task is gone from the test copy" "$(ls $B/lib)" "."
+  no "a file deleted by the task is gone (checked)" "$(ls $B/lib)" "old.py"
+  no "another task's undeclared file is not in the test copy" "$(ls $B/lib)" "other.py"
+  ok "test_links: node_modules is a link to the shared folder" "$(readlink $B/node_modules)" "$T/proj/node_modules"
+  ok "the test copy has no .git" "$(ls -a $B)" "."
+  no "the test copy has no .git (checked)" "$(ls -a $B)" "^\.git$"
+  W1=$(g work $RUN); W2=$(g work $RUN)
+  ok "two work dirs are different" "$( [ "$W1" != "$W2" ] && echo diff)" "diff"
+  printf 'changed\n' > "$W1/lib/a.py"
+  ok "writing in a work dir leaves the base unchanged" "$(cat $B/lib/a.py)" "A = 1"
+  g end $RUN >/dev/null
+  nil "end removes the run" "$(ls $T/runs)"
+  ok "a symlink in a test copy request is refused" "$(ln -s /etc/passwd $T/proj/lib/l2.py; g build shared lib/l2.py)" "lib/l2.py is a symbolic link"
+  rm -f $T/proj/lib/l2.py
+  BASE=$(git -C $T/copy rev-parse origin/main)
+  M=$(g hold A lib/new.py lib/old.py)
+  ok "hold: base is the board copy's main" "$M" "\"base\": \"$BASE\""
+  ok "hold: a deleted file is null" "$M" "\"lib/old.py\": null"
+  ok "hold: the bytes are kept" "$(cat $T/held/A/files/lib/new.py)" "NEW = 2"
+  nil "hold: nothing changed yet" "$(g changed A)"
+  printf 'NEW = 3\n' > $T/proj/lib/new.py
+  ok "hold: an edit after the hold is caught" "$(g changed A)" "^lib/new.py$"
+  RUN=$(g build held:A lib/new.py lib/old.py)
+  ok "a held test copy uses the held bytes, not the shared folder" "$(cat $T/runs/$RUN/base/lib/new.py)" "NEW = 2"
+  g end $RUN >/dev/null
+  g drop A >/dev/null
+  nil "drop removes the held bytes" "$(ls $T/held)"
+  ok "a bad key is refused" "$(g hold ../x lib/new.py)" "bad key"
+  ok "sensitive hits: scripts and package.json" "$(g hits '["*.sh","package.json",".github/"]' a/run.sh x/package.json src/m.py .github/w.yml)" "^a/run.sh x/package.json .github/w.yml$"
+  ok "the secret list matches board_extra's" "$(cd $SRC && python3 -c 'import sys; sys.path.insert(0,"setup"); import gitops, board_extra; print(gitops.SENSITIVE == board_extra.SENSITIVE)')" "^True$"
+fi
+
+if want push; then
+  echo "== push: commit as the owner, held pushes, retry, shared-folder sync"
+  fresh
+  printf 'NEW = 2\n' > $T/proj/lib/new.py; rm $T/proj/lib/old.py
+  g hold A lib/new.py lib/old.py >/dev/null
+  OUT=$(g push A "Module A: Login (TA1, TA2)")
+  ok "a held module is pushed" "$OUT" '"state": "pushed"'
+  ok "GitHub's main has the new file" "$(git -C $T/remote.git show main:lib/new.py 2>&1)" "NEW = 2"
+  ok "a deleted file is deleted on main" "$(git -C $T/remote.git show main:lib/old.py 2>&1)" "does not exist\|exists on disk, but not in"
+  ok "author and committer are the owner, message exact" "$(git -C $T/remote.git log -1 --format='%an <%ae>|%cn <%ce>|%B' main)" "^Owner Name <owner@example.test>|Owner Name <owner@example.test>|Module A: Login (TA1, TA2)$"
+  ok "the message is one line only" "$(git -C $T/remote.git log -1 --format=%B main | sed '/^$/d' | wc -l)" "^1$"
+  no "no co-author line" "$(git -C $T/remote.git log -1 --format=%B main)" "Co-authored-by"
+  H=$(git -C $T/remote.git rev-parse --short main)
+  ok "the result names the short hash" "$OUT" "\"hash\": \"$H"
+  ok "nothing differs from main: empty, no commit" "$(g hold B lib/new.py >/dev/null; g push B "Module B: x (TB1)")" '"state": "empty"'
+  ok "no extra commit made" "$(git -C $T/remote.git rev-parse --short main)" "^$H$"
+  echo "== push: held when main changed the same file"
+  printf 'NEW = 9\n' > $T/proj/lib/new.py
+  g hold C lib/new.py >/dev/null
+  (cd $T/seed && git pull -q "$T/remote.git" main && printf 'NEW = 5\n' > lib/new.py && git add -A && G commit -qm up && git push -q "$T/remote.git" main)
+  OUT=$(g push C "Module C: y (TC1)")
+  ok "held when GitHub changed the same file" "$OUT" '"state": "held"'
+  ok "the reason names the file" "$OUT" "lib/new.py"
+  ok "GitHub unchanged" "$(git -C $T/remote.git show main:lib/new.py)" "NEW = 5"
+  echo "== push: a change upstream to another file is kept"
+  (cd $T/seed && printf 'B = 2\n' > lib/b.py && git add -A && G commit -qm b && git push -q "$T/remote.git" main)
+  printf 'Z = 1\n' > $T/proj/lib/z.py
+  g hold D lib/z.py >/dev/null
+  ok "pushed when GitHub changed a different file" "$(g push D "Module D: z (TD1)")" '"state": "pushed"'
+  ok "that upstream change is still on main" "$(git -C $T/remote.git show main:lib/b.py)" "B = 2"
+  echo "== push: retry once after a rejected push"
+  printf '#!/bin/sh\nif [ ! -f %s/rejected-once ]; then touch %s/rejected-once; echo "rejected for the test" >&2; exit 1; fi\n' $T $T > $T/remote.git/hooks/pre-receive
+  chmod +x $T/remote.git/hooks/pre-receive
+  printf 'R = 1\n' > $T/proj/lib/r.py
+  g hold E lib/r.py >/dev/null
+  ok "a rejected push is retried and goes through" "$(g push E "Module E: r (TE1)")" '"state": "pushed"'
+  ok "the first push really was rejected" "$(ls $T/rejected-once 2>&1)" "rejected-once"
+  rm -f $T/remote.git/hooks/pre-receive
+  echo "== push: GitHub unreachable"
+  sed -i "s#^URL=.*#URL=$T/missing.git#" $T/gitconf/settings; git -C $T/copy remote set-url origin $T/missing.git
+  printf 'U = 1\n' > $T/proj/lib/u.py
+  g hold F lib/u.py >/dev/null
+  OUT=$(g push F "Module F: u (TF1)")
+  ok "unreachable: held with git's reason" "$OUT" '"state": "held"'
+  no "the token never shows" "$OUT" "not-a-real-token-123"
+  git -C $T/copy remote set-url origin $T/remote.git; sed -i "s#^URL=.*#URL=$T/remote.git#" $T/gitconf/settings
+  echo "== push: an empty GitHub repository"
+  rm -rf $T/remote.git; git init -q --bare -b main $T/remote.git
+  rm -rf $T/copy; git clone -q $T/remote.git $T/copy 2>/dev/null
+  g hold G lib/a.py >/dev/null
+  ok "the first push creates main" "$(g push G "Module G: first (TG1)")" '"state": "pushed"'
+  ok "main exists with the file" "$(git -C $T/remote.git show main:lib/a.py)" "A = 1"
+  echo "== push: the shared folder and an agent's own commit"
+  fresh
+  (cd $T/proj && printf 'evil\n' > lib/evil.py && git add lib/evil.py && G commit -qm "agent commit")
+  printf '#!/bin/sh\ntouch %s/hook-ran\n' $T > $T/proj/.git/hooks/reference-transaction; chmod +x $T/proj/.git/hooks/reference-transaction
+  cp $T/proj/.git/hooks/reference-transaction $T/proj/.git/hooks/post-merge
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  g hold A lib/new.py >/dev/null
+  OUT=$(g push A "Module A: Login (TA1)")
+  ok "pushed" "$OUT" '"state": "pushed"'
+  ok "an agent's local commit is not on GitHub" "$(git -C $T/remote.git show main:lib/evil.py 2>&1)" "does not exist\|exists on disk, but not in"
+  FULL=$(git -C $T/remote.git rev-parse main)
+  ok "sync moves the shared folder's main (its main is an agent's commit the board never saw: full bundle)" "$(g sync $FULL)" "^synced (full)$"
+  ok "the shared folder's main is the pushed commit" "$(git -C $T/proj rev-parse main)" "^$FULL$"
+  ok "the pushed file is no longer listed as changed" "$(git -C $T/proj status --porcelain)" "."
+  no "the pushed file is no longer listed as changed (checked)" "$(git -C $T/proj status --porcelain)" "lib/new.py"
+  ok "working files are untouched" "$(cat $T/proj/lib/new.py)" "NEW = 2"
+  ok "a planted hook did not run" "$(ls $T/hook-ran 2>&1)" "No such file"
+  git -C $T/proj checkout -q -b side
+  ok "sync skips when the shared folder is not on main" "$(g sync $FULL)" "shared folder is not on main"
+  echo "== push: the sync sends only what is new"
+  fresh
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  g hold A lib/new.py >/dev/null; g push A "Module A: Login (TA1)" >/dev/null
+  FULL=$(git -C $T/remote.git rev-parse main)
+  ok "a normal sync bundles only the new commit" "$(g sync $FULL)" "^synced (incremental: 1 new commit)$"
+  ok "and the shared folder's main is the pushed commit" "$(git -C $T/proj rev-parse main)" "^$FULL$"
+  ok "syncing again sends nothing" "$(g sync $FULL)" "^synced (nothing new)$"
+  printf 'Z = 1\n' > $T/proj/lib/z.py
+  g hold B lib/z.py >/dev/null; g push B "Module B: z (TB1)" >/dev/null
+  printf 'Y = 1\n' > $T/proj/lib/y.py
+  g hold C lib/y.py >/dev/null; g push C "Module C: y (TC1)" >/dev/null
+  FULL=$(git -C $T/remote.git rev-parse main)
+  ok "two pushes behind: only those two commits" "$(g sync $FULL)" "^synced (incremental: 2 new commits)$"
+  ok "the shared folder caught up" "$(git -C $T/proj rev-parse main)" "^$FULL$"
+  echo "== push: the safety guard (the project folder must be a clone of the repository)"
+  fresh
+  git -C $T/proj remote set-url origin https://example.test/other.git
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  g hold A lib/new.py >/dev/null
+  OUT=$(g push A "Module A: Login (TA1)")
+  ok "a folder that is a clone of another repository is not pushed from" "$OUT" '"state": "held"'
+  ok "the reason says so" "$OUT" "the project folder is not a clone of $T/remote.git"
+  ok "nothing reached GitHub" "$(git -C $T/remote.git show main:lib/new.py 2>&1)" "does not exist\|exists on disk, but not in"
+  git -C $T/proj remote set-url origin $T/remote.git
+  ok "with the right origin it pushes" "$(g push A "Module A: Login (TA1)")" '"state": "pushed"'
+  FULL=$(git -C $T/remote.git rev-parse main)
+  rm -rf $T/proj/.git; (cd $T/proj && git init -q -b main && git remote add origin $T/remote.git && git add -A && G commit -qm unrelated)
+  ok "a shared folder with unrelated history is left alone" "$(g sync $FULL)" "shares no history"
+  no "its main was not moved" "$(git -C $T/proj rev-parse main)" "^$FULL$"
+fi
+
+if want service; then
+  echo "== service: the git socket and checks in a test copy (root; nobody plays the sandbox and an agent)"
+  if [ "$(id -u)" != 0 ] || ! id nobody >/dev/null 2>&1 || ! command -v runuser >/dev/null; then
+    echo "SKIP: needs root, the nobody user and runuser"
+  else
+    fresh
+    S=$T/svc; mkdir -p $S/run $S/runner $S/db $S/ids $S/out
+    chmod 0755 $T $T/runs $S $S/run; chmod 0700 $S/runner $T/held
+    printf 'NEW = 2\n' > $T/proj/lib/new.py
+    cat >> $T/conf <<EOC
+CODE=$SRC
+BOARD_DB=$S/db/b.db
+BOARD_OUT=$S/out
+ID_DIR=$S/ids
+RUN_DIR=$S/run
+RUNNER_DIR=$S/runner
+LOG=$S/boardd.log
+SERVICE_USER=root
+SANDBOX_USER=nobody
+GIT_USER=
+SYNC_USER=
+PROJECT_GROUP=root
+USERS_GROUP=$(id -gn nobody)
+ACTIVE_FILE=$S/no-active-project
+PROJECTS_CONF=$S/no-projects
+SWITCH_NOTICE=$S/no-notice.json
+EOC
+    DMAOS_CONF=$T/conf python3 $SRC/setup/boardd.py & DPID=$!
+    i=0; while [ $i -lt 30 ] && [ ! -S $S/runner/git.sock ]; do sleep 0.2; i=$((i+1)); done
+    GS="import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect('$S/runner/git.sock')
+s.sendall((sys.argv[1] + chr(10)).encode()); s.shutdown(socket.SHUT_WR)
+b = b''
+while True:
+    d = s.recv(65536)
+    if not d: break
+    b += d
+print(b.decode())"
+    gs() { python3 -c "$GS" "$1" 2>&1; }
+    ok "the git socket exists" "$(ls $S/runner)" "git.sock"
+    OUT=$(gs '{"op": "prepare-test", "files": ["lib/new.py"], "source": "shared"}')
+    ok "prepare-test answers with a run id" "$OUT" '"run": "[0-9a-f]\{16\}"'
+    RID=$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["run"])')
+    RUN="import sys; sys.path.insert(0, '$SRC'); import board_v3; print(board_v3.sandbox_run(sys.argv[2:], float('5'), run=sys.argv[1] or None))"
+    R() { BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" "$@" 2>&1; }
+    ok "a check with a run sees the test copy" "$(R $RID cat lib/new.py)" "(0, 'NEW = 2"
+    ok "a check with a run works in its own work dir" "$(R $RID pwd)" "/runs/$RID/work-"
+    ok "a check cannot list the held bytes" "$(R $RID ls $T/held)" "Permission denied"
+    no "a check is not in the project group" "$(R "" id -G)" "65534 0"
+    ok "a check still runs as the sandbox user" "$(R "" id -un)" "(0, 'nobody"
+    ok "a bad run id is refused" "$(R ../x id)" "bad run id"
+    ok "the work dir is removed after the check" "$(ls $T/runs/$RID)" "^base$"
+    ok "end-test removes the run" "$(gs "{\"op\": \"end-test\", \"run\": \"$RID\"}"; ls $T/runs)" '"ok": true'
+    ok "status answers without the token" "$(gs '{"op": "status"}')" '"NAME": "Owner Name"'
+    no "status never shows the token" "$(gs '{"op": "status"}')" "not-a-real-token-123"
+    ok "an unknown op is refused" "$(gs '{"op": "rm-rf"}')" '"ok": false'
+    ok "an agent cannot reach the git socket" "$(runuser -u nobody -- python3 -c "$GS" '{"op": "status"}' 2>&1)" "Permission denied\|Errno 13"
+    gs '{"op": "hold", "key": "A", "files": ["lib/new.py"]}' >/dev/null
+    ok "commit-push through the socket" "$(gs '{"op": "commit-push", "key": "A", "message": "Module A: x (TA1)"}')" '"state": "pushed"'
+    no "the service log holds no token" "$(cat $S/boardd.log)" "not-a-real-token-123"
+    ok "the service log records git ops" "$(cat $S/boardd.log)" "git op=commit-push"
+    kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
+  fi
+fi
+
+B="python3 $SRC/board.py"
+# bfresh: fresh() + a board in the work phase that pushes through gitops in-process (BOARD_GIT_LOCAL)
+bfresh() {
+  fresh
+  mkdir -p $T/db $T/out
+  export BOARD_DB=$T/db/b.db BOARD_OUT=$T/out BOARD_ROOT=$T/proj BOARD_CONTAINER_LOG=$T/log.txt BOARD_AUTO_NEXT=0
+  export BOARD_GIT_LOCAL=1 BOARD_GIT_CONF=$T/conf
+  $B setting phase work --as owner >/dev/null
+}
+# module A with TA1 (lib/new.py) and TA2 ($1, default lib/api.py), written by A1
+mod_a() {
+  f2=${1:-lib/api.py}
+  $B module add A --paths lib,tools --as owner >/dev/null
+  $B add "Login form" --files lib/new.py --module A --as owner >/dev/null
+  $B add "Login api" --files "$f2" --module A --as owner >/dev/null
+  $B claim A --as A1 >/dev/null
+  printf 'NEW = 2\n' > $T/proj/lib/new.py; mkdir -p "$(dirname "$T/proj/$f2")"; printf 'API = 1\n' > "$T/proj/$f2"
+  $B submit A --how "read it" --result "done" --as A1 >/dev/null
+}
+
+if want board; then
+  echo "== board: a passed module is committed and pushed by the board"
+  bfresh; mod_a
+  $B test A --as A2 >/dev/null
+  OUT=$($B pass A --close --as A2 2>&1)
+  ok "pass pushes the module" "$OUT" "PUSHED module A"
+  ok "GitHub has both tasks' files" "$(git -C $T/remote.git show main:lib/new.py; git -C $T/remote.git show main:lib/api.py)" "API = 1"
+  ok "the message names the module and its tasks" "$(git -C $T/remote.git log -1 --format=%s main)" "^Module A (TA1, TA2)$"
+  ok "the tasks are done with the hash" "$($B show TA1 --as owner 2>&1)" "pushed [0-9a-f]\{7\}"
+  no "no manual push steps are printed" "$OUT" "Push now"
+  ok "the shared folder's main moved too" "$(git -C $T/proj rev-parse main)" "^$(git -C $T/remote.git rev-parse main)$"
+  echo "== board: sensitive files wait for the owner"
+  bfresh; mod_a tools/run.sh
+  $B test A --as A2 >/dev/null
+  OUT=$($B pass A --close --as A2 2>&1)
+  ok "a module touching run.sh waits" "$OUT" "PUSH WAITS FOR THE OWNER"
+  ok "it names the file" "$OUT" "sensitive files: tools/run.sh"
+  ok "it gives the owner's command" "$OUT" "board push approve A --owner"
+  ok "nothing reached GitHub" "$(git -C $T/remote.git show main:tools/run.sh 2>&1)" "does not exist\|exists on disk, but not in\|invalid object"
+  ok "the tasks are not done" "$($B show TA2 --as owner 2>&1)" "PASSED\|passed"
+  ok "the owner sees it on status" "$($B status --as owner 2>&1)" "board push approve A --owner"
+  ok "an agent cannot approve a push" "$($B push approve A --as A1 2>&1)" "REFUSED"
+  ok "the owner approves: pushed" "$($B push approve A --as owner 2>&1)" "PUSHED module A"
+  ok "GitHub has the script now" "$(git -C $T/remote.git show main:tools/run.sh 2>&1)" "API = 1"
+  echo "== board: the owner rejects a gated push"
+  bfresh; mod_a tools/run.sh
+  $B test A --as A2 >/dev/null; $B pass A --close --as A2 >/dev/null 2>&1
+  ok "reject sends the tasks back" "$($B push reject A --reason "no scripts here" --as owner 2>&1)" "back to A1"
+  ok "the task is open again with the reason" "$($B show TA2 --as owner 2>&1)" "no scripts here"
+  no "the held bytes are gone (checked)" "$(ls $T/held)" "^A$"
+  echo "== board: a held push and the owner's retry"
+  bfresh; mod_a
+  $B test A --as A2 >/dev/null
+  mv $T/remote.git $T/remote.git.down   # GitHub is down: same URL, nobody answers
+  ok "GitHub unreachable: held" "$($B pass A --close --as A2 2>&1)" "PUSH WAITS FOR THE OWNER.*could not reach GitHub"
+  ok "status shows the retry line" "$($B status --as owner 2>&1)" "board push retry A --owner"
+  mv $T/remote.git.down $T/remote.git
+  ok "retry pushes" "$($B push retry A --as owner 2>&1)" "PUSHED module A"
+  ok "push list is empty of waiting pushes" "$($B push list --as owner 2>&1)" "Nothing waits to be pushed"
+  echo "== board: the git service failing at pass is a held push, not a lost one"
+  bfresh; mod_a
+  $B test A --as A2 >/dev/null
+  mv $T/copy $T/copy.away
+  OUT=$($B pass A --close --as A2 2>&1)
+  ok "a git failure at pass is held" "$OUT" "PUSH WAITS FOR THE OWNER"
+  no "and it is not a crash" "$OUT" "Traceback"
+  ok "push list shows it" "$($B push list --as owner 2>&1)" "^A HELD"
+  mv $T/copy.away $T/copy
+  ok "retry pushes once git works again" "$($B push retry A --as owner 2>&1)" "PUSHED module A"
+  echo "== board: outside any task, no module, nothing to push"
+  bfresh
+  printf 'loose\n' > $T/proj/loose.txt
+  $B add "Readme" --files README.md --as owner >/dev/null
+  $B claim TA1 --as A1 >/dev/null 2>&1 || $B claim T1 --as A1 >/dev/null
+  printf 'readme\n' > $T/proj/README.md
+  OUT=$($B done T1 --no-review --result "written" --as A1 2>&1)
+  ok "a task without a module is pushed alone" "$(git -C $T/remote.git log -1 --format=%s main)" "^T1: Readme$"
+  ok "a file changed outside any task is listed as not pushed" "$($B status --as owner 2>&1)" "Not pushed (changed outside any task): .*loose.txt"
+  no "and it is in no commit" "$(git -C $T/remote.git log --name-only --format= main)" "loose.txt"
+  bfresh; mod_a
+  git -C $T/proj stash -u -q 2>/dev/null; (cd $T/seed && git pull -q "$T/remote.git" main)
+  git -C $T/proj stash pop -q
+  (cd $T/seed && printf 'NEW = 2\n' > lib/new.py && printf 'API = 1\n' > lib/api.py && git add -A && G commit -qm same && git push -q "$T/remote.git" main)
+  git -C $T/copy fetch -q
+  $B test A --as A2 >/dev/null
+  ok "a module equal to main: nothing to push" "$($B pass A --close --as A2 2>&1)" "Nothing to push for module A"
+  echo "== board: without git set up nothing changes"
+  bfresh; unset BOARD_GIT_LOCAL; mod_a
+  $B test A --as A2 >/dev/null
+  ok "pass without --close prints today's push steps" "$($B pass A --as A2 2>&1)" "Push now\|Push them"
+  BAN="import sys; sys.path.insert(0, '$SRC'); import board_git; print(board_git.banner(None))"
+  ok "hardened without git: the owner's status starts with the git line" "$(BOARD_HARDENED=1 python3 -c "$BAN")" "Git is not set up: board git setup --owner"
+  ok "cooperative mode: no git line" "$(python3 -c "$BAN")" "^\[\]$"
+  export BOARD_GIT_LOCAL=1
+fi
+
+if want flow; then
+  echo "== flow: checks run on the merged test copy"
+  bfresh
+  $B module add A --paths lib --as owner >/dev/null
+  $B module add B --paths lib --as owner >/dev/null
+  $B add "Login form" --files lib/new.py --module A --as owner >/dev/null
+  $B add "Other" --files lib/other.py --module B --as owner >/dev/null
+  $B check add TA1 "main's file is there" --cmd "cat lib/a.py" --as owner >/dev/null
+  $B check add TA1 "another module's file is there" --cmd "cat lib/other.py" --as owner >/dev/null
+  $B check approve TA1 1 --as owner >/dev/null; $B check approve TA1 2 --as owner >/dev/null
+  $B claim TB1 --as A2 >/dev/null; printf 'other\n' > $T/proj/lib/other.py
+  $B claim TA1 --as A1 >/dev/null; printf 'NEW = 2\n' > $T/proj/lib/new.py
+  OUT=$($B submit TA1 --how x --result y --as A1 2>&1)
+  ok "an unsubmitted file of another task is not in the test copy: the check fails" "$OUT" "check 2 FAIL"
+  ok "main's file is in the test copy: that check passes" "$OUT" "check 1 PASS"
+  ok "submit is refused" "$OUT" "REFUSED"
+  ok "board try uses the test copy too" "$($B try TA1 --as A1 2>&1)" "check 2 FAIL"
+  $B check remove TA1 2 --as owner >/dev/null
+  $B check add TA1 "a check that writes" --cmd "sh -c 'echo HACK > lib/new.py'" --as owner >/dev/null
+  $B check approve TA1 3 --as owner >/dev/null 2>&1 || $B check approve TA1 2 --as owner >/dev/null
+  ok "submit now passes" "$($B submit TA1 --how x --result y --as A1 2>&1)" "passed (run by the board)"
+  ok "the check's write did not touch the shared folder" "$(cat $T/proj/lib/new.py)" "NEW = 2"
+  echo "== flow: the review holds the bytes; a later edit is refused at pass"
+  $B release TB1 --as A2 >/dev/null
+  $B test A --as A2 >/dev/null 2>&1 || $B test TA1 --as A2 >/dev/null 2>&1
+  ok "the review held the module's bytes" "$(ls $T/held 2>&1)" "^A$"
+  printf 'NEW = 666\n' > $T/proj/lib/new.py
+  OUT=$($B pass A --close --as A2 2>&1)
+  ok "pass is refused after an edit during review" "$OUT" "lib/new.py changed during review"
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  echo "== flow: a fail drops the held bytes"
+  ok "fail sends it back" "$($B fail A --tasks TA1 --reason "try again" --as A2 2>&1)" "FAILED"
+  nil "a fail leaves no held bytes" "$(ls $T/held)"
+  ok "and no waiting push" "$($B push list --as owner 2>&1)" "Nothing waits to be pushed"
+  echo "== flow: then it goes through, with the tested bytes"
+  $B claim TA1 --as A1 >/dev/null
+  $B submit TA1 --how x --result y --as A1 >/dev/null 2>&1
+  $B test A --as A2 >/dev/null 2>&1
+  ok "the module is pushed" "$($B pass A --close --as A2 2>&1)" "PUSHED module A"
+  ok "GitHub has the reviewed bytes, not the check's write" "$(git -C $T/remote.git show main:lib/new.py)" "^NEW = 2$"
+fi
+
+echo "$FAILS failed"
+[ $FAILS = 0 ]

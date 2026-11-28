@@ -6,8 +6,20 @@ board only knows their names, so it can list them and refuse them anywhere else.
 """
 core = None  # the running board module (board.py)
 
-OWNER_CMDS = ("agent", "service", "update", "check-walls")
+OWNER_CMDS = ("agent", "service", "update", "check-walls", "git", "project")
 REFUSAL = "owner command: run it as root in the Docker Desktop Exec tab"
+HINT = "use board help --owner / board help --agent to view board commands"  # after any wrong command
+
+
+def wrong_command(prog, message):
+    """What a wrong command prints: one plain line (no argparse list of choices) and the hint."""
+    import re
+    m = re.match(r"argument (\S+): invalid choice: '?([^'\s,]*)", message)
+    if m:
+        line = "%s: invalid %s: %s" % (prog, "command" if m.group(1) == "cmd" else "choice", m.group(2))
+    else:
+        line = "%s: error: %s" % (prog, message)
+    return line + "\n" + HINT + "\n"
 
 
 def owner_flag(argv):
@@ -32,6 +44,12 @@ OWNER_HELP = [
     ("board service start|stop|restart --owner", "control the board service"),
     ("board update --owner", "show the code diff; with --owner install it and restart the service"),
     ("board check-walls", "check that agents cannot read the board, the IDs or each other"),
+    ("board git setup --owner", "the repository, your git name and email, the push token (asked once, hidden)"),
+    ("board git status", "the git settings (never the token) and the last commit the board made"),
+    ("board push list|approve|reject|retry KEY --owner", "pushes waiting for you (reject needs --reason)"),
+    ("board project list", "every project by name: active or paused, folder, repository, progress"),
+    ("board project add NAME --owner", "a new project: its repository and token (asked once), its own folder and board"),
+    ("board project switch NAME --owner", "pause the active project (its clock stops) and continue NAME where it was"),
     ("board plan show|approve|reject|release --owner", "the plan waiting for you (reject needs --reason)"),
     ("board approve ID --owner", "approve a task an agent proposed"),
     ("board remove ID --owner", "remove a task nobody started"),

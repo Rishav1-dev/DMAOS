@@ -1,0 +1,274 @@
+"""board_git - R7: the board commits and pushes exactly what passed.  MIT License (see LICENSE).
+
+The policy side, run as boardsvc: which files belong to a module, the sensitive-path gate, the pushes table, the
+owner's `board push ...` commands and the hooks the review flow calls. All file and git work happens in the root
+service (setup/gitops.py over the git socket, BOARD_GIT); boardsvc never holds the token and never runs git in the
+shared folder. Tests set BOARD_GIT_LOCAL=1 (and BOARD_GIT_CONF) to run gitops in this process instead.
+"""
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+core = None  # board.py, set by board_v3.register
+v3 = None    # board_v3
+
+
+def migrate(con):
+    con.execute("CREATE TABLE IF NOT EXISTS pushes(key TEXT PRIMARY KEY, mod TEXT, ids TEXT, state TEXT, "
+                "reason TEXT, hash TEXT, approved INTEGER DEFAULT 0, ts REAL)")
+
+
+def local():
+    return os.environ.get("BOARD_GIT_LOCAL") == "1"
+
+
+def enabled():
+    return bool(os.environ.get("BOARD_GIT")) or local()
+
+
+def call(op, **kw):
+    req = dict(kw, op=op)
+    if local():
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup"))
+        import gitops
+        try:
+            res = dict(gitops.dispatch(gitops.load(os.environ["BOARD_GIT_CONF"]), req), ok=True)
+        except (gitops.GitopsError, OSError, ValueError, KeyError) as e:  # what boardd's handler catches too
+            res = {"ok": False, "error": str(e)}
+    else:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(600)
+        try:
+            s.connect(os.environ["BOARD_GIT"])
+            s.sendall((json.dumps(req) + "\n").encode())
+            s.shutdown(socket.SHUT_WR)
+            buf = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            res = json.loads(buf.decode("utf-8", "replace") or "{}")
+        except (OSError, ValueError) as e:
+            res = {"ok": False, "error": "the board's git service is not reachable (%s); the owner runs: "
+                                         "board service restart --owner" % e}
+        finally:
+            s.close()
+    if not res.get("ok"):
+        raise core.Refuse(res.get("error") or "git %s failed" % op)
+    return res
+
+
+# ------------------------------------------------------------------ what a module is
+
+def files_for(con, ids):
+    tasks = core.all_tasks(con)
+    paths = []
+    for tid in ids:
+        for f in core.jl(tasks[tid]["files"]) + core.jl(tasks[tid]["changed"]):
+            if f not in paths:
+                paths.append(f)
+    return call("expand", files=paths)["files"]
+
+
+def key_for(ids, mod):
+    return mod or ids[0]
+
+
+def module_title(con, mod):
+    for r in con.execute("SELECT text FROM plans WHERE status='approved' ORDER BY id DESC"):
+        m = re.search(r"^\s*module\s+%s\s*:\s*([^|\n]+)" % re.escape(mod), r["text"] or "", re.M)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return ""
+
+
+def message_for(con, ids, mod):
+    if mod:
+        title = module_title(con, mod)
+        return "Module %s%s (%s)" % (mod, (": " + title) if title else "", ", ".join(ids))
+    t = core.all_tasks(con)[ids[0]]
+    return "%s: %s" % (t["id"], t["title"])
+
+
+def label(ids, mod):
+    return "module %s" % mod if mod else ids[0]
+
+
+# ------------------------------------------------------------------ pushing
+
+def record(con, key, mod, ids, state, reason="", hash_="", approved=0):
+    with core.tx(con):
+        con.execute("INSERT OR REPLACE INTO pushes(key, mod, ids, state, reason, hash, approved, ts) "
+                    "VALUES(?,?,?,?,?,?,?,?)", (key, mod or "", json.dumps(ids), state, reason, hash_, approved,
+                                                time.time()))
+        core.add_event(con, "board", "push_" + state, ids[0], key=key, reason=reason, hash=hash_)
+
+
+def ensure_held(con, key, ids):
+    man = call("held", key=key)["manifest"]
+    if man is None:
+        man = call("hold", key=key, files=files_for(con, ids))["manifest"]
+    return man
+
+
+def close_as(con, me, ids, result):
+    """Finish the tasks (the reviewer, or the owner for a push he approved or retried)."""
+    force = me == "owner"
+    for tid in ids:
+        v3.quiet(core.cmd_done, con, argparse.Namespace(id=tid, force=force, no_review=False, result=result,
+                                                         changed=""), me)
+    after = core.all_tasks(con)
+    free = sorted({x["id"] for tid in ids for x in core.dependants(tid, after)
+                   if x["status"] == "todo" and not core.unmet(x, after)})
+    print("DONE %s.%s" % (", ".join(ids), ("  Now unblocked: " + ", ".join(free)) if free else ""))
+    if me != "owner":
+        v3.chain(con, me)
+
+
+def ship(con, me, ids, mod, approved=False, close=None):
+    """Gate, commit and push the held bytes; finish the tasks only after the push. -> True when finished."""
+    key = key_for(ids, mod)
+    man = ensure_held(con, key, ids)
+    files = sorted(man["files"])
+    if not approved:
+        hits = call("hits", files=files)["files"]
+        if hits:
+            record(con, key, mod, ids, "gated", "touches %s" % ", ".join(hits))
+            print("PUSH WAITS FOR THE OWNER: %s touches sensitive files: %s." % (label(ids, mod), ", ".join(hits)))
+            print("  Owner: board push approve %s --owner   or   board push reject %s --owner --reason \"...\""
+                  % (key, key))
+            return False
+    try:
+        res = call("commit-push", key=key, message=message_for(con, ids, mod))
+    except core.Refuse as e:  # the tasks are passed already: never lose the push, hold it for the owner
+        res = {"state": "held", "reason": "the board's git work failed: %s" % e}
+    if res.get("state") == "held":
+        record(con, key, mod, ids, "held", res.get("reason", ""), approved=1 if approved else 0)
+        print("PUSH WAITS FOR THE OWNER: %s is not pushed: %s" % (label(ids, mod), res.get("reason", "")))
+        print("  Owner: board push retry %s --owner   or   board push reject %s --owner --reason \"...\""
+              % (key, key))
+        return False
+    pushed = res.get("state") == "pushed"
+    result = "pushed %s" % res["hash"] if pushed else "nothing to push"
+    (close or (lambda r: close_as(con, me, ids, r)))(result)
+    if pushed:
+        print("PUSHED %s: %s \"%s\"" % (label(ids, mod), res["hash"], message_for(con, ids, mod)))
+        sync = call("sync", commit=res["commit"])["result"]
+        if not sync.startswith("synced"):
+            print("  Note: %s" % sync)
+    else:
+        print("Nothing to push for %s: its files already equal main." % label(ids, mod))
+    record(con, key, mod, ids, "pushed" if pushed else "empty", hash_=res.get("hash", ""))
+    call("drop", key=key)
+    return True
+
+
+def forget(con, key):
+    """A module goes back for work: its held bytes and waiting push are dropped (never pushed stale)."""
+    if not enabled() or not key:
+        return
+    try:
+        call("drop", key=key)
+    except core.Refuse:
+        pass
+    with core.tx(con):
+        con.execute("DELETE FROM pushes WHERE key=? AND state IN ('gated','held')", (key,))
+
+
+def waiting(con):
+    return con.execute("SELECT * FROM pushes WHERE state IN ('gated','held') ORDER BY ts").fetchall()
+
+
+def cmd_push(con, a, me):
+    if a.action == "list":
+        rows = waiting(con)
+        if not rows:
+            print("Nothing waits to be pushed.")
+        for r in rows:
+            print("%s %s (%s): %s" % (r["key"], r["state"].upper(), ", ".join(json.loads(r["ids"])), r["reason"]))
+        return
+    v3.require_owner(me, "board push %s" % a.action)
+    key = (a.key or "").strip()
+    row = con.execute("SELECT * FROM pushes WHERE key=? AND state IN ('gated','held')", (key,)).fetchone()
+    if not row:
+        raise core.Refuse("nothing waits to be pushed for %s (board push list)" % (key or "?"))
+    ids, mod = json.loads(row["ids"]), row["mod"] or None
+    if a.action == "approve":
+        if row["state"] != "gated":
+            raise core.Refuse("%s is held, not waiting for approval: board push retry %s --owner" % (key, key))
+        ship(con, me, ids, mod, approved=True)
+    elif a.action == "retry":
+        ship(con, me, ids, mod, approved=bool(row["approved"]) or row["state"] == "held")
+    else:
+        reason = (a.reason or "").strip()
+        if not reason:
+            raise core.Refuse('say why: board push reject %s --owner --reason "..."' % key)
+        tasks = core.all_tasks(con)
+        authors = sorted({tasks[t]["owner"] or "" for t in ids} - {""})
+        with core.tx(con):
+            for tid in ids:
+                t = tasks[tid]
+                note = (t["note"] + "\n" if t["note"] else "") + "[push rejected by the owner at %s] %s" % (
+                    core.clock(time.time()), reason)
+                con.execute("UPDATE tasks SET status='todo', owner=NULL, claimed_at=NULL, reviewer=NULL, note=?, "
+                            "stage_at=? WHERE id=?", (note, time.time(), tid))
+                core.add_event(con, me, "fail", tid, reason=reason, was=t["owner"])
+        forget(con, key)
+        print("REJECTED the push of %s: %s are back to %s with your reason." % (
+            label(ids, mod), ", ".join(ids), ", ".join(authors) or "the queue"))
+
+
+def banner(con):
+    """First lines of board status for the owner."""
+    if os.environ.get("BOARD_HARDENED") == "1" and not enabled():
+        return ["Git is not set up: board git setup --owner"]
+    return []
+
+
+def footer(con):
+    if not enabled():
+        return []
+    out = []
+    for r in waiting(con):
+        cmd = ("board push approve %s --owner" % r["key"]) if r["state"] == "gated" else \
+              ("board push retry %s --owner" % r["key"])
+        out += ["Push waits (%s): %s" % (r["key"], r["reason"]),
+                "  %s   or   board push reject %s --owner --reason \"...\"" % (cmd, r["key"])]
+    try:
+        loose = call("outside")["files"]
+    except core.Refuse:
+        loose = []
+    declared = set()
+    for t in core.all_tasks(con).values():
+        declared.update(core.jl(t["files"]) + core.jl(t["changed"]))
+    loose = [f for f in loose if f not in declared and not any(f.startswith(d.rstrip("/") + "/") for d in declared)]
+    if loose:
+        shown = ", ".join(loose[:8]) + (" (+%d more)" % (len(loose) - 8) if len(loose) > 8 else "")
+        out += ["Not pushed (changed outside any task): %s" % shown,
+                "  To push one: board add \"...\" --files %s --owner" % loose[0]]
+    return out
+
+
+def register(sub, cmd):
+    orig = core.event_core
+
+    def event_core(ev, tasks):
+        if not ev["kind"].startswith("push_"):
+            return orig(ev, tasks)
+        d = json.loads(ev["detail"] or "{}")
+        state = ev["kind"][5:]
+        if state == "pushed":
+            return "the board pushed %s (%s)" % (d.get("key"), d.get("hash"))
+        if state == "empty":
+            return "%s had nothing to push (its files equal main)" % d.get("key")
+        return "the push of %s waits for the owner: %s" % (d.get("key"), d.get("reason"))
+    core.event_core = event_core
+    sp = cmd("push", cmd_push, "pushes waiting for the owner: list, approve, reject, retry")
+    sp.add_argument("action", choices=["list", "approve", "reject", "retry"])
+    sp.add_argument("key", nargs="?", default="")
+    sp.add_argument("--reason", default="")

@@ -20,8 +20,9 @@ import subprocess
 import sys
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
-OWNER_CMDS = ("agent", "service", "update", "check-walls")  # the same names as board_help.OWNER_CMDS
+OWNER_CMDS = ("agent", "service", "update", "check-walls", "git", "project")  # = board_help.OWNER_CMDS
 REFUSAL = "owner command: run it as root in the Docker Desktop Exec tab"
+HINT = "use board help --owner / board help --agent to view board commands"  # = board_help.HINT
 
 
 
@@ -118,6 +119,13 @@ def owner_command(argv, c):
         return call(setup + [act] + flag)
     if cmd == "check-walls" and not act:
         return call(setup + ["verify"])
+    if cmd == "git" and act == "setup" and not arg:
+        return call(setup + ["git-setup"] + flag)  # asks the questions itself (stdin stays the owner's terminal)
+    if cmd == "git" and act == "status" and not arg:
+        return call(setup + ["git-status"])
+    if cmd == "project" and act in ("list", "add", "switch", "env"):
+        # several projects, one active (setup/projects.py, root); it asks its own questions on this terminal
+        return call([sys.executable, os.path.join(c["CODE"], "setup", "projects.py")] + words[1:] + flag)
     if cmd == "update" and not act:
         if not c.get("SRC"):
             print("board update needs the source folder: run once  sh <board folder>/setup/setup.sh update --yes  "
@@ -129,7 +137,7 @@ def owner_command(argv, c):
         if rc == 0 and yes:
             rc = call(setup + ["restart", "--yes"])
         return rc
-    print("unknown owner command. See: board help --owner")
+    print("unknown owner command: %s\n%s" % (" ".join(words), HINT))
     return 2
 
 

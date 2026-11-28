@@ -134,6 +134,11 @@
   function render() {
     var s = state;
     if (!s) return;
+    if (s.project) {  // several projects: name the active one (nothing else on the page changes)
+      document.title = 'DMAOS: ' + s.project;
+      var brand = document.querySelector('.brand');
+      if (brand) brand.innerHTML = '<span class="logo">&#9670;</span> DMAOS: ' + esc(s.project);
+    }
     var inc = s.tasks.filter(function (t) { return t.state === 'INCOMPLETE'; });
     set('banner', inc.length ? '<div class="banner"><b>' + inc.length + ' task' + (inc.length > 1 ? 's' : '') +
       ' reopened</b> because the agent went quiet for ' + s.inactive_minutes + ' minutes: ' +
@@ -157,9 +162,41 @@
       : 'live - updated ' + age;
   }
 
+  /* Owner notifications: Windows popups from this tab (it must stay open; minimized is fine). */
+  var lastId = null, lastProject, canNotify = !L.FILE_MODE && typeof Notification !== 'undefined';
+  function notifyOn() {
+    try { return canNotify && localStorage.dmaosNotify === '1' && Notification.permission === 'granted'; } catch (e) { return false; }
+  }
+  function notifyLabel() {
+    var b = $('notify');
+    if (!canNotify) return;
+    b.hidden = false;
+    b.textContent = '\uD83D\uDD14 ' + (Notification.permission === 'denied' ? 'Notifications blocked' : 'Notify me: ' + (notifyOn() ? 'on' : 'off'));
+    b.className = 'pill' + (notifyOn() ? ' ok' : '');
+  }
+  function notify(s) {
+    if (s.project !== lastProject) { lastProject = s.project; lastId = null; }  // a switch: the other board's ids are not new
+    var r = L.notices(s.events, lastId, s.project);  // every tick, so turning it on never floods old events
+    lastId = r.lastId;
+    if (!notifyOn() || !(document.hidden || !document.hasFocus())) return;  // looking at the page: the feed shows it
+    r.items.forEach(function (it) {
+      var n = new Notification(it.title, { body: it.body, tag: it.tag });
+      n.onclick = function () { window.focus(); n.close(); };
+    });
+  }
+  $('notify').addEventListener('click', function () {
+    if (notifyOn()) { localStorage.dmaosNotify = '0'; notifyLabel(); return; }
+    Notification.requestPermission().then(function (p) {
+      if (p === 'granted') localStorage.dmaosNotify = '1';
+      notifyLabel();
+    });
+  });
+  notifyLabel();
+
   function tick() {
     L.getJSON('state').then(function (s) {
       state = s;
+      try { notify(s); } catch (e) { /* a browser that refuses popups must not stop the page */ }
       fetchedAt = Date.now() / 1000;
       skew = L.FILE_MODE ? 0 : s.now - Date.now() / 1000;
       $('dot').className = 'dot ok';

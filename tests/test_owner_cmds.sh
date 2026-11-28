@@ -146,7 +146,7 @@ printf '#!/bin/sh\necho "SETUP $*"\n' > $T/code/setup/setup.sh
 conf $T/board.env $T/code $T/src
 ok "client: service status --full is passed on" "$(C service status --full)" "^SETUP status --full$"
 out=$(sh $SRC/setup/setup.sh status 2>&1)
-ok "status starts with RUNNING or STOPPED" "$(printf '%s\n' "$out" | head -1)" "^Board service: \(RUNNING (pid [0-9]*)\|STOPPED   start it: board service start --owner\)$"
+ok "status starts with RUNNING or STOPPED (after the git line, while git is not set up)" "$(printf '%s\n' "$out" | grep -v '^Git is not set up' | head -1)" "^Board service: \(RUNNING (pid [0-9]*)\|STOPPED   start it: board service start --owner\)$"
 ok "status counts the agents" "$out" "^Agents: [0-9]* enrolled (board agent list)$"
 no "status leaves the details out" "$out" "^user  boardsvc"
 ok "status points to the details" "$out" "^Details: board service status --full$"
@@ -172,6 +172,110 @@ echo "== install list"
 listed=$(sed -n 's/^CODE_FILES="\(.*\)"$/\1/p' $SRC/setup/setup.sh)
 missing=""; for f in $SRC/board*.py; do b=$(basename $f); case " $listed " in *" $b "*) ;; *) missing="$missing $b" ;; esac; done
 ok "setup.sh installs every board*.py" "${missing:-none}" "^none$"
+
+echo "== R7: git setup, git first, walls"
+fresh
+mkdir -p $T/code/setup
+printf '#!/bin/sh\necho "SETUP $*"\n' > $T/code/setup/setup.sh
+conf $T/board.env $T/code $T/src
+ok "owner help lists git setup" "$($B help --owner)" "board git setup --owner"
+ok "owner help lists git status" "$($B help --owner)" "board git status"
+ok "owner help lists the push decisions" "$($B help --owner)" "board push list|approve|reject|retry KEY --owner"
+ok "git setup shows the plan" "$(C git setup)" "^SETUP git-setup$"
+ok "git setup --owner does it" "$(C git setup --owner)" "^SETUP git-setup --yes$"
+ok "git status" "$(C git status)" "^SETUP git-status$"
+ok "client: --owner on git means --yes" "$(FL git setup --owner)" "^git setup --yes$"
+ok "without the client git is refused" "$($B git status --as A1)" "owner command: run it as root"
+SS() { env DMAOS_CONFDIR=$T/etc sh $SRC/setup/setup.sh "$@" 2>&1 </dev/null; }
+out=$(SS install)
+ok "install asks for git first (its first planned step)" "$(printf '%s\n' "$out" | grep -m1 'PLAN:')" "git details and the token first"
+ok "install plans the user gitsvc" "$out" "gitsvc"
+ok "install plans the user gitsync" "$out" "gitsync"
+if id -nG sandbox 2>/dev/null | tr ' ' '\n' | grep -qx dmaos; then
+  ok "install takes sandbox out of the project group" "$out" "gpasswd -d sandbox dmaos"
+fi
+ok "install plans the git folders" "$out" "/var/lib/dmaos/held"
+ok "git-setup without --yes only plans" "$(SS git-setup)" "PLAN: ask the repository URL"
+ok "status says first that git is not set up" "$(SS status | head -1)" "^Git is not set up: board git setup --owner$"
+ok "setup.sh parses" "$(sh -n $SRC/setup/setup.sh && echo parsed)" "^parsed$"
+missing=""
+for f in gitops.py askpass.sh boardd.py board_client.py setup.sh; do
+  sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh | grep -q "$f" || missing="$missing $f"
+done
+ok "update/install copy every setup file" "${missing:-none}" "^none$"
+echo "== project switching: owner commands"
+fresh
+mkdir -p $T/code/setup
+printf '#!/bin/sh\necho "SETUP $*"\n' > $T/code/setup/setup.sh
+printf 'import sys\nprint("PROJECTS " + " ".join(sys.argv[1:]))\n' > $T/code/setup/projects.py
+conf $T/board.env $T/code $T/src
+ok "owner help lists project add" "$($B help --owner)" "board project add NAME --owner"
+ok "owner help lists project switch" "$($B help --owner)" "board project switch NAME --owner"
+ok "owner help lists project list" "$($B help --owner)" "board project list"
+ok "project list runs projects.py as root" "$(C project list)" "^PROJECTS list$"
+ok "project add --owner does it" "$(C project add scrap --owner)" "^PROJECTS add scrap --yes$"
+ok "project switch without --owner only plans" "$(C project switch scrap)" "^PROJECTS switch scrap$"
+ok "project switch --owner does it" "$(C project switch scrap --owner)" "^PROJECTS switch scrap --yes$"
+ok "an agent's project command is refused" "$($B project list --as A1)" "owner command: run it as root in the Docker Desktop Exec tab"
+rm -rf $T/etc; mkdir -p $T/etc $T/wsx/alpha $T/wsx/beta
+cat > $T/etc/board.env <<EOC
+PROJECT=$T/wsx/alpha
+CODE=$SRC
+BOARD_DB=$T/dbx/board.db
+BOARD_OUT=$T/out
+ID_DIR=$T/etc/ids
+RUN_DIR=$T/run
+RUNNER_DIR=$T/run
+LOG=$T/log
+AGENTS=agent1 agent2
+PROJECTS_CONF=$T/etc/projects
+ACTIVE_FILE=$T/etc/active
+PROJECTS_DATA=$T/dbx/projects
+PROJECTS_GIT=$T/gitx
+EOC
+python3 -c "import sys; sys.path.insert(0, '$SRC/setup'); import projects as p; c = p.load('$T/etc/board.env'); p.migrate(c); p.register(c, 'beta', p.new_paths(c, 'beta'))"
+printf 'beta\n' > $T/etc/active
+SS() { env DMAOS_CONFDIR=$T/etc sh $SRC/setup/setup.sh "$@" 2>&1 </dev/null; }
+ok "setup.sh status names the active project and its folder" "$(SS status)" "^Project: beta  $T/wsx/beta$"
+ok "setup.sh follows the active project's git settings" "$(SS git-status)" "Git is not set up"
+ok "dashboard-restart without --yes plans the restart" "$(SS dashboard-restart)" "PLAN: stop the dashboard"
+ok "the dashboard is started with the project's name" "$(sed -n '/^start_dashboard()/,/^}/p' $SRC/setup/setup.sh)" "BOARD_PROJECT_NAME="
+ok "check-walls: agents cannot read the token" "$(cat $SRC/setup/setup.sh)" "cannot read the git token"
+ok "check-walls: sandbox cannot write the project" "$(cat $SRC/setup/setup.sh)" 'try_as sandbox  no  "cannot write the project"'
+
+echo "== wrong-command hint"
+fresh
+mkdir -p $T/code/setup $T/run
+conf $T/board.env $T/code
+HINT="use board help --owner / board help --agent to view board commands"
+RC() { "$@" >/dev/null 2>&1; echo "rc=$?"; }
+out=$($B status xyz 2>&1)
+ok "a stray word gets the hint" "$out" "$HINT"
+ok "... and says what was wrong" "$out" "unrecognized arguments: xyz"
+no "... without the usage dump" "$out" "{status,show,"
+ok "... and exits 2" "$(RC $B status xyz)" "^rc=2$"
+ok "an unknown command gets the hint" "$($B statuss 2>&1)" "$HINT"
+out=$($B dvide 2>&1)
+ok "an unknown command is named plainly" "$out" "^board: invalid command: dvide$"
+no "... without the list of choices" "$out" "choose from"
+no "... without argparse's inner name" "$out" "argument cmd"
+out=$($B push xyz --as owner 2>&1)
+ok "a bad choice is named plainly" "$out" "^board push: invalid choice: xyz$"
+no "... without the list of choices" "$out" "choose from"
+out=$(python3 $SRC/setup/projects.py xyz 2>&1)
+ok "a bad project command is named plainly" "$out" "^board project: invalid command: xyz$"
+no "... without the list of choices" "$out" "choose from"
+ok "... and exits 2" "$(RC $B statuss)" "^rc=2$"
+ok "a bad choice gets the hint" "$($B push xyz --as owner 2>&1)" "$HINT"
+ok "a missing argument gets the hint" "$($B show 2>&1)" "$HINT"
+ok "... and exits 2" "$(RC $B show)" "^rc=2$"
+ok "an unknown owner command gets the hint" "$(C project xyz)" "$HINT"
+ok "a bad project command gets the hint" "$(python3 $SRC/setup/projects.py add 2>&1)" "$HINT"
+ok "... and exits 2" "$(RC python3 $SRC/setup/projects.py add)" "^rc=2$"
+ok "plain help still works" "$($B help)" "board help --owner   commands for the owner"
+ok "the hint is one text: board_help" "$(cat $SRC/board_help.py)" "$HINT"
+ok "the hint is one text: client" "$(cat $SRC/setup/board_client.py)" "$HINT"
+ok "the hint is one text: projects" "$(cat $SRC/setup/projects.py)" "$HINT"
 
 echo
 echo "FAILED CHECKS: $FAILS"

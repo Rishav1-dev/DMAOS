@@ -88,6 +88,8 @@ def state_dict(con):
         counts[t["state"]] = counts.get(t["state"], 0) + 1
     out = {"now": now, "inactive_minutes": extra.INACTIVE_MINUTES, "tasks": out_tasks, "agents": agents,
            "events": events, "locks": locks, "counts": counts}
+    if os.environ.get("BOARD_PROJECT_NAME"):  # several projects: which one this board is
+        out["project"] = os.environ["BOARD_PROJECT_NAME"]
     out.update(clock_info())
     return out
 

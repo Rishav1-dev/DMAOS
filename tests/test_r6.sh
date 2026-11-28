@@ -107,6 +107,9 @@ SANDBOX_USER=nobody
 PROJECT_GROUP=root
 USERS_GROUP=$NG
 ALLOWED_USERS=nobody
+ACTIVE_FILE=$S/no-active-project
+PROJECTS_CONF=$S/no-projects
+SWITCH_NOTICE=$S/no-notice.json
 EOF
   export DMAOS_CONF=$S/board.env
   SOWN=$(BOARD_DB=$S/db/b.db BOARD_OUT=$S/out BOARD_ROOT=$S/proj BOARD_ID_DIR=$S/ids $B admin init --agents nobody:A1 | owner_cred)

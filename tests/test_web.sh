@@ -39,6 +39,20 @@ ok "another task's file is not stored as undeclared" "$(python3 -c "import sqlit
 ok "a file no task declared is listed apart" "$(J diffs.js "[o['path'] for o in d['outside']]")" "^\['m/stray.py'\]$"
 ok "... with the tasks that were open when it changed" "$(J diffs.js "d['outside'][0]['while']")" "TM1"
 
+echo "== the dashboard names the active project (project switching)"
+BOARD_PROJECT_NAME=scrap $B status --as owner >/dev/null
+ok "the data names the project" "$(J state.js "d.get('project')")" "^scrap$"
+$B status --as owner >/dev/null
+ok "without projects there is no name" "$(J state.js "d.get('project')")" "^None$"
+ok "the page shows DMAOS: NAME" "$(cat $SRC/dashboard/app.js)" "DMAOS: "
+
+echo "== owner notifications (the dashboard tab sends them)"
+ok "the page has the notify button" "$(cat $SRC/dashboard/index.html)" 'id="notify"'
+ok "the page uses L.notices" "$(cat $SRC/dashboard/app.js)" "L.notices("
+ok "notifications only when not looking" "$(cat $SRC/dashboard/app.js)" "document.hidden"
+ok "the choice is remembered" "$(cat $SRC/dashboard/app.js)" "dmaosNotify"
+ok "a project switch starts fresh (no popups for the other project's events)" "$(cat $SRC/dashboard/app.js)" "s.project !== lastProject"
+
 echo
 echo "FAILED CHECKS: $FAILS"
 [ $FAILS = 0 ]

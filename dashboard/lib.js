@@ -147,6 +147,34 @@
     return out;
   }
 
+  /* Owner notifications: which new events (id > lastId) become a popup, and what each says (plain text).
+     lastId null = first load: remember the top id, show nothing. A lower top id = the board was reset. */
+  var NOTIFY_KINDS = { plan_submitted: 1, done: 1, fail: 1, push_pushed: 1, push_held: 1, push_gated: 1,
+    incomplete: 1, project_paused: 1, project_resumed: 1 };
+  function notices(events, lastId, project) {
+    var top = 0;
+    (events || []).forEach(function (e) { if (e.id > top) top = e.id; });
+    if (lastId == null || top < lastId) return { lastId: top, items: [] };
+    var title = project ? 'DMAOS · ' + project : 'DMAOS';
+    var proposed = function (e) { return e.kind === 'add' && /^\S+ proposed /.test(e.text || ''); };
+    var items = (events || []).filter(function (e) { return e.id > lastId && (NOTIFY_KINDS[e.kind] || proposed(e)); })
+      .sort(function (a, b) { return a.id - b.id; })
+      .map(function (e) {
+        var body = e.text;
+        if (e.kind === 'plan_submitted') body = 'Plan waiting for you: board plan approve --owner';
+        if (e.kind === 'project_paused') body = 'Project paused: the owner switched projects';
+        if (e.kind === 'project_resumed') body = 'Project resumed';
+        if (proposed(e)) body = e.text + ' - board approve ' + e.task + ' --owner';
+        if (e.kind === 'push_held' || e.kind === 'push_gated') {
+          var m = /the push of (\S+)/.exec(e.text || '');
+          body = e.text + ' - board push approve ' + (m ? m[1] : e.task) + ' --owner';
+        }
+        return { title: title, body: body, tag: 'dmaos-' + e.id };
+      });
+    if (items.length > 3) items = [{ title: title, body: items.length + ' updates on the board', tag: 'dmaos-burst' }];
+    return { lastId: top, items: items };
+  }
+
   /* Data: from the local server (http) or from data/*.js written by the board (file://). */
   var FILE_MODE = typeof location !== 'undefined' && location.protocol === 'file:';
 
@@ -174,7 +202,7 @@
   }
 
   var api = { esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
-    layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
+    layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, notices: notices, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.BoardLib = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -10,6 +10,8 @@ Parts:
   step 6  acceptance checks, `board verify`, failure routing
 """
 import argparse
+import board_git as gitmod
+import board_switch as switch
 import board_plan as plan
 import board_project as project
 import board_help as helpmod
@@ -22,6 +24,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -55,6 +58,7 @@ CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task T
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
     plan.migrate(con)
     project.migrate(con)
+    gitmod.migrate(con)
     for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT"),
                      ("size", "TEXT")):
         if col not in have:
@@ -536,10 +540,13 @@ def wrap_status(orig):
     def run(con, a, me):
         plan.auto_balance(con)
         FULL_STATUS[0] = bool(getattr(a, "full", False))
+        if me == "owner":
+            for line in gitmod.banner(con):
+                print(line)
         orig(con, a, me)
         next_step(con, me, best=False)
         if me == "owner":
-            for line in project.owner_footer(con):
+            for line in project.owner_footer(con) + gitmod.footer(con):
                 print(line)
     return run
 
@@ -893,16 +900,19 @@ def cmd_verify(con, a, me):
     print("%d of %d automatic checks failed" % (failed, total) if failed else "all automatic checks passed")
 
 
-def sandbox_run(argv, timeout):
+def sandbox_run(argv, timeout, run=None):
     """Enforced identity: the board (boardsvc) never runs agent code itself, or that code would hold the board's
-    rights. It asks the root service's runner socket, which runs the command as the `sandbox` user in the project
-    folder with a clean environment and a timeout. -> (rc, output)."""
+    rights. It asks the root service's runner socket, which runs the command as the `sandbox` user with a clean
+    environment and a timeout: in a fresh copy of test copy `run` (R7), else in the project folder. -> (rc, output)."""
     import socket
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout + 30)
     try:
         s.connect(os.environ["BOARD_RUNNER"])
-        s.sendall((json.dumps({"argv": argv, "timeout": timeout}) + "\n").encode())
+        req = {"argv": argv, "timeout": timeout}
+        if run:
+            req["run"] = run
+        s.sendall((json.dumps(req) + "\n").encode())
         buf = b""
         while True:
             chunk = s.recv(65536)
@@ -920,16 +930,49 @@ def sandbox_run(argv, timeout):
         return 126, "the sandbox runner gave no answer"
 
 
-def run_checks(con, tid, me, timeout=0):
-    """Run the owner-approved automatic checks of a task; every run is recorded. -> (failed, total, lines)."""
+def check_files(con, tid):
+    """R7: what goes into a task's test copy: its files and those of its module's tasks already submitted."""
+    tasks = core.all_tasks(con)
+    t = tasks[tid]
+    ids = [tid] + [x["id"] for x in core.sorted_tasks(tasks) if t["module"] and x["module"] == t["module"]
+                   and x["id"] != tid and x["status"] in ("review", "testing", "passed")]
+    return gitmod.files_for(con, ids)
+
+
+def run_checks(con, tid, me, timeout=0, source=None, files=None):
+    """Run the owner-approved automatic checks of a task; every run is recorded. -> (failed, total, lines).
+    R7 (git set up): the checks run in a test copy (main + the files) instead of the shared folder; `source`
+    "held:<key>" builds it from the bytes held for review."""
     rows = con.execute("SELECT n, cmd FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (tid,)).fetchall()
+    if not rows:
+        return 0, 0, []
+    run_id = None
+    if gitmod.enabled():
+        run_id = gitmod.call("prepare-test", files=check_files(con, tid) if files is None else files,
+                             source=source or "shared")["run"]
+    try:
+        return checks_in(con, tid, me, rows, timeout, run_id)
+    finally:
+        if run_id:
+            gitmod.call("end-test", run=run_id)
+
+
+def checks_in(con, tid, me, rows, timeout, run_id):
     limit = timeout or float(os.environ.get("BOARD_CHECK_TIMEOUT", "120"))
     failed, lines = 0, []
     for r in rows:
         t0 = time.time()
         try:
-            if os.environ.get("BOARD_RUNNER"):
-                rc, out = sandbox_run(shlex.split(r["cmd"]), limit)
+            if run_id and gitmod.local():
+                wd = gitmod.call("work", run=run_id)["dir"]
+                try:
+                    p = subprocess.run(shlex.split(r["cmd"]), cwd=wd, capture_output=True, text=True, timeout=limit,
+                                       env=dict(os.environ, CI="1"))
+                finally:
+                    shutil.rmtree(wd, ignore_errors=True)
+                rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
+            elif os.environ.get("BOARD_RUNNER"):
+                rc, out = sandbox_run(shlex.split(r["cmd"]), limit, run=run_id)
             else:
                 p = subprocess.run(shlex.split(r["cmd"]), cwd=core.ROOT, capture_output=True, text=True, timeout=limit,
                                    env=dict(os.environ, CI="1"))
@@ -1003,7 +1046,7 @@ def wrap_pass(orig):
     def run(con, a, me):
         tasks = core.all_tasks(con)
         ids, mod = targets(con, tasks, a.id, me)
-        close = bool(getattr(a, "close", False))
+        close = bool(getattr(a, "close", False)) or gitmod.enabled()  # with git on, the board pushes: always a close
         if mod is None and not close:  # one task, the original way (push instructions follow)
             t = tasks.get(ids[0])
             if t and t["status"] == "testing" and t["reviewer"] == me:
@@ -1023,6 +1066,8 @@ def wrap_fail(orig, modules=True):
         if modules and not t and resolve_module(con, a.id):
             return fail_module(con, a, me, resolve_module(con, a.id))
         testing = bool(t) and t["status"] == "testing" and t["reviewer"] == me
+        if testing:
+            gitmod.forget(con, t["module"] or tid)  # R7: never push bytes that failed
         n = int(getattr(a, "check", 0) or 0)
         file = line = None
         excerpt = (getattr(a, "excerpt", "") or "")[:300]
@@ -1198,6 +1243,12 @@ def review_sheet(con, me, ids, mod):
     """Everything a reviewer needs in one printout: goals, the checks (run by the board now) and the stored diff."""
     tasks = core.all_tasks(con)
     failed_any, attest = 0, []
+    held = None
+    if gitmod.enabled():  # R7: what is reviewed and tested is held, byte for byte, until it is pushed or failed
+        key = gitmod.key_for(ids, mod)
+        hold_ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("testing", "passed")] \
+            if mod else ids
+        held = (key, sorted(gitmod.ensure_held(con, key, hold_ids)["files"]))
     for tid in ids:
         t = tasks[tid]
         if mod:
@@ -1214,7 +1265,8 @@ def review_sheet(con, me, ids, mod):
         drafts = sum(1 for r in rows if not r["approved"])
         if drafts:
             print("  (%d draft check%s not approved: ignored)" % (drafts, "" if drafts == 1 else "s"))
-        failed, total, lines = run_checks(con, tid, me)
+        failed, total, lines = run_checks(con, tid, me, source="held:%s" % held[0] if held else None,
+                                          files=held[1] if held else None)
         failed_any += failed
         for line in lines:
             print("  " + line)
@@ -1241,8 +1293,21 @@ def review_sheet(con, me, ids, mod):
         print("  %d check%s failed above: fail %s." % (failed_any, "" if failed_any == 1 else "s", "those tasks" if mod else "it"))
 
 
+def refuse_changed(con, ids, mod):
+    """R7: pass only what was reviewed: a held file edited since the review started sends it back to testing."""
+    if not gitmod.enabled():
+        return
+    key = gitmod.key_for(ids, mod)
+    if gitmod.call("held", key=key)["manifest"] is None:
+        return
+    changed = gitmod.call("changed", key=key)["files"]
+    if changed:
+        raise core.Refuse("%s changed during review: test it again (board test %s)" % (", ".join(changed), key))
+
+
 def pass_many(con, a, me, ids, mod, close):
     tasks = core.all_tasks(con)
+    refuse_changed(con, ids, mod)
     att = attest_for(getattr(a, "attest", ""), ids)
     for tid in ids:
         t = tasks[tid]
@@ -1254,7 +1319,12 @@ def pass_many(con, a, me, ids, mod, close):
     for tid in ids:
         quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=getattr(a, "note", "") or ""), me)
     print("PASSED %s%s." % (("module %s: " % mod) if mod else "", ", ".join(ids)))
-    if close:
+    if gitmod.enabled():
+        if mod:  # tasks of the module passed earlier (a partial fail) go out with it
+            after = core.all_tasks(con)
+            ids = [t["id"] for t in core.sorted_tasks(after) if t["module"] == mod and t["status"] == "passed"]
+        gitmod.ship(con, me, ids, mod)
+    elif close:
         close_tasks(con, me, ids, "passed review by %s" % me)
     else:
         files = sorted({f for tid in ids for f in (core.jl(tasks[tid]["changed"]) or core.jl(tasks[tid]["files"]))})
@@ -1290,6 +1360,7 @@ def fail_module(con, a, me, mod):
         probs = pass_problems(con, tasks[tid], att[tid], False)
         if probs:
             raise core.Refuse("the tasks you do not fail pass: " + "; ".join(probs))
+    gitmod.forget(con, mod)
     one = wrap_fail(core.cmd_fail, modules=False)
     for tid in named:
         ns = argparse.Namespace(id=tid, reason=getattr(a, "reason", "") or "", force=False, note="",
@@ -1302,6 +1373,10 @@ def fail_module(con, a, me, mod):
         for tid in rest:
             quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=""), me)
         print("PASSED %s." % ", ".join(rest))
+        if gitmod.enabled():
+            print("  They are pushed with module %s once %s pass." % (mod, ", ".join(named)))
+            chain(con, me)
+            return
         if getattr(a, "close", False):
             close_tasks(con, me, rest, "passed review by %s" % me)
             return
@@ -1313,6 +1388,14 @@ def wrap_done(orig):
     def run(con, a, me):
         tasks = core.all_tasks(con)
         mod = None if core.norm_id(a.id) in tasks else resolve_module(con, a.id)
+        tid = core.norm_id(a.id)
+        if not mod and gitmod.enabled() and getattr(a, "no_review", False) and tid in tasks \
+                and tasks[tid]["status"] == "claimed" and tasks[tid]["owner"] == me:
+            gitmod.forget(con, tid)  # a fresh hold of exactly what is finished now
+            gitmod.ship(con, me, [tid], None, close=lambda result: orig(con, argparse.Namespace(
+                id=tid, force=False, no_review=True, result=(a.result or "") + (" | " if a.result else "") + result,
+                changed=getattr(a, "changed", "") or ""), me))
+            return
         if not mod:
             return orig(con, a, me)
         ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "passed" and t["reviewer"] == me]
@@ -1510,6 +1593,8 @@ def register(sub, cmd):
     plan.register(sub, cmd)
     project.core, project.v3 = core, sys.modules[__name__]
     project.register(sub, cmd)
+    gitmod.core, gitmod.v3 = core, sys.modules[__name__]
+    gitmod.register(sub, cmd)
     patch_flow()
     extra.chain = chain
     patch_after_claim()
@@ -1524,8 +1609,18 @@ def register(sub, cmd):
     extra.export_dashboard = export_dashboard
 
     cmd("whoami", identity.cmd_whoami, "who the board thinks you are")
-    sp = cmd("admin", identity.cmd_admin, "owner tools, root only: identities, failed ID checks, reset")
-    sp.add_argument("action", choices=["init", "enroll", "regen", "list", "failures", "reset-board"])
+    switch.core = core
+    switch.install(extra)  # paused boards do not sweep; the switch notice comes first (no extra agent turn)
+
+    def admin(con, a, me):  # pause/resume belong to project switching; the rest is the identity tool
+        if a.action in ("pause", "resume"):
+            if os.geteuid() != 0:
+                raise core.Refuse("admin commands run as root, from the owner's Docker Desktop Exec tab")
+            return (switch.cmd_pause if a.action == "pause" else switch.cmd_resume)(con, a, me)
+        return identity.cmd_admin(con, a, me)
+    sp = cmd("admin", admin, "owner tools, root only: identities, failed ID checks, reset, project pause/resume")
+    sp.add_argument("action", choices=["init", "enroll", "regen", "list", "failures", "reset-board", "pause", "resume"])
+    sp.add_argument("--to", default="", help="pause: the project switched to")
     sp.add_argument("name", nargs="?", default="")
     sp.add_argument("--agents", default="", help="OSUSER:NAME pairs, e.g. agent1:A1,agent2:A2")
     sp.add_argument("--user", default="")
