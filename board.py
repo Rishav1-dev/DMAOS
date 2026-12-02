@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -397,8 +398,18 @@ def event_core(ev, tasks):
     return "%s %s %s" % (a, k, tid)
 
 
+def indented(text, pad="    "):
+    """Agent-written text can hold newlines: every continuation line is indented, so it can never begin a line of
+    its own at column 0 and pass for a board directive."""
+    return ("\n" + pad).join(str(text).splitlines()) if text else text
+
+
 def ping_text(ev, tasks, me):
     """What another agent's move means for the agent reading it."""
+    return indented(_ping_text(ev, tasks, me))
+
+
+def _ping_text(ev, tasks, me):
     core = event_core(ev, tasks)
     if me == "owner":
         return "[%s] %s" % (clock(ev["ts"]), core)
@@ -502,7 +513,7 @@ def render_status(con):
 def activity_lines(con, n):
     tasks = all_tasks(con)
     evs = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (n,)).fetchall()[::-1]
-    return ["[%s] %s" % (clock(e["ts"]), event_core(e, tasks)) for e in evs]
+    return [indented("[%s] %s" % (clock(e["ts"]), event_core(e, tasks))) for e in evs]
 
 
 # ---------------------------------------------------------------- commands
@@ -541,7 +552,7 @@ def cmd_show(con, a, me):
     if evs:
         print("  history:")
         for e in evs:
-            print("    [%s] %s" % (clock(e["ts"]), event_core(e, tasks)))
+            print(indented("    [%s] %s" % (clock(e["ts"]), event_core(e, tasks)), "        "))
 
 
 def cmd_add(con, a, me):
@@ -592,6 +603,9 @@ def cmd_remove(con, a, me):
         t = need_task(tasks, a.id)
         if t["status"] not in ("todo", "proposed"):
             raise Refuse("%s is %s; only tasks nobody has started can be removed" % (t["id"], state_of(t, tasks)))
+        if me != "owner" and not (t["status"] == "proposed" and t["created_by"] == me):
+            raise Refuse("removing a task is owner-only (you may only take back a task you proposed yourself, "
+                         "while it is still PROPOSED)")
         dep = dependants(t["id"], tasks)
         if dep:
             raise Refuse("%s still needs %s. Change that first: board needs %s ..."
@@ -609,6 +623,9 @@ def cmd_needs(con, a, me):
         t = need_task(tasks, a.id)
         if t["status"] not in ("todo", "proposed"):
             raise Refuse("%s is already %s; its needs can no longer change" % (t["id"], state_of(t, tasks)))
+        if me != "owner" and not (t["status"] == "proposed" and t["created_by"] == me):
+            raise Refuse("changing what an approved task waits for is owner-only (you may only change the needs of a "
+                         "task you proposed yourself, while it is still PROPOSED)")
         for d in new:
             if d not in tasks:
                 raise Refuse("%s does not exist" % d)
@@ -736,7 +753,7 @@ def cmd_done(con, a, me):
             if t['owner'] != me and not a.force:
                 raise Refuse('%s belongs to %s, not you. Only the owner may finish it for them (--force).' % (t['id'], t['owner']))
             if REQUIRE_REVIEW and not a.no_review and not a.force:
-                raise Refuse('%s must be tested by the other agent before it is pushed: board submit %s --as %s --result "..." --changed file1,file2 --how "how to test it"   (a task without code: board done %s --as %s --no-review)' % (t['id'], t['id'], me, t['id'], me))
+                raise Refuse('%s must be tested by the other agent before it is pushed: board submit %s --as %s --result "..." --changed file1,file2 --how "how to test it"   (only a task that holds no files: board done %s --as %s --no-review)' % (t['id'], t['id'], me, t['id'], me))
         elif t['status'] in ('review', 'testing') and a.force:
             pass  # the owner finishes a module whose tester is gone
         else:
@@ -1025,10 +1042,27 @@ ul{margin:0;padding-left:18px;color:var(--mut);font-size:13px}
 
 
 def write_atomic(path, text):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """Write through a fresh, unpredictably named file in the same folder (created exclusively, so a link planted
+    where the folder is writable by agents is never followed), then rename it over the target."""
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            um = os.umask(0)
+            os.umask(um)
+            mode = 0o666 & ~um
+        os.chmod(tmp, mode)  # mkstemp makes 0600; keep what a plain write would have given
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def md_cell(s):
@@ -1040,7 +1074,7 @@ def build_md(con):
     seen = seen_map(con)
     lines = ["<!-- AUTO-GENERATED by the board (board.py). Do not edit by hand: use the board command. -->",
              "# Task board", "",
-             "_Updated %s %s. Live view: `board watch`, or Docker Desktop > claude-safe-terminal > Logs._"
+             "_Updated %s %s. Live view: `board watch`, or docker logs dmaos._"
              % (clock(time.time()), TZ_NAME), ""]
     busy = [t for t in tasks.values() if t["status"] == "claimed"]
     lines.append("**Right now:** " + ("; ".join("%s is on %s" % (t["owner"], t["id"]) for t in busy)
@@ -1141,7 +1175,7 @@ QUICK GUIDE FOR AGENTS (always say who you are with --as A1 / --as A2)
   board test T3 --as A2             take a module that waits for a test (comes before new work)
   board pass T3 --as A2             it works: push it, then: board done T3 --as A2
   board fail T3 --as A2 --reason "what is wrong"                          back to the queue
-  board done T3 --as A1 --no-review --result "what changed"               only for tasks without code
+  board done T3 --as A1 --no-review --result "what changed"               only for tasks that hold no files
   board lock git --as A1            before a shared resource: git, port-3000, pytest ...
   board unlock git --as A1
   board post "question" --as A1     message the other agents
@@ -1186,7 +1220,7 @@ def build_parser():
     sp.add_argument("id")
     sp.add_argument("--result", default="")
     sp.add_argument('--changed', default='', help='files you changed (comma list); default: the task files')
-    sp.add_argument('--no-review', action='store_true', help='only for tasks without code')
+    sp.add_argument('--no-review', action='store_true', help='only for tasks that hold no files')
     sp.add_argument("--force", action="store_true", help="owner-approved only")
     sp = cmd("release", cmd_release, "give a task back")
     sp.add_argument("id")

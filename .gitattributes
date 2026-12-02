@@ -1,2 +1,13 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Everything that runs inside the Linux container keeps LF even on a Windows checkout (core.autocrlf=true),
+# otherwise sh fails with "set: Illegal option -" and CRLF scripts get baked into the image.
+*.sh text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+.githooks/* text eol=lf

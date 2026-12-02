@@ -1,9 +1,10 @@
 #!/bin/sh
+DMAOS_DIR=$(cd "$(dirname "$0")/.." && pwd)  # this repository
 # Puts the six large benchmark tasks on the live board: two modules of about equal size
 # (A1: L1 JSON, L5 shell splitting, L6 query strings; A2: L4 diffs, L2 expressions, L3 codecs).
 # Owner only, as root. Run bench_setup.sh first. The board must be empty (if not: board admin reset-board --yes).
-#   sh /workspace/oportunity-finder/DMAOS-staging/DMAOS/tests/bench_board_setup_large.sh
-cd /workspace/oportunity-finder
+#   sh tests/bench_board_setup_large.sh
+cd "${BENCH_ROOT:-/workspace/project}"
 for n in 1 2 3 4 5 6; do
   if sh bench/verify/L$n.sh >/dev/null 2>&1; then echo "L$n already passes: run bench_setup.sh first."; exit 1; fi
 done
@@ -15,7 +16,7 @@ board module assign A1 M1 --as owner >/dev/null
 board module assign A2 M2 --as owner >/dev/null
 add() {
   board add "$1" --module $2 --files "$S/$3" --brief "Edit only $S/$3. The task text is below. Check: sh bench/verify/L$4.sh" \
-    --ctx "DMAOS-staging/DMAOS/tests/BENCHMARK_TASKS_LARGE.md#L$4:" --as owner >/dev/null
+    --ctx "$DMAOS_DIR/tests/BENCHMARK_TASKS_LARGE.md#L$4:" --as owner >/dev/null
 }
 add "L1 JSON" M1 board_json.py 1
 add "L2 expressions" M2 board_expr.py 2

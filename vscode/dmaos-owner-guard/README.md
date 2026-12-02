@@ -13,11 +13,11 @@ and can never change the board. The status bar shows `Board: live`, `Board: you 
 
 ## Install (owner)
 1. VS Code with the **Dev Containers** extension. Command palette: **Dev Containers: Attach to Running Container...**,
-   pick `claude-safe-terminal`.
+   pick `dmaos`.
 2. In that window: command palette **Dev Containers: Open Attached Container Configuration File** and set
    `"remoteUser": "owner"`. Also turn off sharing your PC's Git config and Git credentials with the container: in
    VS Code settings search "Dev Containers git" and switch off the options that copy the Git config and forward Git
    credentials. Reopen the window.
 3. Extensions view, `...` menu, **Install from VSIX...**, choose `dmaos-owner-guard-0.1.0.vsix`
-   (copy it out of the container first: `docker cp claude-safe-terminal:/workspace/oportunity-finder/DMAOS-staging/DMAOS/vscode/dmaos-owner-guard-0.1.0.vsix .`).
+   (it is in the `vscode` folder of your clone).
 4. Open the project folder. The status bar shows `Board: live`.

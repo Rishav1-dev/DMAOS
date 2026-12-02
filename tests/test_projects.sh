@@ -16,9 +16,9 @@ unset BOARD_GIT BOARD_GIT_LOCAL BOARD_HARDENED BOARD_RUNNER BOARD_SWITCH_NOTICE
 
 # rfresh: a board.env like the live one, with every registry path under $T
 rfresh() {
-  rm -rf $T; mkdir -p $T/ws/oportunity-finder $T/etc $T/run $T/lib
+  rm -rf $T; mkdir -p $T/ws/myapp $T/etc $T/run $T/lib
   cat > $T/board.env <<EOC
-PROJECT=$T/ws/oportunity-finder
+PROJECT=$T/ws/myapp
 CODE=$SRC
 BOARD_DB=$T/lib/board.db
 BOARD_OUT=$T/out
@@ -39,25 +39,25 @@ EOC
 if want registry; then
   echo "== registry: today's board becomes the default project; new projects get their own paths"
   rfresh
-  ok "the default project is named after today's folder" "$(P 'print(p.active(c))')" "^oportunity-finder$"
-  ok "it is registered with today's paths" "$(cat $T/etc/projects/oportunity-finder/project.env)" "BOARD_DB=$T/lib/board.db"
-  ok "... and today's git paths" "$(cat $T/etc/projects/oportunity-finder/project.env)" "GIT_CONF_DIR=$T/etc/git"
-  ok "the active file names it" "$(cat $T/etc/active)" "^oportunity-finder$"
-  before=$(md5sum $T/etc/projects/oportunity-finder/project.env)
+  ok "the default project is named after today's folder" "$(P 'print(p.active(c))')" "^myapp$"
+  ok "it is registered with today's paths" "$(cat $T/etc/projects/myapp/project.env)" "BOARD_DB=$T/lib/board.db"
+  ok "... and today's git paths" "$(cat $T/etc/projects/myapp/project.env)" "GIT_CONF_DIR=$T/etc/git"
+  ok "the active file names it" "$(cat $T/etc/active)" "^myapp$"
+  before=$(md5sum $T/etc/projects/myapp/project.env)
   P 'p.migrate(c)' >/dev/null
-  ok "a second migration changes nothing" "$(md5sum $T/etc/projects/oportunity-finder/project.env)" "^$before$"
+  ok "a second migration changes nothing" "$(md5sum $T/etc/projects/myapp/project.env)" "^$before$"
   ok "names: lowercase, digits, -" "$(P 'print(p.valid("scrap-1"), p.valid("Bad Name"), p.valid("-x"), p.valid("a"*41))')" "^True False False False$"
   ok "a default name is cleaned" "$(P 'c["PROJECT"] = "/x/My App_2"; print(p.default_name(c))')" "^my-app-2$"
   ok "a new project's folder sits next to the default one" "$(P 'print(p.new_paths(c, "scrap")["PROJECT"])')" "^$T/ws/scrap$"
   ok "a new project's database is its own" "$(P 'print(p.new_paths(c, "scrap")["BOARD_DB"])')" "^$T/lib/projects/scrap/board.db$"
   ok "a new project's git settings are its own" "$(P 'print(p.new_paths(c, "scrap")["GIT_CONF_DIR"])')" "^$T/etc/projects/scrap/git$"
-  ok "names lists the projects" "$(P 'print(p.names(c))')" "\['oportunity-finder'\]"
-  ok "the service env is the active project's" "$(P 'e = p.service_env(c); print(e["BOARD_DB"], e["PROJECT_NAME"])')" "^$T/lib/board.db oportunity-finder$"
+  ok "names lists the projects" "$(P 'print(p.names(c))')" "\['myapp'\]"
+  ok "the service env is the active project's" "$(P 'e = p.service_env(c); print(e["BOARD_DB"], e["PROJECT_NAME"])')" "^$T/lib/board.db myapp$"
   P 'p.register(c, "scrap", p.new_paths(c, "scrap"))' >/dev/null
   printf 'scrap\n' > $T/etc/active
   ok "after a switch the service env follows" "$(P 'print(p.service_env(c)["BOARD_DB"])')" "^$T/lib/projects/scrap/board.db$"
   ok "an unknown active name is an error, not a guess" "$(printf 'nope\n' > $T/etc/active; P 'print(p.service_env(c))')" "unknown project nope"
-  printf 'oportunity-finder\n' > $T/etc/active
+  printf 'myapp\n' > $T/etc/active
   # the live board.env (written before R7) names no SANDBOX_USER/SERVICE_USER: the service's defaults must survive
   # the active-project lookup (found in the live R7 trial: the test copy stayed root-owned)
   AC="import sys, os; os.environ['DMAOS_CONF'] = '$T/board.env'; sys.path.insert(0, '$SRC/setup'); import boardd
@@ -103,15 +103,15 @@ if want board; then
   ok "control: the same board never paused would have reopened it" "$(SQL $T/db/control.db "select status from tasks where id='T1'")" "incomplete"
   ok "resume on a board that is not paused does nothing" "$($B admin resume 2>&1)" "not paused"
   echo "== board: the agents' notice rides on their next command"
-  printf '{"from": "oportunity-finder", "to": "scrap", "at": 123, "held": {"A1": ["T1"]}}\n' > $T/notice.json
+  printf '{"from": "myapp", "to": "scrap", "at": 123, "held": {"A1": ["T1"]}}\n' > $T/notice.json
   export BOARD_SWITCH_NOTICE=$T/notice.json
   OUT=$($B status --as A1 2>&1)
-  ok "A1 is told, first thing" "$(printf '%s\n' "$OUT" | head -1)" "^The owner switched to project scrap. Your work on oportunity-finder (T1) is saved; it continues when the owner switches back.$"
+  ok "A1 is told, first thing" "$(printf '%s\n' "$OUT" | head -1)" "^The owner switched to project scrap. Your work on myapp (T1) is saved; it continues when the owner switches back.$"
   no "only once" "$($B status --as A1 2>&1)" "The owner switched"
   ok "an agent with no held work gets the short notice" "$($B status --as A2 2>&1 | head -1)" "^The owner switched to project scrap. Run board wait for work there.$"
   no "the owner is not told" "$($B status --as owner 2>&1)" "The owner switched"
-  printf '{"from": "scrap", "to": "oportunity-finder", "at": 124, "held": {}}\n' > $T/notice.json
-  ok "a new switch is told again" "$($B status --as A1 2>&1 | head -1)" "^The owner switched to project oportunity-finder"
+  printf '{"from": "scrap", "to": "myapp", "at": 124, "held": {}}\n' > $T/notice.json
+  ok "a new switch is told again" "$($B status --as A1 2>&1 | head -1)" "^The owner switched to project myapp"
   unset BOARD_SWITCH_NOTICE
 fi
 
@@ -211,21 +211,21 @@ RUNS_DIR=$T/gitlegacy/runs
 HELD_DIR=$T/gitlegacy/held
 EOC
     export DMAOS_NO_DASHBOARD=1
-    chmod -R g+w $T/ws/oportunity-finder   # an active project's folder is group-writable (agents work in it)
+    chmod -R g+w $T/ws/myapp   # an active project's folder is group-writable (agents work in it)
     mkdir -p $T/etc/git $T/gitlegacy/held/A $T/seed
     printf 'URL=%s\nNAME=Owner Name\nEMAIL=owner@example.test\nBRANCH=main\n' "$T/old.git" > $T/etc/git/settings
     printf 'held bytes\n' > $T/gitlegacy/held/A/manifest.json
     git init -q --bare -b main $T/scrap.git
     (cd $T/seed && git init -q -b main && printf 'S = 1\n' > s.py && git add -A && git -c user.name=s -c user.email=s@x commit -qm seed && git push -q $T/scrap.git main)
     printf 'not-a-real-token-123\n' > $T/token
-    OLDENV="BOARD_DB=$T/lib/board.db BOARD_OUT=$T/out BOARD_ROOT=$T/ws/oportunity-finder"
+    OLDENV="BOARD_DB=$T/lib/board.db BOARD_OUT=$T/out BOARD_ROOT=$T/ws/myapp"
     env $OLDENV BOARD_ID_DIR=$T/etc/ids $B admin init --agents nobody:A1 >/dev/null
     env $OLDENV $B setting phase work --as owner >/dev/null
     env $OLDENV $B add "Old task" --files a.py --as owner >/dev/null
     env $OLDENV $B claim T1 --as A1 >/dev/null
     PJ() { DMAOS_TOKEN_FILE=$T/token python3 $SRC/setup/projects.py --conf $T/board.env "$@" 2>&1 </dev/null; }
     ok "add without --yes only plans" "$(PJ add scrap --url $T/scrap.git)" "PLAN: clone $T/scrap.git"
-    nil_dir=$(ls $T/ws); ok "... and creates nothing" "$nil_dir" "^oportunity-finder$"
+    nil_dir=$(ls $T/ws); ok "... and creates nothing" "$nil_dir" "^myapp$"
     OUT=$(PJ add scrap --url $T/scrap.git --yes)
     ok "add creates the project" "$OUT" "board project switch scrap --owner"
     ok "its folder is a clone of the repository" "$(git -C $T/ws/scrap remote get-url origin)" "^$T/scrap.git$"
@@ -235,31 +235,31 @@ EOC
     ok "its git settings name the repository" "$(cat $T/etc/projects/scrap/git/settings)" "URL=$T/scrap.git"
     ok "... and the owner's name from the active project" "$(cat $T/etc/projects/scrap/git/settings)" "NAME=Owner Name"
     ok "its database knows the agents (identities copied)" "$(SQL $T/lib/projects/scrap/board.db "select name from identities order by name")" "A1"
-    ok "add does not switch" "$(cat $T/etc/active)" "^oportunity-finder$"
+    ok "add does not switch" "$(cat $T/etc/active)" "^myapp$"
     ok "adding the same name again is refused" "$(PJ add scrap --url $T/scrap.git --yes)" "already exists"
     ok "a bad name is refused" "$(PJ add 'Bad Name' --url $T/scrap.git --yes)" "lowercase letters, digits and -"
     OUT=$(PJ list)
-    ok "list: the default project, ACTIVE" "$OUT" "^oportunity-finder  ACTIVE  $T/ws/oportunity-finder"
+    ok "list: the default project, ACTIVE" "$OUT" "^myapp  ACTIVE  $T/ws/myapp"
     ok "list: the new one, with its repository" "$OUT" "^scrap  paused.*  $T/ws/scrap  $T/scrap.git"
     ok "list: progress per project" "$OUT" "0 of 0 modules done"
-    ok "switch without --yes only plans" "$(PJ switch scrap)" "PLAN: pause oportunity-finder"
+    ok "switch without --yes only plans" "$(PJ switch scrap)" "PLAN: pause myapp"
     OUT=$(PJ switch scrap --yes)
     ok "switch says what it did" "$OUT" "^ACTIVE: scrap"
     ok "the active file follows" "$(cat $T/etc/active)" "^scrap$"
-    ok "the old folder is read-only for the group" "$(stat -c %A $T/ws/oportunity-finder)" "^dr.xr-"
+    ok "the old folder is read-only for the group" "$(stat -c %A $T/ws/myapp)" "^dr.xr-"
     ok "the new folder is writable for the group" "$(stat -c %A $T/ws/scrap)" "^drwxrw"
     ok "the notice names A1's held task" "$(cat $T/lib/switch-notice.json)" '"A1": \["T1"\]'
     ok "the old board is paused" "$(SQL $T/lib/board.db "select count(*) from settings where key='paused_at'")" "(1,)"
     no "no switch mark is left behind (checked)" "$(ls $T/run)" "switching"
     ok "switching to the active project changes nothing" "$(PJ switch scrap --yes)" "scrap is already active"
-    ok "list shows the old one paused" "$(PJ list)" "^oportunity-finder  paused since"
+    ok "list shows the old one paused" "$(PJ list)" "^myapp  paused since"
     SQL $T/lib/board.db "update settings set value=value-3600 where key='paused_at'" >/dev/null
     BEFORE=$(SQL $T/lib/board.db "select claimed_at from tasks where id='T1'")
-    ok "switching back" "$(PJ switch oportunity-finder --yes)" "^ACTIVE: oportunity-finder"
+    ok "switching back" "$(PJ switch myapp --yes)" "^ACTIVE: myapp"
     ok "A1 still holds T1" "$(SQL $T/lib/board.db "select status, owner from tasks where id='T1'")" "('claimed', 'A1')"
     ok "its clock moved by the pause" "$(python3 -c "print(round(($(SQL $T/lib/board.db "select claimed_at from tasks where id='T1'" | tr -d '[](),') - $(printf '%s' "$BEFORE" | tr -d '[](),')) / 60))")" "^6[01]$"
     ok "the held push of the old project survived the round trip" "$(cat $T/gitlegacy/held/A/manifest.json)" "held bytes"
-    ok "the old folder is writable again" "$(stat -c %A $T/ws/oportunity-finder)" "^drwxrw"
+    ok "the old folder is writable again" "$(stat -c %A $T/ws/myapp)" "^drwxrw"
     touch $T/run/switching
     ok "a crashed switch (mark left behind) is finished by switching again" "$(PJ switch scrap --yes)" "^ACTIVE: scrap"
     no "... and the mark is gone" "$(ls $T/run)" "switching"

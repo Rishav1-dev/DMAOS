@@ -29,13 +29,8 @@ services:
       - config:/etc/dmaos
       - gitdata:/var/lib/dmaos
 
-# Fixed names, so the data never depends on the folder name (and never mixes with a hand-made container's volumes).
 volumes:
   workspace:
-    name: dmaos-workspace
   board:
-    name: dmaos-board
   config:
-    name: dmaos-config
   gitdata:
-    name: dmaos-gitdata

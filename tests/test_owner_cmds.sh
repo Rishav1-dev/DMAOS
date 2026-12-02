@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for the owner commands: board help --owner|--agent, the client's root commands (agent, service, update,
 # check-walls) and the --owner flag. Throwaway boards and a fake setup.sh: nothing real is installed or restarted.
-#   sh DMAOS-staging/DMAOS/tests/test_owner_cmds.sh
+#   sh tests/test_owner_cmds.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
@@ -67,10 +67,11 @@ ok "agent add shows the plan" "$(C agent add agent3)" "^SETUP add-agent agent3$"
 out=$(C agent add help)
 ok "agent add help: DMAOS never handles sign-ins" "$out" "DMAOS never asks for, sees or stores your Claude sign-in or API key"
 ok "agent add help: the user signs in to Claude Code themselves" "$out" "sign in with your own plan or API key"
-ok "agent add help: compose install: the agent folder of your clone" "$out" "the agent folder of the DMAOS repository you cloned"
-ok "agent add help: copy the agent folder from the container" "$out" "docker cp dmaos:.*/agent"
+ok "agent add help: compose install: the agent folder of your clone" "$out" "Do NOT copy it out of the container"
+ok "agent add help: copy the folder from your PC clone, not the container" "$out" "own clone of the DMAOS repository on your PC"
+no "agent add help: no docker cp from the container" "$out" "docker cp"
 ok "agent add help: what the two files do" "$out" "switches off Claude Code's own PC tools"
-ok "agent add help: each agent is a terminal" "$out" '^  cd "$env:USERPROFILE\\dmaos-agent"$'
+ok "agent add help: each agent is a terminal" "$out" '^  cd "<your DMAOS clone>\\agent"$'
 ok "agent add help: ... running claude" "$out" "^  claude$"
 ok "agent add help: no IDs, no config edits" "$out" "no IDs, no config edits"
 ok "agent add help: check the connection" "$out" "/mcp"
@@ -125,9 +126,9 @@ out=$($B plan submit p.txt --as A1)
 ok "the planner is told the owner's command with --owner" "$out" "^Tell the owner: board plan show --owner$"
 out=$($B plan show --owner)
 ok "plan show --owner works without the client" "$out" "^PLAN v1 from A1"
-ok "the decision lines say --owner" "$out" "^To approve:                 board plan approve --owner$"
-ok "... and the reject line" "$out" '^To reject:                  board plan reject --owner --reason "what is wrong"$'
-ok "--as owner still works" "$($B plan approve --as owner)" "^PLAN v1 APPROVED"
+ok "the decision lines say --owner" "$out" "^To approve:                 board plan approve --version 1 --owner$"
+ok "... and the reject line" "$out" '^To reject:                  board plan reject --version 1 --owner --reason "what is wrong"$'
+ok "--as owner still works" "$($B plan approve --version 1 --as owner)" "^PLAN v1 APPROVED"
 ok "setting with --owner" "$($B setting cross_module on --owner)" "^cross_module = on$"
 ok "module add with --owner" "$($B module add M9 --paths lib/ --owner)" "^module M9"
 $B add "Idea" --files src/auth/idea.py --as A2 >/dev/null

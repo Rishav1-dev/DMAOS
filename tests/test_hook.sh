@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests that the repo's pre-commit hook really blocks a commit that breaks the board rules.
-#   sh DMAOS-staging/DMAOS/tests/test_hook.sh
+#   sh tests/test_hook.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 HOOK="$HERE/../../../.githooks/pre-commit"

@@ -1,5 +1,5 @@
 """Unit tests for board_identity.py (the 20-character ID library). Throwaway database; the live board is untouched.
-    python3 DMAOS-staging/DMAOS/tests/test_identity.py
+    python3 tests/test_identity.py
 """
 import glob
 import inspect

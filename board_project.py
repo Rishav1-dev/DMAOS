@@ -449,9 +449,24 @@ Rules
   module A, numbered after its last task; new modules continue the lettering.
 - Then: board plan submit PATH (a file inside the project)."""
 
-DECISION = ["To approve:                 board plan approve --as owner",
-            "To approve with its checks: board plan approve --with-checks --as owner",
-            'To reject:                  board plan reject --as owner --reason "what is wrong"']
+def decision(ver):
+    """The owner's decision lines; every one names the version, so a decision binds to the plan that was read."""
+    return ["To approve:                 board plan approve --version %d --as owner" % ver,
+            "To approve with its checks: board plan approve --version %d --with-checks --as owner" % ver,
+            'To reject:                  board plan reject --version %d --as owner --reason "what is wrong"' % ver]
+
+
+def need_version(row, a, what):
+    """The decision must name the pending version the owner was shown: a newer submit never rides on an old OK."""
+    if not row:
+        raise core.Refuse("no plan is waiting")
+    ver = getattr(a, "version", None)
+    if ver is None:
+        raise core.Refuse("name the plan version you read: board plan %s --version %d --as owner "
+                          "(board plan show lists what v%d contains)" % (what, row["ver"], row["ver"]))
+    if ver != row["ver"]:
+        raise core.Refuse("the plan waiting now is v%d, not v%d: read it again (board plan show --as owner), then "
+                          "board plan %s --version %d --as owner" % (row["ver"], ver, what, row["ver"]))
 SIZE_UNITS = {"S": 1, "M": 2, "L": 4}
 
 
@@ -519,9 +534,9 @@ def summary(con, row):
     for c in checks:
         if c["cmd"] and c["cmd"] not in cmds:
             cmds.append(c["cmd"])
-    if cmds:
-        lines.append("  automatic check commands (distinct): %s%s" % (
-            ", ".join(cmds[:10]), (" and %d more" % (len(cmds) - 10)) if len(cmds) > 10 else ""))
+    if cmds:  # all of them, in full: approving with checks lets the board run each one
+        lines.append("  automatic check commands (%d distinct):" % len(cmds))
+        lines += ["    " + c for c in cmds]
     return lines
 
 
@@ -541,7 +556,7 @@ def cmd_plan(con, a, me):
         if not row:
             print("No plan is waiting.")
             return
-        for line in summary(con, row) + DECISION:
+        for line in summary(con, row) + decision(row["ver"]):
             print(line)
     elif act == "reject":
         v3.require_owner(me, "board plan reject")
@@ -549,11 +564,11 @@ def cmd_plan(con, a, me):
         if not reason:
             raise core.Refuse('a reason is required: --reason "what is wrong"')
         row = pending(con)
-        if not row:
-            raise core.Refuse("no plan is waiting")
+        need_version(row, a, "reject")
         with core.tx(con):
-            con.execute("UPDATE plans SET status='rejected', reason=?, decided=? WHERE id=?",
-                        (reason[:1000], time.time(), row["id"]))
+            if con.execute("UPDATE plans SET status='rejected', reason=?, decided=? WHERE id=? AND status='pending'",
+                           (reason[:1000], time.time(), row["id"])).rowcount != 1:
+                raise core.Refuse("the plan changed while you decided: board plan show --as owner")
             # no event: the planner's banner carries the reason as the first line of its next command
         print("PLAN v%d rejected. The planner sees your reason on its next board command." % row["ver"])
     elif act == "approve":
@@ -593,8 +608,7 @@ def submit(con, a, me):
 
 def approve(con, a):
     row = pending(con)
-    if not row:
-        raise core.Refuse("no plan is waiting")
+    need_version(row, a, "approve")
     addition = row["kind"] == "addition"
     plan, errs = check_text(con, row["text"], addition)
     if errs:
@@ -621,7 +635,9 @@ def approve(con, a):
                     con.execute("INSERT INTO checks(task,n,text,cmd,approved,drafted_by,approved_by) VALUES(?,?,?,?,?,?,?)",
                                 (t["id"], i, c["text"], c["cmd"], 1 if with_checks else 0, row["by_agent"],
                                  "owner" if with_checks else None))
-        con.execute("UPDATE plans SET status='approved', decided=? WHERE id=?", (now, row["id"]))
+        if con.execute("UPDATE plans SET status='approved', decided=? WHERE id=? AND status='pending'",
+                       (now, row["id"])).rowcount != 1:
+            raise core.Refuse("the plan changed while you decided: board plan show --as owner")
         con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('phase', 'work')")
         core.add_event(con, "owner", "plan_approved", "", ver=row["ver"], tasks=count)
     v3.plan.auto_balance(con)
@@ -658,6 +674,7 @@ def register(sub, cmd):
     sp.add_argument("path", nargs="?", default="")
     sp.add_argument("--reason", default="")
     sp.add_argument("--with-checks", dest="with_checks", action="store_true")
+    sp.add_argument("--version", type=int, default=None, help="owner: the plan version you read (approve, reject)")
     orig = core.event_core
 
     def event_core(ev, tasks):

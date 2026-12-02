@@ -1,4 +1,4 @@
-// Tests for the dashboard's pure functions.   node DMAOS-staging/DMAOS/tests/test_lib.js
+// Tests for the dashboard's pure functions.   node tests/test_lib.js
 const assert = require('assert');
 const L = require('../dashboard/lib.js');
 let n = 0;
@@ -82,7 +82,7 @@ t('notices: held push names the owner command', () => {
 });
 t('notices: plan submitted', () => {
   const r = L.notices([ev(3, 'plan_submitted', 'x')], 2, 'p');
-  assert.strictEqual(r.items[0].body, 'Plan waiting for you: board plan approve --owner');
+  assert.strictEqual(r.items[0].body, 'Plan waiting for you: board plan show --owner, then approve the version it shows');
 });
 t('notices: pushes, reopened tasks and switches notify', () => {
   const r = L.notices([ev(5, 'project_resumed'), ev(4, 'project_paused'), ev(3, 'incomplete')], 2, 'p');

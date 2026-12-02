@@ -136,10 +136,7 @@ def write_js(path, key, obj):
                 return
     except OSError:
         pass
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    core.write_atomic(path, text)
 
 
 def write_static(con):
@@ -171,7 +168,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def host_ok(self):
+        """DNS-rebinding guard: only the loopback names (with or without a port) may address the dashboard."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host.startswith("["):
+            name, _, rest = host.partition("]")
+            name, port = name + "]", rest[1:] if rest.startswith(":") else (rest and "x")
+        else:
+            name, _, port = host.partition(":")
+        return name in ("localhost", "127.0.0.1", "[::1]") and (not port or port.isdigit())
+
     def do_GET(self):
+        if not self.host_ok():
+            return self._send(421, "misdirected request", "text/plain; charset=utf-8")
         path = unquote(urlparse(self.path).path)
         try:
             if path.startswith("/api/"):

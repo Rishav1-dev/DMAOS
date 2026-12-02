@@ -1,7 +1,7 @@
 #!/bin/sh
 # CLI tests for board v3 steps 2 to 6 (identity and owner-only flags, briefs, compact output, modules and offers,
 # acceptance checks and failure routing). Every section uses a throwaway database and project; nothing real is touched.
-#   sh DMAOS-staging/DMAOS/tests/test_v3.sh
+#   sh tests/test_v3.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"

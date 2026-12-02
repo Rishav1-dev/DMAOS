@@ -16,6 +16,7 @@
         "dmaosGuard.port": {
           "type": "number",
           "default": 4747,
+          "scope": "machine",
           "description": "Port of the board's read-only dashboard inside the container."
         }
       }

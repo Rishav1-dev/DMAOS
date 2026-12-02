@@ -97,7 +97,7 @@ def _code_score(t):
                 tree = ast.parse(text)
                 branches += sum(isinstance(n, (ast.If, ast.For, ast.While, ast.Try, ast.BoolOp, ast.comprehension,
                                                ast.IfExp, ast.With)) for n in ast.walk(tree))
-            except SyntaxError:
+            except (SyntaxError, RecursionError, MemoryError, ValueError):  # agent-written file: never crash scoring
                 branches += text.count("\n") // 10
         else:
             branches += len(re.findall(r"\b(if|for|while|case|catch)\b|&&|\|\||\?", text))

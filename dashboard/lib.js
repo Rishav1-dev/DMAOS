@@ -1,5 +1,5 @@
 /* Agent Board dashboard: shared helpers. MIT License.
-   Pure functions are tested in Node:  node DMAOS-staging/DMAOS/tests/test_lib.js */
+   Pure functions are tested in Node:  node tests/test_lib.js */
 (function (root) {
   'use strict';
 
@@ -161,7 +161,7 @@
       .sort(function (a, b) { return a.id - b.id; })
       .map(function (e) {
         var body = e.text;
-        if (e.kind === 'plan_submitted') body = 'Plan waiting for you: board plan approve --owner';
+        if (e.kind === 'plan_submitted') body = 'Plan waiting for you: board plan show --owner, then approve the version it shows';
         if (e.kind === 'project_paused') body = 'Project paused: the owner switched projects';
         if (e.kind === 'project_resumed') body = 'Project resumed';
         if (proposed(e)) body = e.text + ' - board approve ' + e.task + ' --owner';

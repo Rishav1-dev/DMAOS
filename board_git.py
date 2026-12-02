@@ -20,6 +20,7 @@ v3 = None    # board_v3
 def migrate(con):
     con.execute("CREATE TABLE IF NOT EXISTS pushes(key TEXT PRIMARY KEY, mod TEXT, ids TEXT, state TEXT, "
                 "reason TEXT, hash TEXT, approved INTEGER DEFAULT 0, ts REAL)")
+    con.execute("CREATE TABLE IF NOT EXISTS submits(task TEXT PRIMARY KEY, files TEXT)")
 
 
 def local():
@@ -73,6 +74,39 @@ def files_for(con, ids):
             if f not in paths:
                 paths.append(f)
     return call("expand", files=paths)["files"]
+
+
+def record_submit(con, tid, extra_paths=()):
+    """At submit: the sha256 of every file the task declares, as the author leaves it (the bytes its stored diff
+    shows). The reviewer's hold is compared with this, so bytes changed after the submit are never reviewed."""
+    if not enabled():
+        return
+    t = core.all_tasks(con)[tid]
+    paths = core.jl(t["files"]) + core.jl(t["changed"]) + [core.norm_path(p) for p in extra_paths if p]
+    scratch = "sub-" + tid
+    try:
+        files = call("hold", key=scratch, files=call("expand", files=paths)["files"])["manifest"]["files"]
+    finally:
+        try:
+            call("drop", key=scratch)
+        except core.Refuse:
+            pass
+    with core.tx(con):
+        con.execute("INSERT OR REPLACE INTO submits(task, files) VALUES(?,?)", (tid, json.dumps(files, sort_keys=True)))
+
+
+def drift(con, hold_ids, held):
+    """Paths whose held bytes differ from what the author submitted. None when a task has no record (submitted
+    before the record existed): nothing can be compared then."""
+    want = {}
+    for tid in hold_ids:
+        row = con.execute("SELECT files FROM submits WHERE task=?", (tid,)).fetchone()
+        if not row:
+            return None
+        for path, h in json.loads(row["files"]).items():
+            want.setdefault(path, set()).add(h)
+    bad = {p for p in set(want) | set(held) if held.get(p) not in want.get(p, {"-none-"})}
+    return sorted(bad)
 
 
 def key_for(ids, mod):

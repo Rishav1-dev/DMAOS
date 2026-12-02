@@ -1,7 +1,7 @@
 #!/bin/sh
 # Shows what `board guard-commit` answers in each situation. It only runs guard-commit: no commit is ever made.
 # Files are staged in a throwaway repo under /tmp; the real repository is only asked, never changed.
-#   sh DMAOS-staging/DMAOS/tests/test_guard.sh
+#   sh tests/test_guard.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"

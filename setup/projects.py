@@ -347,8 +347,14 @@ def busy_commands(c):
             argv = open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0")
             if code.encode() not in argv or b"serve" in argv:
                 continue
-            env = open("/proc/%s/environ" % pid, "rb").read().split(b"\0")
         except OSError:
+            continue
+        try:
+            env = open("/proc/%s/environ" % pid, "rb").read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the command ended meanwhile
+        except OSError:
+            out.append("(unknown: cannot read process %s)" % pid)  # fail closed: if in doubt it is busy
             continue
         who = [e[len(b"BOARD_PEER_USER="):].decode() for e in env if e.startswith(b"BOARD_PEER_USER=")]
         if who and who[0] != "root":

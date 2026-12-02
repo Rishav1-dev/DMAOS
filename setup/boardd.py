@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 import shutil
+import tempfile
 import time
 
 import gitops
@@ -40,6 +41,11 @@ import projects
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
 MAX_CHILDREN = 32
+PER_UID_MAX = 6      # simultaneous board requests one enrolled (non-root) uid may hold
+RESERVE_ROOT = 4     # slots only uid 0 (the owner) can use
+RESERVE_SVC = 8      # slots only the boardsvc runner/git sockets can use
+READ_DEADLINE = 10   # seconds for the WHOLE request line, not per recv
+MIN_TIMEOUT, MAX_TIMEOUT = 1.0, 3600.0
 MAX_REQUEST = 256 * 1024
 MAX_CHECK_OUTPUT = 1024 * 1024
 CLIENT_ENV = ("BOARD_VERBOSE",)  # the only client variables passed on
@@ -84,16 +90,22 @@ def frame(conn, kind, payload):
 
 
 def read_json(conn):
-    conn.settimeout(10)
+    end = time.time() + READ_DEADLINE
     buf = b""
-    while b"\n" not in buf:
-        chunk = conn.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
-        if len(buf) > MAX_REQUEST:
-            raise ValueError("request too large")
-    conn.settimeout(None)
+    try:
+        while b"\n" not in buf:
+            left = end - time.time()
+            if left <= 0:
+                raise socket.timeout("request not received in time")
+            conn.settimeout(left)
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > MAX_REQUEST:
+                raise ValueError("request too large")
+    finally:
+        conn.settimeout(None)
     req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
     if not isinstance(req, dict):
         raise ValueError("bad request")
@@ -262,15 +274,82 @@ def handle_board(conn, uid):
                                                       " (client left)" if gone else ""))
 
 
+def clamp_timeout(v):
+    try:
+        t = float(v or 120)
+    except (TypeError, ValueError):
+        raise ValueError("bad timeout")
+    if t != t:  # NaN
+        raise ValueError("bad timeout")
+    return min(max(t, MIN_TIMEOUT), MAX_TIMEOUT)
+
+
+def make_subreaper():
+    """This handler process adopts every orphan of its check (even one that left the group with setsid), so the end
+    of the run can find them all. Linux only; best effort."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        pass
+
+
+def descendants(root):
+    """Pids below `root` in the process tree (from /proc/<pid>/stat, which anyone may read)."""
+    kids = {}
+    try:
+        names = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return []
+    for d in names:
+        try:
+            with open("/proc/%s/stat" % d) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(d))
+    out, todo = [], [root]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+
+
+def reap_run(pgid, keep=()):
+    """Kill what is left of one check: its process group and everything below this handler process (this process
+    is the subreaper of its own check). Best effort; never touches another run, each runs in its own handler."""
+    for _ in range(5):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        found = [x for x in descendants(os.getpid()) if x not in keep]
+        for pid in found:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, os.WNOHANG)  # an adopted orphan is our child: do not leave a zombie
+            except OSError:
+                pass
+        if not found:
+            break
+        time.sleep(0.05)
+
+
 def handle_runner(conn, uid):
     su, _ = ids_of(C["SERVICE_USER"])
     if uid != su:
         log("runner refused uid=%d" % uid)
         return
+    cwd = None
+    run_id = ""
     try:
         req = read_request(conn)
         argv = req["argv"]
-        timeout = float(req.get("timeout") or 120)
+        timeout = clamp_timeout(req.get("timeout"))
         if not argv:
             raise ValueError("empty command")
         run_id = req.get("run") or ""
@@ -280,11 +359,20 @@ def handle_runner(conn, uid):
         conn.sendall(json.dumps({"rc": 126, "out": "bad runner request: %s" % e}).encode())
         return
     xu, xg = ids_of(C["SANDBOX_USER"])
-    home = pwd.getpwnam(C["SANDBOX_USER"]).pw_dir
-    env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": home, "CI": "1"}
-    env.update(git_safe_env(a))
-    t0 = time.time()
+    make_subreaper()
+    p = None
+    home = None
     try:
+        # a fresh private HOME for this one check: nothing a check writes survives to the next check, and nothing
+        # HOME-based (user site-packages, global git/npm config) is read
+        home = tempfile.mkdtemp(prefix="check-home-")
+        os.chown(home, xu, xg)
+        os.chmod(home, 0o700)
+        env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": home, "CI": "1", "PYTHONNOUSERSITE": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "XDG_CONFIG_HOME": home,
+               "npm_config_userconfig": "/dev/null"}
+        env.update(git_safe_env(a))
+        t0 = time.time()
         try:
             p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, user=xu, group=xg, extra_groups=[],
@@ -297,7 +385,11 @@ def handle_runner(conn, uid):
             return
         finish_check(conn, p, argv, timeout, t0)
     finally:
-        if run_id:
+        if p is not None:  # also on an exception or a client that went away: nothing of this run outlives it
+            reap_run(p.pid, keep=(p.pid,))
+        if home:
+            shutil.rmtree(home, ignore_errors=True)
+        if run_id and cwd:
             shutil.rmtree(cwd, ignore_errors=True)
 
 
@@ -306,11 +398,11 @@ def finish_check(conn, p, argv, timeout, t0):
         data, _ = p.communicate(timeout=timeout)
         rc = p.returncode
     except subprocess.TimeoutExpired:
+        reap_run(p.pid, keep=(p.pid,))
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
             pass
-        p.communicate()
         rc, data = 124, ("timed out after %d s" % timeout).encode()
     text = data[-MAX_CHECK_OUTPUT:].decode("utf-8", "replace")
     conn.sendall(json.dumps({"rc": rc, "out": text}).encode())
@@ -351,6 +443,19 @@ def listen(path, group, mode):
     return s
 
 
+def admit(children, on_board, uid):
+    """Admission control. An enrolled agent uid gets PER_UID_MAX simultaneous board requests, and together agents
+    cannot take the slots kept for the owner (uid 0) and for the runner/git sockets of boardsvc."""
+    n = len(children)
+    if on_board and uid != 0:
+        mine = sum(1 for b, u in children.values() if b and u == uid)
+        agents = sum(1 for b, u in children.values() if b and u != 0)
+        return mine < PER_UID_MAX and agents < MAX_CHILDREN - RESERVE_ROOT - RESERVE_SVC
+    if on_board:  # the owner
+        return n < MAX_CHILDREN - RESERVE_SVC + RESERVE_ROOT
+    return n < MAX_CHILDREN + RESERVE_SVC  # the runner and git sockets of boardsvc
+
+
 def main():
     if os.geteuid() != 0:
         raise SystemExit("boardd runs as root (it drops to boardsvc and sandbox for the real work)")
@@ -360,7 +465,7 @@ def main():
     runner = listen(os.path.join(C["RUNNER_DIR"], "runner.sock"), svc_group, 0o660)
     gitsock = listen(os.path.join(C["RUNNER_DIR"], "git.sock"), svc_group, 0o660)
     handlers = {board: handle_board, runner: handle_runner, gitsock: handle_git}
-    children = set()
+    children = {}  # pid -> (on the board socket, peer uid)
 
     def stop(*_):
         for s in (board, runner, gitsock):
@@ -383,13 +488,27 @@ def main():
                 break
             if not pid:
                 break
-            children.discard(pid)
+            children.pop(pid, None)
         for s in r:
-            conn, _ = s.accept()
-            if len(children) >= MAX_CHILDREN:
+            try:
+                conn, _ = s.accept()
+            except OSError:
+                continue
+            try:
+                _, puid, _ = peer(conn)
+            except OSError:
                 conn.close()
                 continue
-            pid = os.fork()
+            if not admit(children, s is board, puid):
+                log("busy: dropped a connection from uid=%d" % puid)
+                conn.close()
+                continue
+            try:
+                pid = os.fork()
+            except OSError as e:  # out of processes or memory: drop this connection, keep the service
+                log("fork failed: %s" % e)
+                conn.close()
+                continue
             if pid == 0:
                 code = 0
                 try:
@@ -407,7 +526,7 @@ def main():
                         conn.close()
                     finally:
                         os._exit(code)
-            children.add(pid)
+            children[pid] = (s is board, puid)
             conn.close()
 
 

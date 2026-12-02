@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -29,7 +30,7 @@ MAX_DIFF_CHARS = 400 * 1024
 # Never snapshot, diff, display or edit these: they may hold secrets.
 SENSITIVE = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
              "*secret*", "*credentials*", "*.keystore")
-DEFAULT_IGNORE = ("context/board", ".git")  # generated files of the board itself
+DEFAULT_IGNORE = (".git",)  # generated files of the board itself
 COMMENT = {".py": ("# ", ""), ".sh": ("# ", ""), ".ps1": ("# ", ""), ".rb": ("# ", ""), ".yml": ("# ", ""),
            ".yaml": ("# ", ""), ".toml": ("# ", ""), ".js": ("// ", ""), ".jsx": ("// ", ""), ".ts": ("// ", ""),
            ".tsx": ("// ", ""), ".mjs": ("// ", ""), ".cjs": ("// ", ""), ".java": ("// ", ""), ".c": ("// ", ""),
@@ -129,14 +130,26 @@ def mtime(rel):
 
 
 def read_text(full):
-    """(text, None) or (None, reason). Line endings are normalised so CRLF edits do not show as changes."""
+    """(text, None) or (None, reason). Line endings are normalised so CRLF edits do not show as changes.
+    The one place the board reads a file an agent named: a path whose real location (symlinks resolved) is outside
+    the project, or is a secret-looking file, is never read, whatever the link or the declared name looks like."""
     try:
-        if os.path.getsize(full) > MAX_FILE_BYTES:
-            return None, "large"
-        with open(full, "rb") as f:
-            data = f.read()
+        real = os.path.realpath(full)
+        root = os.path.realpath(core.ROOT)
+        if not real.startswith(root.rstrip(os.sep) + os.sep) or sensitive(real):
+            return None, "unreadable"
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, "unreadable"
+            if st.st_size > MAX_FILE_BYTES:
+                return None, "large"
+            data = f.read(MAX_FILE_BYTES + 1)
     except OSError:
         return None, "unreadable"
+    if len(data) > MAX_FILE_BYTES:
+        return None, "large"
     if b"\0" in data:
         return None, "binary"
     return data.decode("utf-8", "replace").replace("\r\n", "\n"), None
@@ -491,7 +504,7 @@ def chain(con, me):
               % picked[0])
     else:
         print("CONTINUE: you are now on %s. Do not stop to ask the owner. Work it, then board submit it "
-              "(board done --no-review for work without code). When you finally stop, tell the owner one line only, "
+              "(board done --no-review only for a task that holds no files). When you finally stop, tell the owner one line only, "
               "for example: 'T1 done'." % picked[0])
 
 
@@ -523,6 +536,8 @@ def wrap_finish(kind):
                 changed = capture_diffs(con, t, kind)
                 if not (getattr(a, "changed", "") or "").strip():
                     a.changed = ",".join(changed)
+                if kind == "submit":  # what the author leaves now is what the reviewer must get
+                    v3().gitmod.record_submit(con, tid, [x for x in a.changed.split(",") if x.strip()])
             orig(con, a, me)
             if fresh or closing:
                 with core.tx(con):
@@ -567,7 +582,7 @@ Use the board command for everything below, always with --as {name}. Every tool 
 2. Work only on the files your task lists. Check your work with: board try --as {name} (it runs the owner-approved
    checks and may add a note from the board, such as a split suggestion).
 3. When it passes: board submit TASK --as {name} --result "one line" --wait (a whole module: board submit M1 ...).
-   --wait hands you the next work or review in the same command. Work without code: board done TASK --no-review.
+   --wait hands you the next work or review in the same command. A task that holds no files: board done TASK --no-review.
 4. If the board suggests a split (SPLIT?), split only parts you have not started and that do not use each other:
    board split TASK --piece "files=a.py;provides=f" --piece "files=b.py;provides=g". Otherwise ignore it.
 5. To review another agent's work (board test, or board test M1): it runs the checks and shows the diff. Do not edit.
@@ -640,8 +655,12 @@ def cmd_guard_commit(con, a, me):
     if flag == "0" or (flag != "1" and not os.path.exists("/.dockerenv")):
         return
     try:
-        out = subprocess.run(["git", "-C", core.ROOT, "diff", "--cached", "--name-only"],
-                             capture_output=True, text=True, timeout=30).stdout
+        # The shared repo's own config is agent-writable: never let it name a program to run (fsmonitor, hooks),
+        # and ignore the user/system config; trust for this one folder is passed on the command line instead.
+        genv = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        out = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+                              "-c", "safe.directory=" + core.ROOT, "-C", core.ROOT, "diff", "--cached", "--name-only"],
+                             capture_output=True, text=True, timeout=30, env=genv).stdout
     except (OSError, subprocess.SubprocessError):
         raise core.Refuse("commit blocked: could not ask git which files are staged")
     staged = [s.strip() for s in out.splitlines() if s.strip()]
@@ -803,7 +822,7 @@ def patch_core():
 
     def ping_text(ev, tasks, me):
         s = orig_ping(ev, tasks, me)
-        return s if me == "owner" else s + ping_hint(ev, tasks, me, core.active_task(tasks, me))
+        return s if me == "owner" else core.indented(s + ping_hint(ev, tasks, me, core.active_task(tasks, me)))
 
     core.state_of, core.who_label, core.event_core, core.ping_text = state_of, who_label, event_core, ping_text
 

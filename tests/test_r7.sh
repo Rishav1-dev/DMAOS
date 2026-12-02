@@ -296,6 +296,14 @@ if want board; then
   ok "the tasks are done with the hash" "$($B show TA1 --as owner 2>&1)" "pushed [0-9a-f]\{7\}"
   no "no manual push steps are printed" "$OUT" "Push now"
   ok "the shared folder's main moved too" "$(git -C $T/proj rev-parse main)" "^$(git -C $T/remote.git rev-parse main)$"
+  echo "== board: bytes edited after the submit are never reviewed"
+  bfresh; mod_a
+  printf 'NEW = 99
+' > $T/proj/lib/new.py
+  OUT=$($B test A --as A2 2>&1)
+  ok "the review stops and names the path" "$OUT" "files changed after the submit.*lib/new.py"
+  ok "the module went back to its author" "$($B status --as A1 2>&1)" "TA1"
+  no "nothing is held" "$(ls $T/held)" "A"
   echo "== board: sensitive files wait for the owner"
   bfresh; mod_a tools/run.sh
   $B test A --as A2 >/dev/null
@@ -341,7 +349,17 @@ if want board; then
   $B claim TA1 --as A1 >/dev/null 2>&1 || $B claim T1 --as A1 >/dev/null
   printf 'readme\n' > $T/proj/README.md
   OUT=$($B done T1 --no-review --result "written" --as A1 2>&1)
-  ok "a task without a module is pushed alone" "$(git -C $T/remote.git log -1 --format=%s main)" "^T1: Readme$"
+  ok "an agent's done --no-review on a task holding files is refused" "$OUT" "needs another agent's review: board submit T1"
+  no "... and nothing of it was pushed" "$(git -C $T/remote.git log --format=%s main)" "^T1: Readme$"
+  $B release T1 --as A1 >/dev/null
+  $B claim T1 --as owner >/dev/null
+  OUT=$($B done T1 --no-review --result "written" --as owner 2>&1)
+  ok "a task without a module is pushed alone (the owner's path)" "$(git -C $T/remote.git log -1 --format=%s main)" "^T1: Readme$"
+  $B add "Notes" --as owner >/dev/null
+  $B claim T2 --as A1 >/dev/null
+  OUT=$($B done T2 --no-review --result "talked" --as A1 2>&1)
+  ok "a task holding no files closes with --no-review, nothing shipped" "$OUT" "DONE T2"
+  ok "... and no commit was made for it" "$(git -C $T/remote.git log -1 --format=%s main)" "^T1: Readme$"
   ok "a file changed outside any task is listed as not pushed" "$($B status --as owner 2>&1)" "Not pushed (changed outside any task): .*loose.txt"
   no "and it is in no commit" "$(git -C $T/remote.git log --name-only --format= main)" "loose.txt"
   bfresh; mod_a

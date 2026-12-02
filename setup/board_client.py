@@ -73,7 +73,7 @@ def run_admin(argv, c):
     """board admin ... locally as root (identities live in the root-only store)."""
     env = dict(os.environ, BOARD_DB=c["BOARD_DB"], BOARD_ROOT=c["PROJECT"], BOARD_OUT=c["BOARD_OUT"],
                BOARD_ID_DIR=c["ID_DIR"], PYTHONDONTWRITEBYTECODE="1")
-    for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER"):
+    for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER", "BOARD_OWNER_ID"):
         env.pop(k, None)
     sys.stdout.flush()
     rc = subprocess.call([sys.executable, os.path.join(c["CODE"], "board.py")] + argv, env=env)
@@ -84,27 +84,27 @@ def run_admin(argv, c):
 
 def call(cmd, env=None):
     sys.stdout.flush()
+    env = dict(os.environ if env is None else env)
+    env.pop("BOARD_OWNER_ID", None)  # the owner credential is for the board socket only, never for a child command
     return subprocess.call(cmd, env=env)
 
 
 def agent_help(c):
     """board agent add help: how to add agents (Claude Code in a terminal, one terminal = one agent). Runs nothing."""
-    box = c.get("CONTAINER_NAME", "dmaos")
-    src = c.get("SRC") or c.get("CODE", "/opt/dmaos")
     print("""HOW TO ADD AGENTS (Claude Code in a terminal; each terminal is one agent)
 
 DMAOS never asks for, sees or stores your Claude sign-in or API key: you sign in to Claude Code yourself.
 
 Once, on your PC:
   1. Install Claude Code (claude.com/claude-code) and sign in with your own plan or API key.
-  2. The agent folder: with the compose install it is the agent folder of the DMAOS repository you cloned
-     (use that folder below). Otherwise copy it to your PC (PowerShell):
-       docker cp %(b)s:%(s)s/agent "$env:USERPROFILE\\dmaos-agent"
+  2. The agent folder: use the agent folder of your own clone of the DMAOS repository on your PC (the clone you
+     made with git). Do NOT copy it out of the container: files there can be changed by agents, and this folder's
+     settings decide what your Claude Code is allowed to do.
      It holds two settings files: .mcp.json connects Claude Code to DMAOS, and .claude/settings.json
      switches off Claude Code's own PC tools (Bash, Read, Edit, Write ...), so agents work only inside the container.
 
 Each agent (as many as you want, up to 9), in its own terminal:
-  cd "$env:USERPROFILE\\dmaos-agent"
+  cd "<your DMAOS clone>\\agent"
   claude
   The board gives that session an agent (A1, A2 ...) by itself: no IDs, no config edits.
   Type /mcp in it to see that dmaos is connected. You get "A3 joined" in your board news and a dashboard popup.
@@ -114,7 +114,7 @@ An agent dropped: run claude again in that folder. If that agent still holds cla
 comes back as the same agent (claude --continue also brings back its conversation).
 
 Example: two agents = two PowerShell windows, each running:
-  cd "$env:USERPROFILE\\dmaos-agent"; claude""" % {"b": box, "s": src.rstrip("/")})
+  cd "<your DMAOS clone>\\agent"; claude""")
     return 0
 
 

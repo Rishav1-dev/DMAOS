@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for the planning phase (board_project.py): naming, the plan file parser and validator, the phase gate,
 # board plan submit/show/reject/approve, additions, owner footers. Throwaway boards under /tmp only.
-#   sh DMAOS-staging/DMAOS/tests/test_plan.sh
+#   sh tests/test_plan.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
@@ -19,6 +19,7 @@ fresh() {
 # PY 'python code using p (board_project)'
 PY() { python3 -c "import sys, json; sys.path.insert(0, '$SRC'); import board_project as p
 $1" 2>&1; }
+PV() { $B plan show --as owner | sed -n 's/^PLAN v\([0-9]*\) from.*/\1/p'; }
 sql() { python3 -c "import sqlite3, sys; c = sqlite3.connect('$T/db/b.db'); c.execute(sys.argv[1]); c.commit()" "$1"; }
 
 echo "== naming"
@@ -213,18 +214,19 @@ ok "a clean plan gets the summary" "$out" '^PLAN v1 from A1: "Shop app", 2 modul
 ok "... with both estimates" "$out" "^  planner's estimate: about 30 hours for 2 agents | board's estimate: about .* h for 2 agents$"
 ok "... a line per module" "$out" "^  A Auth (src/auth/) 2 tasks, needs nothing outside A$"
 ok "... cross-module needs named" "$out" "^  B Cart (src/cart/) 1 tasks, needs A$"
-ok "... the distinct check commands" "$out" "^  automatic check commands (distinct): python3 -m pytest tests/test_login.py$"
+ok "... the distinct check commands, each in full on its own line" "$out" "^  automatic check commands (1 distinct):$"
+ok "... the command itself" "$out" "^    python3 -m pytest tests/test_login.py$"
 ok "... and the planner is told what to say to the owner" "$out" "^Tell the owner: board plan show --owner$"
 ok "the planner's banner says it waits for the owner" "$($B status --as A1)" "^PLAN v1 is waiting for the owner. Tell the owner: board plan show --owner$"
 ok "plan show is owner-only" "$($B plan show --as A1)" "owner-only"
 out=$($B plan show --as owner)
 ok "the owner sees the summary" "$out" '^PLAN v1 from A1'
-ok "... ending with the approve line" "$out" "^To approve:                 board plan approve --owner$"
-ok "... the approve-with-checks line" "$out" "^To approve with its checks: board plan approve --with-checks --owner$"
-ok "... and the reject line" "$out" '^To reject:                  board plan reject --owner --reason "what is wrong"$'
+ok "... ending with the approve line" "$out" "^To approve:                 board plan approve --version 1 --owner$"
+ok "... the approve-with-checks line" "$out" "^To approve with its checks: board plan approve --version 1 --with-checks --owner$"
+ok "... and the reject line" "$out" '^To reject:                  board plan reject --version 1 --owner --reason "what is wrong"$'
 ok "rejecting needs a reason" "$($B plan reject --as owner)" 'a reason is required: --reason "what is wrong"'
 ok "an agent cannot reject" "$($B plan reject --as A2 --reason x)" "owner-only"
-ok "the owner rejects with a reason" "$($B plan reject --as owner --reason 'B needs a payment task')" "^PLAN v1 rejected. The planner sees your reason on its next board command.$"
+ok "the owner rejects with a reason" "$($B plan reject --version $(PV) --as owner --reason 'B needs a payment task')" "^PLAN v1 rejected. The planner sees your reason on its next board command.$"
 ok "the planner gets the reason first" "$($B status --as A1 | head -1)" "^PLAN REJECTED by the owner: B needs a payment task. Fix the file and run board plan submit PATH again.$"
 no "... only once" "$($B status --as A1)" "PLAN REJECTED"
 printf -- '--TB2: Payment | files: src/cart/pay.py | needs: TB1 | size: M\n' >> $T/proj/plan.txt
@@ -239,7 +241,10 @@ sleep 3
 ok "an agent waiting in planning is still waiting" "$(kill -0 $WPID 2>/dev/null && echo waiting)" "^waiting$"
 out=$($B plan approve --as A1)
 ok "an agent cannot approve" "$out" "owner-only"
-out=$($B plan approve --as owner)
+ok "approve needs the version that was read" "$($B plan approve --as owner)" "name the plan version you read: board plan approve --version 3"
+ok "a stale version is refused" "$($B plan approve --version 2 --as owner)" "the plan waiting now is v3, not v2"
+ok "reject needs the version too" "$($B plan reject --as owner --reason x)" "name the plan version you read: board plan reject --version 3"
+out=$($B plan approve --version $(PV) --as owner)
 ok "approve creates everything" "$out" "^PLAN v3 APPROVED: 2 modules and 4 tasks created, 2 checks left as drafts. The board is in the work phase.$"
 wait $WPID
 ok "the waiting agent woke up with work" "$(cat $T/wait.txt)" "T[AB][0-9]"
@@ -256,7 +261,7 @@ fresh
 $B status --as A1 >/dev/null
 cp $P/good.plan $T/proj/plan.txt
 $B plan submit plan.txt --as A1 >/dev/null
-ok "approve --with-checks approves the checks" "$($B plan approve --with-checks --as owner)" "2 checks approved"
+ok "approve --with-checks approves the checks" "$($B plan approve --version $(PV) --with-checks --as owner)" "2 checks approved"
 no "... so none is a draft" "$($B check list TA1 --as owner)" "DRAFT"
 fresh
 $B status --as A1 >/dev/null
@@ -268,15 +273,15 @@ fresh
 $B status --as A1 >/dev/null
 cp $P/good.plan $T/proj/plan.txt
 $B plan submit plan.txt --as A1 >/dev/null
-$B plan approve --as owner >/dev/null
+$B plan approve --version $(PV) --as owner >/dev/null
 printf 'project: More\nmodule A\n--TA3: Reset password | files: src/auth/reset.py | needs: TA1 | size: S\nmodule C: Orders | folders: src/orders/\n--TC1: Orders | files: src/orders/o.py | needs: TB1 | size: M\n' > $T/proj/add.txt
 out=$($B plan submit add.txt --as A2)
 ok "any agent submits an addition in the work phase" "$out" '^PLAN v2 from A2: "More", 2 modules, 2 tasks, 0 draft checks (an addition to the running board)$'
 ok "the existing module is shown as an addition" "$out" "^  A (existing) + 1 tasks, needs nothing outside A$"
-ok "the owner rejects the addition" "$($B plan reject --as owner --reason 'C is out of scope')" "^PLAN v2 rejected"
+ok "the owner rejects the addition" "$($B plan reject --version $(PV) --as owner --reason 'C is out of scope')" "^PLAN v2 rejected"
 ok "the rejected addition reaches its author in the work phase" "$($B status --as A2)" "^PLAN REJECTED by the owner: C is out of scope."
 $B plan submit add.txt --as A2 >/dev/null
-ok "an approved addition adds exactly its modules and tasks" "$($B plan approve --as owner)" "^PLAN v3 APPROVED: 1 modules and 2 tasks created, 0 checks left as drafts. The board is in the work phase.$"
+ok "an approved addition adds exactly its modules and tasks" "$($B plan approve --version $(PV) --as owner)" "^PLAN v3 APPROVED: 1 modules and 2 tasks created, 0 checks left as drafts. The board is in the work phase.$"
 ok "the new task is on the board" "$($B show TA3 --as owner)" "Reset password"
 ok "the new module is on the board" "$($B module list)" "^C  paths src/orders"
 printf 'project: More\nmodule A\n--TA5: x | files: src/auth/x.py | size: S\n' > $T/proj/add2.txt
@@ -284,7 +289,7 @@ ok "an addition must continue the module's numbering" "$($B plan submit add2.txt
 printf 'project: More\nmodule A\n--TA4: Needs TA3 | files: src/auth/n.py | needs: TA3 | size: S\n' > $T/proj/add3.txt
 $B plan submit add3.txt --as A2 >/dev/null
 $B remove TA3 --as owner >/dev/null
-out=$($B plan approve --as owner)
+out=$($B plan approve --version $(PV) --as owner)
 ok "an addition is checked again when it is approved" "$out" "TA4 needs TA3, which does not exist"
 ok "... and nothing is created" "$out" "nothing was created"
 ok "... TA4 is not on the board" "$($B show TA4 --as owner 2>&1)" "REFUSED"
@@ -304,7 +309,7 @@ $B status --as A1 >/dev/null
 cp $P/good.plan $T/proj/plan.txt
 $B plan submit plan.txt --as A1 >/dev/null
 ok "a waiting plan is in the owner's status" "$($B status --as owner)" "^PLAN v1 is waiting: board plan show --owner$"
-$B plan approve --with-checks --as owner >/dev/null
+$B plan approve --version $(PV) --with-checks --as owner >/dev/null
 no "a board with nothing to decide shows no footer" "$($B status --as owner)" "To approve"
 $B add "Idea" --files src/auth/idea.py --as A2 >/dev/null
 out=$($B status --as owner)
@@ -336,7 +341,7 @@ printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/a
 out=$($HA1 $B plan submit p.txt)
 ok "hardened mode: the planner's line for the owner keeps --owner" "$out" "^Tell the owner: board plan show --owner$"
 no "hardened mode: agents' own hints still drop --as" "$($HA1 $B prompt)" "--as A1"
-$B plan approve --as owner >/dev/null
+$B plan approve --version $(PV) --as owner >/dev/null
 $B remove TA2 --as owner >/dev/null
 printf 'project: P\nmodule A\n--TA2: again | files: src/auth/c.py | size: S\n----check: true\n' > $T/proj/q.txt
 ok "a removed task's ID is never reused by a plan" "$($HA1 $B plan submit q.txt)" "^line 3: TA2 comes before TA3$"

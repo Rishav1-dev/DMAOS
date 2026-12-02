@@ -2,7 +2,7 @@
 # Tests for R6 enforced identity: verified who(), sub-agent families, and the root service end to end.
 # Throwaway databases and folders under /tmp only. Creates no users and never runs setup.sh.
 # The service part needs root and the standard `nobody` user (it plays the agent); it is skipped otherwise.
-#   sh DMAOS-staging/DMAOS/tests/test_r6.sh
+#   sh tests/test_r6.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"

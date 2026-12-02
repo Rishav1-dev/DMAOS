@@ -15,11 +15,13 @@ import fcntl
 import os
 import pwd
 import re
+import resource
 import shlex
 import sqlite3
 import subprocess
 import sys
 
+AGENT_NPROC = 100  # most processes one agent user may have
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -91,17 +93,37 @@ def holding(db):
     return out
 
 
+def proc_id(pid):
+    """(uid, start time in clock ticks since boot) of a process: a reused pid has another start time."""
+    uid = os.stat("/proc/%d" % pid).st_uid
+    with open("/proc/%d/stat" % pid) as f:
+        start = f.read().rsplit(")", 1)[1].split()[19]
+    return uid, start
+
+
 def live_sessions(folder):
-    """Users whose recorded session process is still running the MCP server."""
+    """Users whose recorded session process is still running the MCP server: the lease holds the pid and its start
+    time; it counts only if that process has the same start time, the agent's uid (or root, in the instant before the drop)
+    and the MCP server cmdline."""
     out = set()
     for name in os.listdir(folder):
         if not AGENT_RE.match(name):
             continue
         try:
-            pid = int(open(os.path.join(folder, name)).read().strip())
+            parts = open(os.path.join(folder, name)).read().split()
+            pid = int(parts[0])
+            uid, start = proc_id(pid)
+            agent_uid = pwd.getpwnam(name).pw_uid
+            if len(parts) > 1:
+                # the same process (pid and start time). It is still root for a moment after the lock is released
+                # (the exec into setpriv, before it drops to the agent): that window counts as the session too
+                if parts[1] != start or uid not in (agent_uid, 0):
+                    continue
+            elif uid != agent_uid:  # an old lease without a start time: only the agent's own process counts
+                continue
             if b"mcp_server" in open("/proc/%d/cmdline" % pid, "rb").read():
                 out.add(name)
-        except (OSError, ValueError):
+        except (OSError, ValueError, IndexError, KeyError):
             pass
     return out
 
@@ -154,7 +176,8 @@ def main(argv):
             die("could not create %s" % user)
         how = "new"
     with open(os.path.join(folder, user), "w") as f:
-        f.write(str(os.getpid()))  # exec keeps this pid: the lease lives exactly as long as the session
+        # exec keeps this pid and its start time: the lease lives exactly as long as the session
+        f.write("%d %s" % (os.getpid(), proc_id(os.getpid())[1]))
     # the lock stays held until the exec below (Python's files close on exec): until then this lease's process is
     # not yet the MCP server, so a session starting now must wait instead of seeing this agent as free
     try:
@@ -165,6 +188,10 @@ def main(argv):
     sys.stderr.flush()
     pw = pwd.getpwnam(user)
     os.chdir(p["PROJECT"])
+    try:  # the agent's processes (the session and what it starts) cannot fork-bomb the container
+        resource.setrlimit(resource.RLIMIT_NPROC, (AGENT_NPROC, AGENT_NPROC))
+    except (ValueError, OSError) as e:
+        sys.stderr.write("dmaos-connect: could not limit processes: %s\n" % e)
     os.execv("/usr/bin/setpriv", ["setpriv", "--reuid", user, "--regid", str(pw.pw_gid), "--init-groups",
                                   "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8",
                                   "DMAOS_PROJECT=" + p["PROJECT"],

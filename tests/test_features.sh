@@ -1,7 +1,7 @@
 #!/bin/sh
 # Feature tests for the board: auto-next, automatic diffs, inactivity takeover, commit guard, sub-agent names,
 # dashboard server. Uses throwaway databases and a throwaway project folder; touches nothing real.
-#   sh DMAOS-staging/DMAOS/tests/test_features.sh
+#   sh tests/test_features.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"

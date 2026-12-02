@@ -197,7 +197,7 @@ if want install; then
   echo "== install: setup.sh puts dmaos-connect (root only) and the MCP server (readable by agents) in place"
   S=$(cat $SRC/setup/setup.sh)
   ok "the code copy includes both new files" "$(sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh)" "dmaos_connect.py.*mcp_server.py\|mcp_server.py.*dmaos_connect.py"
-  ok "dmaos-connect is installed to /usr/local/sbin" "$S" 'cp "$SRC/setup/dmaos_connect.py" "$CONNECT"'
+  ok "dmaos-connect is installed to /usr/local/sbin (from the installed, root-owned copy, not SRC again)" "$S" 'cp "$CODE/setup/dmaos_connect.py" "$CONNECT"'
   ok "... root only (0700)" "$S" 'chmod 0700 "$CONNECT"'
   ok "the MCP server is installed for agents to run (0644)" "$S" 'chmod 0644 "$MCPSERVER"'
   ok "install runs it" "$(grep -n 'install_client; ' $SRC/setup/setup.sh)" "install_connect"

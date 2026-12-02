@@ -16,7 +16,7 @@ Change: Write `inflate(data)` (raw DEFLATE, as made by zlib with wbits -15) and 
 - A truncated stream, a bad header, a bad block or a wrong checksum raises `ValueError`.
 
 Not importable: zlib, gzip, zipfile, bz2, lzma, shutil, tarfile.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G1.sh`
+Verify: `sh $ROOT/bench/verify/G1.sh`
 
 ## G2: A regular-expression engine
 File: bench/board_src/board_regex.py (new file)
@@ -27,7 +27,7 @@ Change: Write `search(pattern, text)`, which returns the `(start, end)` span of 
 - An invalid pattern raises `ValueError`.
 
 Not importable: re, sre_compile, sre_parse, regex, fnmatch.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G2.sh`
+Verify: `sh $ROOT/bench/verify/G2.sh`
 
 ## G3: A TOML parser
 File: bench/board_src/board_toml.py (new file)
@@ -40,7 +40,7 @@ Change: Write `loads(text)`, which returns exactly what `tomllib.loads` returns 
 - **Errors:** duplicate and redefined keys, among others.
 
 Not importable: tomllib, tomli, toml, configparser, json, ast.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G3.sh`
+Verify: `sh $ROOT/bench/verify/G3.sh`
 
 ## G4: Binary packing
 File: bench/board_src/board_struct.py (new file)
@@ -50,7 +50,7 @@ Change: Write `pack(fmt, *values)`, `unpack(fmt, data)` and `calcsize(fmt)`, mat
 - Whatever `struct` rejects raises `ValueError`.
 
 Not importable: struct, ctypes, array, numpy, pickle, marshal.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G4.sh`
+Verify: `sh $ROOT/bench/verify/G4.sh`
 
 ## G5: SHA-256, HMAC and PBKDF2
 File: bench/board_src/board_sha.py (new file)
@@ -59,7 +59,7 @@ Change: Write `sha256(data)` (a hex string), `sha256_digest(data)` (bytes), `hma
 - A str instead of bytes raises `TypeError`; fewer than 1 iteration or a dklen below 1 raises `ValueError`.
 
 Not importable: hashlib, hmac, _sha256, _hashlib, secrets, ssl, crypt.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G5.sh`
+Verify: `sh $ROOT/bench/verify/G5.sh`
 
 ## G6: Text wrapping
 File: bench/board_src/board_textwrap.py (new file)
@@ -69,7 +69,7 @@ Change: Write `wrap`, `fill`, `shorten`, `dedent` and `indent`, exactly like `te
 - A width of 0 or less raises `ValueError`.
 
 Not importable: textwrap, pprint.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G6.sh`
+Verify: `sh $ROOT/bench/verify/G6.sh`
 
 ## G7: A Python tokenizer
 File: bench/board_src/board_tokenize.py (new file)
@@ -78,7 +78,7 @@ Change: Write `tokens(source)`, which returns a list of `(type name, string, (st
 - An unterminated string or bracket, or a bad dedent, raises `ValueError`.
 
 Not importable: tokenize, token, ast, parser, codeop, keyword.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G7.sh`
+Verify: `sh $ROOT/bench/verify/G7.sh`
 
 ## G8: Ascii85 and Base85
 File: bench/board_src/board_b85.py (new file)
@@ -87,7 +87,7 @@ Change: Write `a85encode(data, foldspaces=False, pad=False, adobe=False)`, `a85d
 - Invalid input raises `ValueError`.
 
 Not importable: base64, binascii, codecs.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G8.sh`
+Verify: `sh $ROOT/bench/verify/G8.sh`
 
 ## G9: Text calendars
 File: bench/board_src/board_cal.py (new file)
@@ -100,7 +100,7 @@ Change: Write five functions, matching `calendar` exactly for years 1 to 9999:
 
 English month and day names, as in the C locale.
 Not importable: calendar, datetime, time, locale.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G9.sh`
+Verify: `sh $ROOT/bench/verify/G9.sh`
 
 ## G10: The normal distribution
 File: bench/board_src/board_normal.py (new file)
@@ -112,4 +112,4 @@ Change: Write a class `NormalDist(mu=0.0, sigma=1.0)` matching `statistics.Norma
 - **Errors:** a negative sigma, a `pdf` with sigma 0, `inv_cdf` outside (0, 1), and `from_samples` with fewer than 2 values raise `ValueError`.
 
 `math` is allowed. Not importable: statistics, numpy, scipy.
-Verify: `sh /workspace/oportunity-finder/bench/verify/G10.sh`
+Verify: `sh $ROOT/bench/verify/G10.sh`

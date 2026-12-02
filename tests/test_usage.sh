@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests for the usage log (characters printed and typed, per command, task and agent).
-#   sh DMAOS-staging/DMAOS/tests/test_usage.sh
+#   sh tests/test_usage.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"

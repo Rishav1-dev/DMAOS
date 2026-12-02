@@ -2,9 +2,9 @@
 
 Ten independent tasks, used unchanged by every arm of the benchmark. Version 3 (2026-11-24: T7 to T10 added, each task is a `## T<N>:` heading so the board's brief can carry it with `--ctx`). Version 2: the first version's tasks were so small that one agent did all six in 20 seconds. These are sized so one agent needs several minutes for each.
 
-- Agents work on a **copy** of the board's code in `bench/board_src/`, never on the live board in `DMAOS-staging/DMAOS/`. A broken edit then cannot stop the board the agents are using.
-- `File` paths are relative to the project root `/workspace/oportunity-finder/`.
-- Each Verify command runs a test script from `DMAOS-staging/DMAOS/tests/bench_verify/` (copied to `bench/verify/` by the setup). It prints `T<N> ok` when the task is done and fails with a message before that. **Do not edit the verify scripts.** You may read one to see exactly what is checked.
+- Agents work on a **copy** of the board's code in `bench/board_src/`, never on the live board in `$DMAOS/`. A broken edit then cannot stop the board the agents are using.
+- `File` paths are relative to the project root `$ROOT/`.
+- Each Verify command runs a test script from `$DMAOS/tests/bench_verify/` (copied to `bench/verify/` by the setup). It prints `T<N> ok` when the task is done and fails with a message before that. **Do not edit the verify scripts.** You may read one to see exactly what is checked.
 - No task needs another, and no two tasks touch the same file. Any order and any split between agents works.
 - No task touches `board.py` or the review flow.
 - Seven tasks are Python and three are JavaScript. Use the standard library only (no installs).
@@ -19,7 +19,7 @@ Change: Write `parse_cron(expr)` and `next_run(expr, after)`.
 - `next_run` returns the first `datetime` strictly after `after` (seconds dropped) that matches.
 - When both day of month and weekday are restricted (neither is `*`), a day matches if EITHER matches; otherwise both must match.
 - If nothing matches within 5 years (for example 30 February), raise `ValueError`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T1.sh`
+Verify: `sh $ROOT/bench/verify/T1.sh`
 
 ## T2: HTTP Range header parsing for the dashboard server
 File: bench/board_src/board_web.py
@@ -29,7 +29,7 @@ Change: Add an exception class `RangeNotSatisfiable(ValueError)` and a function 
 - A spec whose start is at or past `size`, or a suffix of `-0`, is unsatisfiable and skipped. When no spec is satisfiable, raise `RangeNotSatisfiable`. A file of size 0 satisfies nothing.
 - Malformed input raises a plain `ValueError` (never `RangeNotSatisfiable`): wrong unit, an empty spec, letters, a backwards range, `-` alone, three numbers, or more than 10 specs.
 - The result is sorted, and overlapping or touching ranges are merged (`0-9,5-20,21-30` gives `[(0, 30)]`).
-Verify: `sh /workspace/oportunity-finder/bench/verify/T2.sh`
+Verify: `sh $ROOT/bench/verify/T2.sh`
 
 ## T3: gitignore-style path patterns for the commit guard's allow list
 File: bench/board_src/board_extra.py
@@ -40,7 +40,7 @@ Change: Add `path_matches(pattern, path)` and `filter_paths(patterns, paths)`.
 - A pattern that matches a folder also matches everything inside it. A trailing `/` (`build/`) matches folders only, so it never matches a file named `build`.
 - `path_matches` returns `True` or `False`.
 - `filter_paths` applies the patterns in order to each path. A pattern starting with `!` un-selects what it matches, and the last matching pattern wins. It returns the selected paths in their input order.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T3.sh`
+Verify: `sh $ROOT/bench/verify/T3.sh`
 
 ## T4: Read pytest and unittest output so `board verify` can report counts and the failing line
 File: bench/board_src/board_v3.py
@@ -48,7 +48,7 @@ Change: Add `summarize_test_output(text)`. It returns a dict with these keys: `t
 - **pytest:** the counts and seconds come from the final summary line (`== 2 failed, 10 passed, 1 skipped, 1 error in 3.21s ==`; `error`/`errors` both count; words such as `warnings` or `xfailed` are ignored). `failures` lists the `FAILED` and `ERROR` lines of the short test summary, in order. `test` is the node id, and `file` is the part before the first `::`. `line` is the number in the LAST line of that test's traceback section that starts with `<file>:<number>:`, or `None` if there is none. A section starts with a header like `____ test_three ____`, `____ TestB.test_parse ____` (node id `...::TestB::test_parse`) or `____ ERROR at setup of test_db ____`.
 - **unittest:** counts come from `Ran N tests in S s` and the closing `OK` / `OK (skipped=1)` / `FAILED (failures=1, errors=1, skipped=1)` line; passed is N minus the others. `failures` lists the `FAIL:` and `ERROR:` blocks in order. `test` is the text after `FAIL: ` or `ERROR: `, and `file` and `line` come from the LAST `File "...", line N` of that block.
 - **Any other text** gives `tool` `None`, zero counts, `seconds` `None` and no failures.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T4.sh`
+Verify: `sh $ROOT/bench/verify/T4.sh`
 
 ## T5: Dependency order for the dashboard's task graph
 File: bench/board_src/dashboard/lib.js
@@ -59,7 +59,7 @@ Change: Add `topoOrder(tasks)` and export it in the `api` object. Tasks look lik
 - `blocked` lists, in the same id order, the tasks that can never run because of a cycle (a task needing itself included) or because they need such a task.
 - `levels` maps each ordered id to 0 if it needs nothing that counts, otherwise to 1 more than the highest level it needs.
 - An empty or missing list gives `{ order: [], blocked: [], levels: {} }`. The input must not be changed.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T5.sh`
+Verify: `sh $ROOT/bench/verify/T5.sh`
 
 ## T6: An agent timeline (who worked on what, and when) for the dashboard
 File: bench/board_src/dashboard/timeline.js (new file)
@@ -70,7 +70,7 @@ Change: Create `buildTimeline(events, now)`. Events look like `{ ts, actor, kind
 - A closing event with nothing open, and any other kind of event, is ignored. A segment still open gets `end = now` and `open: true`.
 - It returns `{ lanes }`: one lane per actor that has at least one segment, sorted by name, as `{ agent, busy, segments }`. `segments` are sorted by start, each shaped `{ task, kind, start, end, seconds, open }`, and `busy` is the sum of their seconds.
 - Export it with `module.exports` when `module` exists, and as `window.BoardTimeline` in a browser (the same pattern as `lib.js`). The input must not be changed.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T6.sh`
+Verify: `sh $ROOT/bench/verify/T6.sh`
 
 ## T7: Semantic versions and version ranges
 File: bench/board_src/board_semver.py (new file)
@@ -81,7 +81,7 @@ Change: Write `parse_version(s)`, `compare(a, b)` and `satisfies(version, range)
 - `satisfies` tests a range. `||` separates alternatives (any may match); inside an alternative, comparators separated by spaces must all match. A comparator is `>=`, `<=`, `>`, `<` or `=` followed by a full version, a bare full version (exact match), `^1.2.3` (at least that, below the next major; for `0.x` below the next minor; for `0.0.x` below the next patch), `~1.2.3` (at least that, below the next minor), a bare x-range `1.2.x` or `1.x`, or `*` (anything).
 - Plain precedence decides prerelease versions (no special prerelease rule).
 - An empty range or empty alternative, a partial version after `^`, `~` or an operator, an x-range with an operator, a lone operator and any other token raise `ValueError`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T7.sh`
+Verify: `sh $ROOT/bench/verify/T7.sh`
 
 ## T8: Human durations for timeouts and reports
 File: bench/board_src/board_duration.py (new file)
@@ -90,7 +90,7 @@ Change: Write `parse_duration(text)` and `format_duration(seconds)`.
 - It also accepts ISO 8601 durations of the form `P[nD][T[nH][nM][nS]]` (`PT1H30M`, `P1DT2H`, `PT0.5S`), also in lower case. At least one part is needed, and a `T` needs a time part after it.
 - A number without a unit, an unknown unit, a sign, a repeated unit, text left over, `P` or `PT` alone, hours before the `T` and days after it raise `ValueError`.
 - `format_duration` rounds to whole seconds and writes the non-zero parts as `1d 2h 3m 4s`, separated by single spaces; zero gives `0s`. A negative number or a non-number raises `ValueError`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T8.sh`
+Verify: `sh $ROOT/bench/verify/T8.sh`
 
 ## T9: CSV import and export for the dashboard
 File: bench/board_src/dashboard/csv.js (new file)
@@ -100,7 +100,7 @@ Change: Write `parseCSV(text, opts)`, `toCSV(rows)` and `toObjects(text)`, expor
 - An unterminated quoted field, or text right after a closing quote (other than a separator or line end), throws an `Error`.
 - `toCSV` joins rows with CRLF and fields with `,`. `null` and `undefined` become empty, and other values use `String()`. A field containing `,`, `"`, CR or LF, or starting or ending with whitespace, is quoted with inner `"` doubled. `toCSV([])` is `''`.
 - `toObjects` uses the first row as the header and returns one object per later row. Missing cells are `''` and extra cells are ignored; input with no data rows gives `[]`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T9.sh`
+Verify: `sh $ROOT/bench/verify/T9.sh`
 
 ## T10: A small Markdown renderer for task briefs on the dashboard
 File: bench/board_src/board_markdown.py (new file)
@@ -112,4 +112,4 @@ Change: Write `render(md)`, returning HTML for this subset, with the blocks join
 - **Inline (headings, paragraphs and list items):** backtick spans become `<code>` (escaped, nothing formatted inside); `**x**` becomes `<strong>`; `*x*` becomes `<em>`; `[text](url)` becomes `<a href="url">text</a>`.
 - **Links:** the url may be `http://`, `https://`, `/...`, `#...` or a relative path without a scheme. Any other url (`javascript:`) gives the text alone.
 - **Escaping:** `&`, `<`, `>` and `"` are escaped everywhere outside the generated tags, urls included. Empty or blank input gives `''`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/T10.sh`
+Verify: `sh $ROOT/bench/verify/T10.sh`

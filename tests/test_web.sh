@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for the dashboard's Diffs data (board_web.py): each task shows only its own files, and changes no task
 # declared are listed apart. Throwaway board under /tmp.
-#   sh DMAOS-staging/DMAOS/tests/test_web.sh
+#   sh tests/test_web.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"

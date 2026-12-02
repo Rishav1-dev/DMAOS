@@ -1,10 +1,11 @@
 #!/bin/sh
+DMAOS_DIR=$(cd "$(dirname "$0")/.." && pwd)  # this repository
 # The 28-task run: T1-T10, W1-W4, L1-L6, X1-X8, added WITHOUT modules. Naming the team at the end makes the board
 # share them out itself (automatic balancing). Owner only, as root. Run bench_setup.sh first; the board must be empty.
-#   sh /workspace/oportunity-finder/DMAOS-staging/DMAOS/tests/bench_board_setup_all.sh A1,A2
-cd /workspace/oportunity-finder
+#   sh tests/bench_board_setup_all.sh A1,A2
+cd "${BENCH_ROOT:-/workspace/project}"
 TEAM=${1:-A1,A2}
-D=DMAOS-staging/DMAOS/tests
+D=$DMAOS_DIR/tests
 for v in bench/verify/*.sh; do sh $v >/dev/null 2>&1 && { echo "$v already passes: run bench_setup.sh first."; exit 1; }; done
 if ! board status | grep -q "no tasks yet"; then echo "The board is not empty: board admin reset-board --yes"; exit 1; fi
 board setting auto_balance on --as owner >/dev/null

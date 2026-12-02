@@ -1,5 +1,5 @@
 // Tests for the VS Code owner guard (vscode/dmaos-owner-guard): which files warn, the texts, the package.
-//   node DMAOS-staging/DMAOS/tests/test_guard_ext.js
+//   node tests/test_guard_ext.js
 'use strict';
 const assert = require('assert');
 const path = require('path');

@@ -1,8 +1,9 @@
 #!/bin/sh
+DMAOS_DIR=$(cd "$(dirname "$0")/.." && pwd)  # this repository
 # Puts the ten benchmark tasks on the live board in three balanced modules (each mixes big and small tasks). Owner only,
 # as root. Run bench_setup.sh first. The board must be empty (if not: board admin reset-board --yes).
-#   sh /workspace/oportunity-finder/DMAOS-staging/DMAOS/tests/bench_board_setup.sh
-cd /workspace/oportunity-finder
+#   sh tests/bench_board_setup.sh
+cd "${BENCH_ROOT:-/workspace/project}"
 for n in 1 2 3 4 5 6 7 8 9 10; do
   if sh bench/verify/T$n.sh >/dev/null 2>&1; then
     echo "T$n already passes: bench/ still holds an earlier run's code. Run bench_setup.sh first."
@@ -23,7 +24,7 @@ board module assign A2 M2 --as owner >/dev/null
 board module assign A3 M3 --as owner >/dev/null
 add() {  # title, module, file, task number (the board numbers tasks in this order: T1 to T10)
   board add "$1" --module $2 --files "$S/$3" --brief "Edit only $S/$3. The task text is below. Check: sh bench/verify/T$4.sh" \
-    --ctx "DMAOS-staging/DMAOS/tests/BENCHMARK_TASKS.md#T$4:" --as owner >/dev/null
+    --ctx "$DMAOS_DIR/tests/BENCHMARK_TASKS.md#T$4:" --as owner >/dev/null
 }
 add "T1 cron parser" M3 board_cron.py 1
 add "T2 Range header parsing" M3 board_web.py 2

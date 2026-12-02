@@ -128,14 +128,23 @@ def write_secret(path, text, uid=None, gid=None):
     """Write a secret file that only its owner can read."""
     d = os.path.dirname(path) or "."
     os.makedirs(d, mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text + "\n")
-    if uid is not None:
-        os.chown(tmp, uid, gid)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    # A fresh, unpredictable temp name created exclusively (mkstemp uses O_EXCL), and ownership/mode set
+    # on the open descriptor, so a link planted in the folder can never redirect the write or the chown.
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w") as f:
+            if uid is not None:
+                os.fchown(f.fileno(), uid, gid)
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _enroll(con, name, user, file):

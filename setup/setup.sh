@@ -34,6 +34,7 @@ umask 022
 
 ME=$(cd "$(dirname "$0")" && pwd)
 SRC=${SRC:-$(cd "$ME/.." && pwd)}                 # the board folder (board.py lives here)
+PROJECT_GIVEN=${PROJECT:+1}
 PROJECT=${PROJECT:-$(cd "$SRC/../.." && pwd)}
 BOARD_OUT=${BOARD_OUT:-$SRC}
 AGENTS=${AGENTS:-"agent1 agent2"}
@@ -109,10 +110,32 @@ die()  { say "STOP: $*" >&2; exit 1; }
 
 need_root() { [ "$(id -u)" = 0 ] || die "run as root from the Docker Desktop Exec tab"; }
 
+check_src() {  # root copies SRC into the installed code: it must not be a place an agent can write
+  why=""
+  rs=$(cd "$SRC" 2>/dev/null && pwd -P) || rs=$SRC
+  rp=$(cd "$PROJECT" 2>/dev/null && pwd -P) || rp=$PROJECT
+  if [ "$rp" != / ]; then case "$rs/" in "$rp"/*) why="$SRC is inside the project folder $PROJECT, which agents can write" ;; esac; fi
+  for d in "$SRC" "$SRC/setup" "$SRC/dashboard"; do
+    if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+      why="$d is writable by a group or by everyone (an agent could change what root installs)"
+    fi
+  done
+  [ -n "$why" ] || return 0
+  if [ $YES = 1 ]; then
+    die "refusing to install from $SRC: $why. Use a copy outside the project that only root can write, for example: cp -r <board folder> /opt/dmaos-src && chmod -R go-w /opt/dmaos-src, then run its setup.sh"
+  fi
+  warn "$why: setup.sh will refuse to install (--yes) from here; use a root-owned copy outside the project"
+}
+
 preflight() {
   need_root
   [ -f "$SRC/board.py" ] || die "no board.py in $SRC"
   [ -d "$PROJECT" ] || die "PROJECT $PROJECT does not exist (set PROJECT=...)"
+  safe_tree "$PROJECT" PROJECT; safe_tree "$BOARD_OUT" BOARD_OUT
+  if [ -f "$CONFDIR/board.env" ] && [ -z "$PROJECT_GIVEN" ]; then
+    die "already installed ($CONFDIR/board.env exists) and PROJECT was not given: the guessed project folder $PROJECT could be wrong. Use 'setup.sh update', or run install with PROJECT=, BOARD_OUT= and SRC= from $CONFDIR/board.env"
+  fi
+  check_src
   command -v useradd >/dev/null || die "useradd missing"
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "python 3.9 or newer is needed (Popen user=)"
   say "Source (board folder): $SRC"
@@ -199,9 +222,9 @@ install_code() {
   fi
   plan "copy $CODE_FILES dashboard/ setup/ to $CODE"
   if [ $YES = 1 ]; then
-    tmp=$(mktemp -d)
-    stage_code "$tmp"
-    rm -rf "$CODE.new"; mv "$tmp" "$CODE.new"
+    if [ -n "${STAGED:-}" ]; then tmp=$STAGED   # update: install exactly the tree whose diff the owner just read
+    else tmp=$(mktemp -d); stage_code "$tmp"; fi
+    rm -rf "$CODE.new"; mv "$tmp" "$CODE.new"; STAGED=''
     [ -d "$CODE" ] && { rm -rf "$CODE.old"; mv "$CODE" "$CODE.old"; }
     mv "$CODE.new" "$CODE"
     chown -R root:boardsvc "$CODE"
@@ -357,7 +380,16 @@ setgid_dirs() {  # dir: every folder keeps group dmaos for new files. Run as gro
   setpriv --regid dmaos --clear-groups -- find "$1" -type d -exec chmod g+s {} +
 }
 
+safe_tree() {  # dir name: the installer runs chgrp/chmod -R on the project and BOARD_OUT, never on a system folder
+  r=$(cd "$1" 2>/dev/null && pwd -P) || r=$1
+  case "$r" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/usr/*|/var|/var/lib|/workspace|/etc/*|/proc/*|/sys/*|/dev/*|/bin/*|/sbin/*|/lib/*|/boot/*|"$CODE"|"$CODE"/*)
+      die "refusing: $2=$1 resolves to $r, a system folder; the installer would change the group and mode of everything under it" ;;
+  esac
+}
+
 project_perms() {
+  safe_tree "$PROJECT" PROJECT; safe_tree "$BOARD_OUT" BOARD_OUT
   say "Project folders: group dmaos, group-writable, new files keep the group (setgid dirs; no world-writable):"
   for d in "$PROJECT" "$BOARD_OUT"; do
     case "$d" in "$PROJECT"/*) continue ;; esac   # already covered by the project
@@ -378,19 +410,19 @@ install_client() {
     [ $YES = 1 ] && readlink "$CLIENT" > "$CONFDIR/board.previous-link"
   fi
   run rm -f "$CLIENT"
-  run cp "$SRC/setup/board_client.py" "$CLIENT"
+  run cp "$CODE/setup/board_client.py" "$CLIENT"   # the installed copy (root-owned), never SRC again
   run chown root:root "$CLIENT"
   run chmod 0755 "$CLIENT"
 }
 
 install_connect() {
   say "Agent connection: $CONNECT (root only) and the MCP server $MCPSERVER (agents run it as themselves):"
-  run cp "$SRC/setup/dmaos_connect.py" "$CONNECT"
+  run cp "$CODE/setup/dmaos_connect.py" "$CONNECT"
   run chown root:root "$CONNECT"
   run chmod 0700 "$CONNECT"
   run mkdir -p "$MCPDIR"
   run chmod 0755 "$MCPDIR"
-  run cp "$SRC/setup/mcp_server.py" "$MCPSERVER"
+  run cp "$CODE/setup/mcp_server.py" "$MCPSERVER"
   run chown root:root "$MCPSERVER"
   run chmod 0644 "$MCPSERVER"
 }
@@ -471,17 +503,44 @@ dash_running() {
   tr '\0' ' ' < "/proc/$dpid/cmdline" 2>/dev/null | grep -q "board.py serve"
 }
 
+port_holder() {  # port: who listens on it now ("user (pid N: command)"), empty when nobody does
+  hex=$(printf '%04X' "$1"); line=''
+  for f in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$f" ] || continue
+    l=$(awk -v h=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == h { print $8, $10; exit }' "$f")
+    if [ -n "$l" ]; then line=$l; break; fi
+  done
+  [ -n "$line" ] || return 0
+  hu=${line% *}; hi=${line#* }; hp=''
+  for fd in /proc/[0-9]*/fd/*; do
+    if [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$hi]" ]; then hp=${fd#/proc/}; hp=${hp%%/*}; break; fi
+  done
+  hn=$(getent passwd "$hu" 2>/dev/null | cut -d: -f1); hn=${hn:-uid $hu}
+  if [ -n "$hp" ]; then echo "$hn (pid $hp: $(tr '\0' ' ' < "/proc/$hp/cmdline" 2>/dev/null | cut -c1-80))"
+  else echo "$hn"; fi
+}
+
+dashboard_taken() {  # the port is held by something that is not the dashboard: stop loudly, never run beside a squatter
+  who=$(port_holder "$DASH_PORT")
+  [ -n "$who" ] || return 1
+  die "dashboard port $DASH_PORT is already in use by $who, so the real dashboard cannot start. What answers there is NOT the board's dashboard: do not trust it. Stop that process (kill it as root), then run: board service restart --yes"
+}
+
 start_dashboard() {
   if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"; return 0; fi
   plan "start the dashboard (read-only, as boardsvc) on port $DASH_PORT"
   if [ $YES = 1 ]; then
+    dashboard_taken || true
     runuser -u boardsvc -- sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$DASHPID" \
-      env HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
+      env -i PATH="$PATH" LANG=C.UTF-8 HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
       BOARD_PROJECT_NAME="$ACTIVE_NAME" \
       setsid python3 "$CODE/board.py" serve --host 0.0.0.0 --port "$DASH_PORT" </dev/null >>"$LOGDIR/dashboard.out" 2>&1 &
     i=0; while [ $i -lt 15 ] && ! dash_running; do sleep 0.2; i=$((i + 1)); done
     if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"
-    else warn "the dashboard did not start (is port $DASH_PORT in use?); see $LOGDIR/dashboard.out"; fi
+    else
+      dashboard_taken || true
+      die "the dashboard did not start; see $LOGDIR/dashboard.out"
+    fi
   fi
 }
 
@@ -508,7 +567,7 @@ smoke() {
   [ $YES = 1 ] || return 0
   say "Smoke test:"
   for a in $AGENTS; do
-    printf '  %s: ' "$a"; runuser -u "$a" -- "$CLIENT" whoami 2>&1 | head -1
+    printf '  %s: ' "$a"; runuser -u "$a" -- env -i PATH="$PATH" HOME="/home/$a" LANG=C.UTF-8 "$CLIENT" whoami 2>&1 | head -1
   done
 }
 
@@ -534,7 +593,8 @@ EOF
 
 try_as() {  # user expectation(yes|no) description command...
   u=$1; want=$2; what=$3; shift 3
-  if runuser -u "$u" -- "$@" >/dev/null 2>&1; then got=yes; else got=no; fi
+  # a reset environment: nothing of the owner's shell (BOARD_OWNER_ID, tokens ...) reaches an agent-uid process
+  if runuser -u "$u" -- env -i PATH="$PATH" HOME="/home/$u" LANG=C.UTF-8 "$@" >/dev/null 2>&1; then got=yes; else got=no; fi
   if [ "$got" = "$want" ]; then say "  ok    $u $what"; else say "  FAIL  $u $what (expected $want, got $got)"; FAILS=$((FAILS + 1)); fi
 }
 
@@ -690,7 +750,7 @@ case "$CMD" in
     case " $AGENTS " in *" $ARG "*) ;; *) AGENTS="$AGENTS $ARG" ;; esac
     users; write_conf
     if [ $YES = 1 ]; then identities; else plan "issue the ID for A$n into $IDDIR/$ARG.id"; fi
-    say "Its Claude window entry uses: docker exec -i -u $ARG claude-safe-terminal ..."
+    say "Agents connect by themselves: board agent add help"
     ;;
   regen)
     need_root
@@ -701,18 +761,18 @@ case "$CMD" in
   update)
     need_root
     [ -d "$CODE" ] || die "not installed"
+    check_src
     tmp=$(mktemp -d); stage_code "$tmp"
     say "Diff from the installed code ($CODE) to the source ($SRC):"
     diff -ru -x INSTALLED.md5 "$CODE" "$tmp" || true
-    rm -rf "$tmp"
     if [ $YES = 1 ]; then
-      install_code
+      STAGED=$tmp; install_code   # the staged tree that was diffed, not a second copy from SRC
       # remember the source folder (board update uses it) and refresh the client (/usr/local/bin/board)
       if grep -q '^SRC=' "$CONFDIR/board.env"; then sed -i "s|^SRC=.*|SRC=$SRC|" "$CONFDIR/board.env"
       else echo "SRC=$SRC" >> "$CONFDIR/board.env"; fi
       install_client; install_connect
       say "Load it with one command: board service restart --yes   (board update --yes does both next time)"
-    else say "Read the diff above. To install it: setup.sh update --yes"; fi
+    else rm -rf "$tmp"; say "Read the diff above. To install it: setup.sh update --yes"; fi
     ;;
   uninstall)
     need_root

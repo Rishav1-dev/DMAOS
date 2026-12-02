@@ -3,6 +3,8 @@
 'use strict';
 
 const REVIEW = ['IN REVIEW', 'TESTING', 'PASSED'];
+// The dashboard is not authenticated: only a plain task id may ever end up in a command the owner pastes.
+const TASK_ID = /^T[A-Z]*[0-9]+$/;
 
 function normPath(p) {
   let s = String(p || '').replace(/\\/g, '/');
@@ -23,7 +25,8 @@ function fileStatus(state, relPath, accepted) {
   for (const t of tasks) {
     if (!t || !Array.isArray(t.files) || !t.files.some((f) => owns(file, f))) continue;
     if (t.state === 'IN PROGRESS' && t.owner && t.owner !== 'owner') {
-      return { protect: true, task: t.id, claimCmd: 'board claim ' + t.id + ' --force --owner',
+      const ok = typeof t.id === 'string' && TASK_ID.test(t.id);
+      return { protect: true, task: t.id, claimCmd: ok ? 'board claim ' + t.id + ' --force --owner' : undefined,
         message: file + ' belongs to ' + t.id + ', claimed by ' + t.owner + '. Editing it now may clash with ' +
           t.owner + "'s work." };
     }

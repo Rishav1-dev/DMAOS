@@ -297,7 +297,7 @@ RULES = [
     _R(r"^Take one:  board claim (T[A-Z]*\d+) --as \S+\s+\(or just:.*$", r"Take one: board claim \1"),
     _R(r"^alive: \S+\. Board commands and file changes both count.*$", "alive (a task is reopened after quiet minutes)"),
     _R(r'^REFUSED: (T[A-Z]*\d+) must be tested by the other agent before it is pushed: .*$',
-       r'REFUSED: \1 needs another agent\'s test first: board submit \1 --how "..." --result "..."   (no code: board done \1 --no-review)'),
+       r'REFUSED: \1 needs another agent\'s test first: board submit \1 --how "..." --result "..."   (no files held: board done \1 --no-review)'),
 ]
 
 
@@ -1239,6 +1239,19 @@ def module_test(con, me, mod):
     return ids
 
 
+def send_back_drifted(con, me, ids, mod, key, bad):
+    """The held bytes are not the submitted bytes: back to the author, naming the paths; nothing is tested."""
+    gitmod.forget(con, key)
+    owners = sorted({core.all_tasks(con)[t]["owner"] or "" for t in ids} - {""})
+    reason = ("files changed after the submit (the reviewed diff is not what is on disk): %s. Do not edit files "
+              "after board submit; fix the work and submit again" % ", ".join(bad[:10]))[:420]
+    one = wrap_fail(core.cmd_fail, modules=False)
+    for tid in ids:
+        quiet(one, con, argparse.Namespace(id=tid, reason=reason, force=False, note="", check=0, at="", excerpt=""), me)
+    raise core.Refuse("review stopped: %s. %s %s back to %s." % (
+        reason.split(". ")[0], ", ".join(ids), "is" if len(ids) == 1 else "are", ", ".join(owners) or "the author"))
+
+
 def review_sheet(con, me, ids, mod):
     """Everything a reviewer needs in one printout: goals, the checks (run by the board now) and the stored diff."""
     tasks = core.all_tasks(con)
@@ -1248,7 +1261,11 @@ def review_sheet(con, me, ids, mod):
         key = gitmod.key_for(ids, mod)
         hold_ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("testing", "passed")] \
             if mod else ids
-        held = (key, sorted(gitmod.ensure_held(con, key, hold_ids)["files"]))
+        man = gitmod.ensure_held(con, key, hold_ids)["files"]
+        held = (key, sorted(man))
+        bad = gitmod.drift(con, hold_ids, man)
+        if bad:  # the author edited after submitting: the stored diff is not what would be tested and pushed
+            send_back_drifted(con, me, ids, mod, key, bad)
     for tid in ids:
         t = tasks[tid]
         if mod:
@@ -1391,6 +1408,14 @@ def wrap_done(orig):
         tid = core.norm_id(a.id)
         if not mod and gitmod.enabled() and getattr(a, "no_review", False) and tid in tasks \
                 and tasks[tid]["status"] == "claimed" and tasks[tid]["owner"] == me:
+            if me != "owner":
+                # --no-review would ship the agent's own bytes with nobody else looking at them: only a task
+                # that holds no files at all may close this way, and then nothing is shipped.
+                if gitmod.files_for(con, [tid]):
+                    raise core.Refuse("%s holds files, so it needs another agent's review: board submit %s --as %s "
+                                      "--result \"...\" --changed file1,file2 --how \"how to test it\"" % (tid, tid, me))
+                gitmod.forget(con, tid)
+                return orig(con, a, me)
             gitmod.forget(con, tid)  # a fresh hold of exactly what is finished now
             gitmod.ship(con, me, [tid], None, close=lambda result: orig(con, argparse.Namespace(
                 id=tid, force=False, no_review=True, result=(a.result or "") + (" | " if a.result else "") + result,
@@ -1537,6 +1562,7 @@ def batch_submit(con, a, me, mod):
     for tid in ids:
         t = core.all_tasks(con)[tid]
         changed = extra.capture_diffs(con, t, "submit")
+        gitmod.record_submit(con, tid, changed)
         quiet(core.cmd_submit, con, argparse.Namespace(id=tid, force=False, result=getattr(a, "result", "") or "",
                                                        changed=",".join(changed), how=getattr(a, "how", "") or
                                                        "the board runs each task's approved checks"), me)
@@ -1686,7 +1712,8 @@ def register(sub, cmd):
         s = sub.choices.get(name)
         if s is not None:
             s.set_defaults(fn=w(s.get_default("fn")))
-    for name, dest in (("claim", "ignore_files"), ("claim", "force"), ("done", "force"), ("release", "force"), ("unlock", "force"), ("test", "force")):
+    for name, dest in (("claim", "ignore_files"), ("claim", "force"), ("done", "force"), ("release", "force"), ("unlock", "force"), ("test", "force"),
+                       ("submit", "force"), ("pass", "force"), ("fail", "force"), ("add", "approved")):
         s = sub.choices.get(name)
         if s is not None and any(act.dest == dest for act in s._actions):
             s.set_defaults(fn=guard_owner_flags(s.get_default("fn"), (dest,)))

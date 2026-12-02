@@ -30,8 +30,9 @@ SENSITIVE = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_
 SENSITIVE_PATHS = [".githooks/", ".github/", ".gitattributes", ".gitmodules", "Dockerfile*", "*.sh", "*.ps1",
                    "Makefile", "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
                    "Pipfile.lock", "requirements*.txt", "Cargo.lock", "go.sum"]
-GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "core.fsmonitor=false",
+GIT = ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "core.fsmonitor=false",
        "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"]
+PATTERN_RE = re.compile(r"[*?\[\]:]|^!")  # characters git would read as a pathspec pattern or magic
 KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}$")
 RUN_RE = re.compile(r"^[0-9a-f]{16}$")
 TOKEN_RE = re.compile(r"(gh[pousr]_|github_pat_)[A-Za-z0-9_]+")
@@ -464,6 +465,10 @@ def attempt_push(c, key, man, s, message):
         return {"state": "held", "reason": "could not reach GitHub: %s" % err_text(c, p)}
     remote = tip(c, br)
     files = man["files"]
+    odd = sorted(f for f in files if PATTERN_RE.search(f))
+    if odd:  # the review and the commit must name the same files: no names git could read as patterns
+        return {"state": "held", "reason": "these names have characters git reads as patterns (* ? [ ] : or a "
+                                           "leading !): %s" % ", ".join(odd[:5])}
     if man["base"] and remote and remote != man["base"]:
         p = git(c, "diff", "--name-only", man["base"], remote, "--", *sorted(files), check=False)
         changed = [x for x in p.stdout.decode().split("\n") if x]
@@ -488,6 +493,12 @@ def attempt_push(c, key, man, s, message):
         git(c, "rm", "-q", "--cached", "--ignore-unmatch", "--", *absent)
     if git(c, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return {"state": "empty"}
+    staged = [x for x in git(c, "diff", "--cached", "--name-only", "-z").stdout.decode("utf-8", "replace").split("\0")
+              if x]
+    extra = sorted(set(staged) - set(files))
+    if extra:  # defence in depth: nothing outside the held manifest is ever committed
+        return {"state": "held", "reason": "the commit would touch files that were not reviewed: %s" %
+                ", ".join(extra[:5])}
     who = {"GIT_AUTHOR_NAME": s["NAME"], "GIT_AUTHOR_EMAIL": s["EMAIL"],
            "GIT_COMMITTER_NAME": s["NAME"], "GIT_COMMITTER_EMAIL": s["EMAIL"]}
     git(c, "commit", "-q", "--no-verify", "-m", message, env=who)

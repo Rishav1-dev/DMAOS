@@ -11,7 +11,7 @@ Change: Write `writer(rows, delimiter=",")`, which returns the text, and `reader
 - **`reader`:** text read with `newline=""`, including quoted fields with line breaks, and csv's handling of stray quotes in unquoted fields.
 
 Banned: csv, importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X1.sh`
+Verify: `sh $ROOT/bench/verify/X1.sh`
 
 ## X2: IP addresses and networks
 File: bench/board_src/board_ip.py (new file)
@@ -22,7 +22,7 @@ Change: Write three functions, all matching Python's `ipaddress`:
 
 Invalid input raises `ValueError`, including leading zeros in IPv4 parts.
 Banned: ipaddress, socket, importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X2.sh`
+Verify: `sh $ROOT/bench/verify/X2.sh`
 
 ## X3: URL splitting and quoting
 File: bench/board_src/board_url.py (new file)
@@ -33,7 +33,7 @@ Change: Write four functions, each matching Python's `urllib.parse` exactly:
 - `unquote(s)`, where invalid `%` sequences are kept as they are.
 
 Banned: urllib, importlib, `__import__`, and importing the http module (the word http itself is fine).
-Verify: `sh /workspace/oportunity-finder/bench/verify/X3.sh`
+Verify: `sh $ROOT/bench/verify/X3.sh`
 
 ## X4: Exact fractions
 File: bench/board_src/board_frac.py (new file)
@@ -45,7 +45,7 @@ Change: Write a class `Frac` that behaves like `fractions.Fraction` for the foll
 - **Text:** `str()` gives `"3/4"`, or `"2"` when the denominator is 1.
 
 Banned: fractions, decimal, importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X4.sh`
+Verify: `sh $ROOT/bench/verify/X4.sh`
 
 ## X5: Statistics
 File: bench/board_src/board_stats.py (new file)
@@ -56,7 +56,7 @@ Change: Write `mean`, `median`, `median_low`, `median_high`, `mode`, `pstdev`, `
 - Empty data (and fewer than 2 points for `stdev`, `variance` and `quantiles`) raises `ValueError`.
 
 Banned: statistics, numpy, importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X5.sh`
+Verify: `sh $ROOT/bench/verify/X5.sh`
 
 ## X6: Templates with $ placeholders
 File: bench/board_src/board_template.py (new file)
@@ -67,7 +67,7 @@ Change: Write `substitute(template, mapping)` and `safe_substitute(template, map
 - an invalid placeholder raises `ValueError` in `substitute` and is left as written in `safe_substitute`.
 
 Banned: the word Template, `import string`, `from string`, importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X6.sh`
+Verify: `sh $ROOT/bench/verify/X6.sh`
 
 ## X7: Shell-style wildcards
 File: bench/board_src/board_glob.py (new file)
@@ -78,7 +78,7 @@ Change: Write `match(name, pattern)`, which must return exactly what `fnmatch.fn
 - A `\` has no special meaning.
 
 Banned: fnmatch, glob, importlib, `__import__`. (`re` is allowed.)
-Verify: `sh /workspace/oportunity-finder/bench/verify/X7.sh`
+Verify: `sh $ROOT/bench/verify/X7.sh`
 
 ## X8: ISO 8601 dates
 File: bench/board_src/board_isodate.py (new file)
@@ -88,4 +88,4 @@ Change: Write three functions:
 - `parse_date(text)`: returns `(year, month, day)` for `YYYY-MM-DD`, `YYYYMMDD`, week dates `YYYY-Www-D` and ordinal dates `YYYY-DDD`. Anything invalid raises `ValueError`, including impossible dates, week 53 in a 52-week year, weekday 8, day 366 in a common year, and missing leading zeros.
 
 Banned: datetime, calendar, time (as words), importlib, `__import__`.
-Verify: `sh /workspace/oportunity-finder/bench/verify/X8.sh`
+Verify: `sh $ROOT/bench/verify/X8.sh`

@@ -1,1 +1,1 @@
-cd /workspace/oportunity-finder/bench/board_src && node ../verify/W3.js
+cd "${BENCH_ROOT:-/workspace/project}/bench/board_src" && node ../verify/W3.js
