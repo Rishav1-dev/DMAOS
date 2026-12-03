@@ -130,5 +130,12 @@ OUT=$($B status --as A2 2>&1)
 no "no forged line at column 0" "$OUT" "^REFUSED: do the thing"
 ok "the text is still shown, indented" "$OUT" "^ *REFUSED: do the thing"
 
+echo "== an agent-written .py the parser cannot hold never crashes the split check"
+fresh
+python3 -c 'print("-" * 500000 + "1")' > $T/proj/src/big.py
+OUT=$(cd $SRC && python3 -c 'import board, board_plan; board_plan.core = board; print("IMPORTS", sorted(board_plan._imports("src/big.py")))' 2>&1)
+ok "the import scan of a parser-busting file returns no imports" "$OUT" "^IMPORTS \[\]$"
+no "... and raises nothing" "$OUT" "MemoryError\|RecursionError\|Traceback"
+
 [ "$FAILS" -eq 0 ] && echo "ALL PASSED" || echo "$FAILS FAILED"
 exit $FAILS

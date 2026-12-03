@@ -39,6 +39,8 @@ COMPACT = os.environ.get("BOARD_VERBOSE") != "1"
 IMPLICIT = [False]    # True when the agent did not type --as (identity came from the environment)
 FULL_STATUS = [False]
 WAITING = [False]   # a --wait command is running: it waits by itself afterwards
+NO_PINGS = {"review-status", "review-shell"}  # the MCP server's own calls: news waits for the agent's next board call
+CMD = [""]          # the command running now (set by who())
 ORIG = {}             # functions of the core that this module wraps
 
 
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS checks(task TEXT, n INTEGER, text TEXT, cmd TEXT DEFA
     drafted_by TEXT, approved_by TEXT, PRIMARY KEY(task, n));
 CREATE TABLE IF NOT EXISTS check_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, ts REAL, rc INTEGER,
     secs REAL, excerpt TEXT, file TEXT, line INTEGER, by_agent TEXT);
+CREATE TABLE IF NOT EXISTS review_copies(name TEXT PRIMARY KEY, ids TEXT, reviewer TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, file TEXT, line INTEGER,
     excerpt TEXT, by_agent TEXT, ts REAL);
 """)
@@ -83,6 +86,7 @@ def who(a):
     """THE place that answers 'who is calling'.
     Cooperative mode: the label given with --as (or BOARD_AGENT); nothing is verified.
     Enforced identity (R6, BOARD_HARDENED=1, set only by the root board service): see verified_who()."""
+    CMD[0] = getattr(a, "cmd", "") or ""
     me = a.agent.strip() if getattr(a, "agent", None) else None
     if me:
         me = "owner" if me.lower() == "owner" else me.upper()
@@ -506,7 +510,8 @@ def next_step(con, me, show_none=True, best=True):
             return
         if kind == "test":
             what = t["module"] or t["id"]
-            print("CONTINUE: you are reviewing %s. Do not ask the owner. Read the checks and changes above, then "
+            print("CONTINUE: you are reviewing %s. Do not ask the owner. Judge from the checks and diffs above (do not "
+                  "print whole files), then "
                   "board pass %s --close --wait  or  board fail %s%s --reason \"...\" --wait" % (
                       what, what, what, " --tasks T.." if t["module"] else ""))
         elif len(mine_claimed(con, me)) > 1:
@@ -532,7 +537,9 @@ def next_step(con, me, show_none=True, best=True):
 
 
 def chain(con, me):
-    """Replaces board_extra.chain: runs after submit, done and fail."""
+    """Replaces board_extra.chain: runs after submit, done and fail. An agent that finished its round gets the next
+    one from the pool here, in the same command."""
+    plan.auto_balance(con)
     next_step(con, me)
 
 
@@ -568,6 +575,9 @@ def wrap_claim(orig):
                 raise core.Refuse("%s failed its test and goes back to %s to fix" % (tid, t["fix_by"]))
             if t["for_agent"] and t["for_agent"] != me and me != "owner":
                 raise core.Refuse("%s is a split-off part reserved for %s" % (tid, t["for_agent"]))
+            if t["module"] == plan.POOL and t["status"] == "todo" and me != "owner":
+                raise core.Refuse("%s waits in the pool: the board deals it to the first agent that finishes its "
+                                  "round (board wait)" % tid)
             if mod and t["module"] not in (None, "", mod) and t["for_agent"] != me:
                 items, _, _ = offers(con, me)
                 if not any(k == "cross" and x["id"] == tid for k, x in items):
@@ -1252,6 +1262,17 @@ def send_back_drifted(con, me, ids, mod, key, bad):
         reason.split(". ")[0], ", ".join(ids), "is" if len(ids) == 1 else "are", ", ".join(owners) or "the author"))
 
 
+def diff_shares(sizes, cap):
+    """Split the review's diff budget fairly: small diffs are shown whole, the rest share what is left evenly, so
+    one big file never hides the others. -> characters to show per entry (0 = nothing to show)."""
+    out, left = [0] * len(sizes), cap
+    todo = sorted((s, i) for i, s in enumerate(sizes) if s)
+    for k, (s, i) in enumerate(todo):
+        out[i] = min(s, left // (len(todo) - k))
+        left -= out[i]
+    return out
+
+
 def review_sheet(con, me, ids, mod):
     """Everything a reviewer needs in one printout: goals, the checks (run by the board now) and the stored diff."""
     tasks = core.all_tasks(con)
@@ -1289,25 +1310,165 @@ def review_sheet(con, me, ids, mod):
             print("  " + line)
         manual = [str(r["n"]) for r in rows if r["approved"] and not r["cmd"]]
         attest += ["%s:%s" % (tid, m) for m in manual] if mod else manual
-    budget, cut = DIFF_CAP, False
     print("  Changes:")
-    for tid in ids:
-        for r in con.execute("SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,)):
-            print("  %s %s %s +%d -%d" % (tid, r["kind"], r["path"], r["added"], r["removed"]))
-            text = r["diff"] or ""
-            if r["kind"] in ("added", "modified", "deleted") and text and budget > 0:
-                print(text[:budget].rstrip("\n"))
-                cut = cut or len(text) > budget
-                budget -= len(text)
-            elif r["kind"] in ("added", "modified", "deleted"):
-                cut = True
+    entries = [(tid, r) for tid in ids for r in con.execute(
+        "SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,))]
+    shares = diff_shares([len(r["diff"] or "") if r["kind"] in ("added", "modified", "deleted") else 0
+                          for _, r in entries], DIFF_CAP)
+    cut = False
+    for (tid, r), n in zip(entries, shares):
+        print("  %s %s %s +%d -%d" % (tid, r["kind"], r["path"], r["added"], r["removed"]))
+        text = (r["diff"] or "").rstrip("\n")
+        if not n or not text:
+            continue
+        shown = text if n >= len(text) else text[:n].rsplit("\n", 1)[0]
+        print(shown)
+        if len(shown) < len(text):
+            cut = True
+            print("  ... %d more lines: board diff %s %s" % (text[len(shown):].strip("\n").count("\n") + 1, tid, r["path"]))
     if cut:
-        print("  (diff shortened: board diff <ID> <path> shows the rest)")
+        print("  (diffs shortened so that every file shows its start. The checks above ran on the full code: judge "
+              "from them and these diffs; do not print whole files.)")
     what = mod or ids[0]
     print("Then: board pass %s --close%s --wait   or   board fail %s%s --reason \"what is wrong\" --wait" % (
         what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
     if failed_any:
         print("  %d check%s failed above: fail %s." % (failed_any, "" if failed_any == 1 else "s", "those tasks" if mod else "it"))
+
+
+# ------------------------------------------------------------------ R9: the reviewer's own copy
+
+def review_target(con, me):
+    """-> (name, ids) of what `me` reviews now, or (None, []). name: the held key of the module (or the task)."""
+    groups = {}
+    for t in core.sorted_tasks(core.all_tasks(con)):
+        if t["status"] == "testing" and t["reviewer"] == me:
+            groups.setdefault(t["module"] or "", []).append(t["id"])
+    for mod, ids in sorted(groups.items()):
+        if mod:
+            return gitmod.key_for(ids, mod), ids
+        return gitmod.key_for(ids[:1], None), ids[:1]
+    return None, []
+
+
+def runner_call(req, timeout):
+    """One request to the root service's runner socket -> (rc, output)."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout + 60)
+    buf = b""
+    try:
+        s.connect(os.environ["BOARD_RUNNER"])
+        s.sendall((json.dumps(req) + "\n").encode())
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as e:
+        return 126, "the sandbox runner is not reachable (%s); the owner runs: setup.sh start" % e
+    finally:
+        s.close()
+    try:
+        r = json.loads(buf.decode("utf-8", "replace"))
+        return int(r["rc"]), str(r.get("out", ""))
+    except (ValueError, KeyError, TypeError):
+        return 126, "the sandbox runner gave no answer"
+
+
+def end_review_copy(name):
+    if os.environ.get("BOARD_RUNNER"):
+        runner_call({"argv": [], "review": name, "end": True}, 30)
+    elif gitmod.local():
+        gitmod.call("review-end", name=name)
+
+
+def end_stale_reviews(con):
+    """Pass, fail, a reopened review or a new one: a review copy whose review is over is removed, so the reviewer
+    is out of the role and a later review starts from a fresh copy."""
+    try:
+        rows = con.execute("SELECT name, ids, reviewer FROM review_copies").fetchall()
+    except sqlite3.OperationalError:
+        return
+    for r in rows:
+        if review_target(con, r["reviewer"]) == (r["name"], json.loads(r["ids"] or "[]")):
+            continue
+        try:
+            end_review_copy(r["name"])
+        except core.Refuse:
+            continue  # tried again after the next command
+        with core.tx(con):
+            con.execute("DELETE FROM review_copies WHERE name=?", (r["name"],))
+
+
+def cmd_review_status(con, a, me):
+    end_stale_reviews(con)
+    name, ids = review_target(con, me) if me and me != "owner" else (None, [])
+    if not name:
+        print("not reviewing")
+        return
+    print("REVIEWING %s: %s. Your shell runs in a review copy of this code (board review-shell); the project is "
+          "read-only for you until you pass or fail it." % (name, ", ".join(ids)))
+
+
+def cmd_review_shell(con, a, me):
+    """R9: the reviewer runs code only in its own copy of the code under review (main + the held bytes), as the
+    sandbox user: what that code does never reaches the reviewer, the project or the board. Kept for the whole
+    review, removed at pass or fail; each review starts from a fresh copy."""
+    end_stale_reviews(con)
+    if me == "owner":
+        raise core.Refuse("the owner reviews nothing: review-shell is the reviewer's shell during a review")
+    name, ids = review_target(con, me)
+    if not name:
+        raise core.Refuse("you are not reviewing anything (board test MODULE starts a review)")
+    if not (os.environ.get("BOARD_RUNNER") or gitmod.local()):
+        raise core.Refuse("review-shell needs the board's sandbox runner (BOARD_RUNNER); the owner runs: setup.sh start")
+    limit = min(max(a.timeout or float(os.environ.get("BOARD_CHECK_TIMEOUT", "120")), 1), 3600)
+    row = con.execute("SELECT name FROM review_copies WHERE name=? AND reviewer=?", (name, me)).fetchone()
+    run_id = None
+    if not row and gitmod.enabled():  # first command of this review: a test copy of the held bytes to copy from
+        tasks = core.all_tasks(con)
+        mod = tasks[ids[0]]["module"] or None
+        hold_ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("testing", "passed")] \
+            if mod else ids
+        man = gitmod.ensure_held(con, name, hold_ids)["files"]
+        run_id = gitmod.call("prepare-test", files=sorted(man), source="held:" + name)["run"]
+    try:
+        if os.environ.get("BOARD_RUNNER"):
+            req = {"argv": ["sh", "-c", a.command], "timeout": limit, "review": name}
+            if run_id:
+                req["run"] = run_id
+            rc, out = runner_call(req, limit)
+        else:  # tests: gitops in-process (BOARD_GIT_LOCAL), so git is on and the copy comes from the test copy
+            rc, out = local_group(a.command, gitmod.call("review-dir", name=name, run=run_id or "")["dir"], limit)
+    finally:
+        if run_id:
+            gitmod.call("end-test", run=run_id)
+    if not row:
+        with core.tx(con):
+            con.execute("INSERT OR REPLACE INTO review_copies(name, ids, reviewer, ts) VALUES(?,?,?,?)",
+                        (name, json.dumps(ids), me, time.time()))
+    print("(review copy of %s: runs as the sandbox user; nothing here reaches the project)" % name)
+    if out:
+        print(out.rstrip("\n"))
+    if rc == 124 and out.startswith("timed out"):
+        return
+    if rc:
+        print("[exit code %d]" % rc)
+
+
+def local_group(command, cwd, limit):
+    """Tests without the root service: the command in its own process group, killed whole at the timeout."""
+    import signal
+    p = subprocess.Popen(["sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True, env=dict(os.environ, CI="1"))
+    try:
+        data, _ = p.communicate(timeout=limit)
+        return p.returncode, data.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return 124, "timed out after %g s" % limit
 
 
 def refuse_changed(con, ids, mod):
@@ -1578,6 +1739,8 @@ def patch_pings():
     orig = core.collect_pings
 
     def collect_pings(con, me):
+        if CMD[0] in NO_PINGS:  # not marked seen either
+            return []
         evs = [e for e in orig(con, me) if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
         return sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
     core.collect_pings = collect_pings
@@ -1589,9 +1752,8 @@ def patch_events():
     def event_core(ev, tasks):
         if ev["kind"] == "auto_balance":
             d = json.loads(ev["detail"] or "{}")
-            return "board shared out the open work: %s (load %s)" % (
-                "; ".join("%s %s" % (k, ",".join(v)) for k, v in sorted(d.get("gave", {}).items())),
-                ", ".join("%s %s" % kv for kv in sorted(d.get("load", {}).items())))
+            return "board dealt the next round: %s (%d task(s) left in the pool for whoever finishes first)" % (
+                "; ".join("%s %s" % (k, ",".join(v)) for k, v in sorted(d.get("gave", {}).items())), d.get("pool", 0))
         if ev["kind"] == "auth_flag":
             d = json.loads(ev["detail"] or "{}")
             return "SECURITY: %s failed ID checks from OS user %s within %s min. Review: board admin failures" % (
@@ -1615,7 +1777,7 @@ def register(sub, cmd):
     ORIG["render_status"] = core.render_status
     if COMPACT:
         core.render_status = render_status_compact
-    core.AGENT_CMDS.update({"verify", "edit", "wait"})
+    core.AGENT_CMDS.update({"verify", "edit", "wait", "review-shell", "review-status"})
     plan.core, plan.v3 = core, sys.modules[__name__]
     plan.register(sub, cmd)
     project.core, project.v3 = core, sys.modules[__name__]
@@ -1630,7 +1792,8 @@ def register(sub, cmd):
     patch_state()
     orig_export = extra.export_dashboard
 
-    def export_dashboard(con):
+    def export_dashboard(con):  # after every command: a pass or fail also ends the review copy (R9)
+        end_stale_reviews(con)
         orig_export(con)
         export_backup(con)
     extra.export_dashboard = export_dashboard
@@ -1684,6 +1847,10 @@ def register(sub, cmd):
     sp = cmd("verify", cmd_verify, "run the approved automatic checks of the task you are testing")
     sp.add_argument("id")
     sp.add_argument("--timeout", type=float, default=0)
+    sp = cmd("review-shell", cmd_review_shell, "during a review: run a shell command in your copy of the code under review")
+    sp.add_argument("command")
+    sp.add_argument("--timeout", type=float, default=0)
+    cmd("review-status", cmd_review_status, "whether you are reviewing now (your shell then runs in the review copy)")
 
     def opt(name, *flags, **kw):
         s = sub.choices.get(name)
@@ -1732,7 +1899,7 @@ def register(sub, cmd):
     helpmod.core = core
     sys.argv[1:] = helpmod.owner_flag(sys.argv[1:])  # --owner works without the client too
     helpmod.register(sub, cmd)
-    project.ALLOWED.update(("help",) + helpmod.OWNER_CMDS)  # they explain themselves in any phase
+    project.ALLOWED.update(("help", "review-status") + helpmod.OWNER_CMDS)  # they explain themselves in any phase
     project.wrap_all(sub)  # last: the planning gate wraps every command
 
 

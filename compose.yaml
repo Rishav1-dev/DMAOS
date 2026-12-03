@@ -19,7 +19,10 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    init: true
     pids_limit: 512
+    ulimits:
+      nproc: { soft: 100, hard: 100 }
     mem_limit: 8g
     ports:
       - "127.0.0.1:${DMAOS_PORT:-4747}:4747"
@@ -29,8 +32,13 @@ services:
       - config:/etc/dmaos
       - gitdata:/var/lib/dmaos
 
+# Fixed names, so the data never depends on the folder name (and never mixes with a hand-made container's volumes).
 volumes:
   workspace:
+    name: dmaos-workspace
   board:
+    name: dmaos-board
   config:
+    name: dmaos-config
   gitdata:
+    name: dmaos-gitdata

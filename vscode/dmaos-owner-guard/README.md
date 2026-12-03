@@ -19,5 +19,6 @@ and can never change the board. The status bar shows `Board: live`, `Board: you 
    VS Code settings search "Dev Containers git" and switch off the options that copy the Git config and forward Git
    credentials. Reopen the window.
 3. Extensions view, `...` menu, **Install from VSIX...**, choose `dmaos-owner-guard-0.1.0.vsix`
-   (it is in the `vscode` folder of your clone).
+   from the `vscode` folder of your own clone on your PC. Never install it from a copy inside the container: agents
+   can write there, and an extension runs with your rights in VS Code.
 4. Open the project folder. The status bar shows `Board: live`.

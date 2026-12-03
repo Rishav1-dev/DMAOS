@@ -261,6 +261,22 @@ print(b.decode())"
     ok "commit-push through the socket" "$(gs '{"op": "commit-push", "key": "A", "message": "Module A: x (TA1)"}')" '"state": "pushed"'
     no "the service log holds no token" "$(cat $S/boardd.log)" "not-a-real-token-123"
     ok "the service log records git ops" "$(cat $S/boardd.log)" "git op=commit-push"
+    echo "== service: a reviewer's copy through the runner (R9)"
+    RV="import sys, json; sys.path.insert(0, '$SRC'); import board_v3; print(board_v3.runner_call(json.loads(sys.argv[1]), 5))"
+    RVC() { BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RV" "$1" 2>&1; }
+    RID2=$(gs '{"op": "prepare-test", "files": ["lib/new.py"], "source": "shared"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["run"])')
+    OUT=$(RVC "{\"argv\": [\"sh\", \"-c\", \"cat lib/new.py; echo HACK > lib/new.py; id -un; pwd\"], \"timeout\": 5, \"review\": \"A\", \"run\": \"$RID2\"}")
+    ok "a review command sees the code under review" "$OUT" "NEW = 2"
+    ok "... runs as the sandbox user" "$OUT" "nobody"
+    ok "... in the review copy" "$OUT" "/runs/review/A"
+    ok "... and never writes the project" "$(cat $T/proj/lib/new.py)" "^NEW = 2$"
+    ok "the review copy is the sandbox user's, 0700" "$(stat -c '%U %a' $T/runs/review/A)" "^nobody 700$"
+    ok "the copy is kept for the next command" "$(RVC '{"argv": ["cat", "lib/new.py"], "timeout": 5, "review": "A"}')" "HACK"
+    ok "a bad review name is refused" "$(RVC '{"argv": ["id"], "timeout": 5, "review": "../x"}')" "bad review name"
+    ok "with git set up, a new copy never comes from the shared folder" \
+      "$(RVC '{"argv": ["id"], "timeout": 5, "review": "B"}')" "needs a test copy"
+    ok "end removes the copy" "$(RVC '{"argv": [], "review": "A", "end": true}'; ls $T/runs/review)" "^(0, '')$"
+    gs "{\"op\": \"end-test\", \"run\": \"$RID2\"}" >/dev/null
     kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
   fi
 fi
@@ -419,6 +435,46 @@ if want flow; then
   $B test A --as A2 >/dev/null 2>&1
   ok "the module is pushed" "$($B pass A --close --as A2 2>&1)" "PUSHED module A"
   ok "GitHub has the reviewed bytes, not the check's write" "$(git -C $T/remote.git show main:lib/new.py)" "^NEW = 2$"
+fi
+
+if want review; then
+  echo "== review: the reviewer's shell runs in its own copy of the code under review, never in the project"
+  bfresh
+  $B module add A --paths lib --as owner >/dev/null
+  $B add "Login form" --files lib/new.py --module A --as owner >/dev/null
+  $B claim TA1 --as A1 >/dev/null; printf 'NEW = 2\n' > $T/proj/lib/new.py
+  $B submit TA1 --how x --result y --as A1 >/dev/null 2>&1
+  ok "before the review: A2 has no review copy" "$($B review-status --as A2 2>&1)" "^not reviewing"
+  ok "... and review-shell is refused" "$($B review-shell "ls" --as A2 2>&1)" "REFUSED"
+  $B test A --as A2 >/dev/null 2>&1
+  ok "the reviewer is told it is reviewing module A" "$($B review-status --as A2 2>&1)" "^REVIEWING A"
+  ok "... the author is not" "$($B review-status --as A1 2>&1)" "^not reviewing"
+  $B status --as A2 >/dev/null 2>&1; $B add "Other" --files lib/o.py --as owner >/dev/null; $B review-status --as A2 >/dev/null 2>&1
+  ok "review-status (the MCP server's own check) leaves the agent's news unread" "$($B status --as A2 2>&1)" "NEWS:\|NEW SINCE"
+  OUT=$($B review-shell "cat lib/new.py lib/a.py; echo HACK > lib/new.py; echo kept > made.txt" --as A2 2>&1)
+  ok "review-shell sees the code under review (the held bytes)" "$OUT" "NEW = 2"
+  ok "... and main" "$OUT" "A = 1"
+  ok "... and says where it runs" "$OUT" "review copy"
+  ok "a write in the review copy never reaches the project" "$(cat $T/proj/lib/new.py)" "^NEW = 2$"
+  nil "... no new file in the project either" "$(ls $T/proj/made.txt 2>/dev/null)"
+  ok "the review copy keeps its files between commands" "$($B review-shell "cat made.txt lib/new.py" --as A2 2>&1)" "kept"
+  ok "... including the reviewer's own edits" "$($B review-shell "cat lib/new.py" --as A2 2>&1)" "HACK"
+  ok "only the reviewer may use it" "$($B review-shell "ls" --as A1 2>&1)" "REFUSED"
+  ok "the owner may not either (owner reviews nothing)" "$($B review-shell "ls" --as owner 2>&1)" "REFUSED"
+  ok "a review copy exists while reviewing" "$(ls $T/runs/review 2>&1)" "^A$"
+  ok "an exit code is reported" "$($B review-shell "exit 3" --as A2 2>&1)" "exit code 3"
+  ok "a timeout is reported" "$($B review-shell "sleep 5" --timeout 1 --as A2 2>&1)" "timed out"
+  $B fail A --tasks TA1 --reason "try again" --as A2 >/dev/null 2>&1
+  nil "fail ends the review copy" "$(ls $T/runs/review 2>/dev/null)"
+  ok "... and the reviewer is out of the role" "$($B review-status --as A2 2>&1)" "^not reviewing"
+  $B claim TA1 --as A1 >/dev/null; $B submit TA1 --how x --result y --as A1 >/dev/null 2>&1
+  $B test A --as A2 >/dev/null 2>&1
+  ok "a new review gets a fresh copy (nothing from the last one)" "$($B review-shell "cat made.txt 2>&1; cat lib/new.py" --as A2 2>&1)" "No such file"
+  ok "... with the current held bytes" "$($B review-shell "cat lib/new.py" --as A2 2>&1)" "NEW = 2"
+  $B pass A --close --as A2 >/dev/null 2>&1
+  nil "pass ends the review copy" "$(ls $T/runs/review 2>/dev/null)"
+  ok "... and the reviewer is out of the role" "$($B review-status --as A2 2>&1)" "^not reviewing"
+  ok "the reviewer's edit in its copy was never pushed" "$(git -C $T/remote.git show main:lib/new.py)" "^NEW = 2$"
 fi
 
 echo "$FAILS failed"

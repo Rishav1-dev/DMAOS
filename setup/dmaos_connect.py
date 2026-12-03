@@ -17,6 +17,7 @@ import pwd
 import re
 import resource
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -192,11 +193,35 @@ def main(argv):
         resource.setrlimit(resource.RLIMIT_NPROC, (AGENT_NPROC, AGENT_NPROC))
     except (ValueError, OSError) as e:
         sys.stderr.write("dmaos-connect: could not limit processes: %s\n" % e)
+    mcp = c.get("MCP_SERVER", "/usr/local/lib/dmaos/mcp_server.py")
+    # The agent's shell runs as agentN-run, never as agentN: that user can write the project but is not in
+    # boardusers, so code the agent runs (often written by another agent) cannot reach the board as this agent.
+    run_user = user + "-run"
+    try:
+        rpw = pwd.getpwnam(run_user)
+    except KeyError:
+        die("%s is missing (this agent's shell commands run as that user): the owner runs "
+            "setup.sh install, or board agent add %s --owner" % (run_user, user))
+    mine, theirs = socket.socketpair()
+    if os.fork() == 0:
+        try:
+            lock.close()  # only the session itself holds the slot lock, exactly as long as before
+            mine.close()
+            os.set_inheritable(theirs.fileno(), True)
+            os.execv("/usr/bin/setpriv", ["setpriv", "--reuid", run_user, "--regid", str(rpw.pw_gid), "--init-groups",
+                                          "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8",
+                                          "DMAOS_PROJECT=" + p["PROJECT"],
+                                          sys.executable, "-I", mcp, "--shell-helper", str(theirs.fileno())])
+        finally:
+            os._exit(127)
+    theirs.close()
+    os.set_inheritable(mine.fileno(), True)
     os.execv("/usr/bin/setpriv", ["setpriv", "--reuid", user, "--regid", str(pw.pw_gid), "--init-groups",
                                   "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8",
                                   "DMAOS_PROJECT=" + p["PROJECT"],
                                   "DMAOS_BOARD_CMD=" + c.get("BOARD_CMD", "/usr/local/bin/board"),
-                                  sys.executable, c.get("MCP_SERVER", "/usr/local/lib/dmaos/mcp_server.py")])
+                                  "DMAOS_SHELL_FD=%d" % mine.fileno(),
+                                  sys.executable, "-I", mcp])
 
 
 if __name__ == "__main__":

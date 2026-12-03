@@ -351,6 +351,46 @@ def end_test(c, run_id):
     shutil.rmtree(os.path.join(c["RUNS_DIR"], check_run(run_id)), ignore_errors=True)
 
 
+# ------------------------------------------------------------------ review copies (R9)
+
+REVIEW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
+
+
+def review_path(c, name):
+    if not REVIEW_RE.match(name or ""):
+        raise GitopsError("bad review name %r" % name)
+    return os.path.join(c["RUNS_DIR"], "review", name)
+
+
+def review_dir(c, name, run=None, project=None):
+    """The reviewer's own copy of the code under review, kept across its commands until the review ends: test copy
+    `run` (main + the held bytes) when git is set up, else a snapshot of the project (without .git). Owned by the
+    sandbox user, 0700: a reviewer's command runs there as sandbox, so it can never change the project."""
+    d = review_path(c, name)
+    if os.path.isdir(d):
+        return d
+    top = os.path.dirname(d)
+    os.makedirs(top, 0o711, exist_ok=True)
+    tmp = d + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    if run:
+        shutil.copytree(os.path.join(c["RUNS_DIR"], check_run(run), "base"), tmp, symlinks=True)
+    elif project:
+        shutil.copytree(project, tmp, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    else:
+        raise GitopsError("a review copy needs a test copy or the project folder")
+    os.chmod(tmp, 0o700)
+    chown_tree(c, tmp, "SANDBOX_USER")
+    os.rename(tmp, d)
+    return d
+
+
+def review_end(c, name, run=None):
+    shutil.rmtree(review_path(c, name), ignore_errors=True)
+    if run:
+        end_test(c, run)
+
+
 # ------------------------------------------------------------------ held bytes
 
 def sha(data):
@@ -588,6 +628,12 @@ def dispatch(c, req):
         return {"dir": fresh_work_dir(c, str(req.get("run") or ""))}
     if op == "end-test":
         end_test(c, str(req.get("run") or ""))
+        return {}
+    if op == "review-dir":
+        return {"dir": review_dir(c, str(req.get("name") or ""), str(req.get("run") or "") or None,
+                                  req.get("project") or None)}
+    if op == "review-end":
+        review_end(c, str(req.get("name") or ""), str(req.get("run") or "") or None)
         return {}
     if op == "expand":
         return {"files": expand(c, files)}

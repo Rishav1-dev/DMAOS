@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for the security-audit fixes in setup/ (boardd limits and sandbox home, lease liveness, literal pathspecs,
 # restaged update, port squat, fail-closed switch, guard claim command). Unit-level: nothing real is installed.
-#   sh DMAOS-staging/DMAOS/tests/test_audit_setup.sh
+#   sh tests/test_audit_setup.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"

@@ -58,7 +58,7 @@ MCPDIR=/usr/local/lib/dmaos
 MCPSERVER=$MCPDIR/mcp_server.py  # agents run it as themselves
 
 # fixed ids, so files in Docker volumes keep their owners when the container is recreated
-UID_OWNER=2000; UID_BOARDSVC=2100; UID_SANDBOX=2200; GID_DMAOS=2300; GID_USERS=2301; UID_GITSVC=2400; UID_GITSYNC=2401
+UID_OWNER=2000; UID_BOARDSVC=2100; UID_SANDBOX=2200; GID_DMAOS=2300; GID_USERS=2301; UID_GITSVC=2400; UID_GITSYNC=2401; UID_RUN=2500
 
 CMD=${1:-help}; [ $# -gt 0 ] && shift
 
@@ -190,13 +190,17 @@ users() {
   for a in $AGENTS; do
     n=$(agent_num "$a"); [ -n "$n" ] || die "agent names are agent1 ... agent9, not $a"
     ensure_user "$a" $((UID_OWNER + n)) "/home/$a" /bin/bash dmaos,boardusers
+    # the user the agent's shell commands run as: it writes the project (dmaos) but is not in boardusers, so code
+    # the agent runs (often written by another agent) can never reach the board as this agent
+    ensure_user "$a-run" $((UID_RUN + n)) "/home/$a-run" /usr/sbin/nologin dmaos
+    if id -nG "$a-run" 2>/dev/null | tr ' ' '\n' | grep -qx boardusers; then run gpasswd -d "$a-run" boardusers; fi
   done
   # homes closed to everyone else: VS Code keeps its server and connection tokens in the owner's home, and an
   # agent has no business in another agent's home
   if [ -d /home/owner ]; then run chmod 0700 "/home/owner"; fi
-  for a in $AGENTS; do if [ -d "/home/$a" ]; then run chmod 0700 "/home/$a"; fi; done
+  for a in $AGENTS; do for h in "/home/$a" "/home/$a-run"; do if [ -d "$h" ]; then run chmod 0700 "$h"; fi; done; done
   # useradd leaves the password locked; make sure of it
-  for u in boardsvc sandbox gitsvc gitsync owner $AGENTS; do
+  for u in boardsvc sandbox gitsvc gitsync owner $AGENTS $(for a in $AGENTS; do echo "$a-run"; done); do
     if id "$u" >/dev/null 2>&1; then run passwd -q -l "$u"; fi
   done
 }
@@ -613,6 +617,15 @@ verify() {
     try_as "$a" yes "can write the project"           test -w "$PROJECT"
   done
   for a in $AGENTS; do try_as "$a" no "cannot list the owner's home" ls /home/owner; done
+  for a in $AGENTS; do
+    if ! id "$a-run" >/dev/null 2>&1; then say "  FAIL  $a-run is missing (the agent's shell user)"; FAILS=$((FAILS + 1)); continue; fi
+    try_as "$a-run" no  "cannot use the board (the agent's shell)"  "$CLIENT" whoami
+    try_as "$a-run" no  "cannot reach the board socket"             ls "$RUNDIR"
+    try_as "$a-run" no  "cannot list $a's home"                     ls "/home/$a"
+    try_as "$a-run" no  "cannot reach the runner socket"            ls "$RUNNERDIR"
+    try_as "$a-run" no  "cannot read the board code"                cat "$CODE/board.py"
+    try_as "$a-run" yes "can write the project"                     test -w "$PROJECT"
+  done
   set -- $AGENTS
   if [ $# -ge 2 ]; then try_as "$1" no "cannot list another agent's home" ls "/home/$2"; fi
   # VS Code (attached as owner) opens local sockets; none may be usable by an agent

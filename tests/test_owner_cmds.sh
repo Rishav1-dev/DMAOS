@@ -177,7 +177,7 @@ echo "== VS Code walls"
 users_fn=$(sed -n '/^users()/,/^}/p' $SRC/setup/setup.sh)
 verify_fn=$(sed -n '/^verify()/,/^}/p' $SRC/setup/setup.sh)
 ok "setup closes the owner's home (VS Code keeps its server there)" "$users_fn" 'chmod 0700 "/home/owner"'
-ok "setup closes each agent's home" "$users_fn" 'chmod 0700 "/home/$a"'
+ok "setup closes each agent's home (and its shell user's)" "$users_fn" 'for h in "/home/$a" "/home/$a-run"; do'
 ok "check-walls: an agent cannot list the owner's home" "$verify_fn" "cannot list the owner's home"
 ok "check-walls: an agent cannot list another agent's home" "$verify_fn" "cannot list another agent's home"
 ok "check-walls: no owner socket an agent could use" "$verify_fn" "no socket of the owner is open to agents"
@@ -204,7 +204,11 @@ ok "git status" "$(C git status)" "^SETUP git-status$"
 ok "client: --owner on git means --yes" "$(FL git setup --owner)" "^git setup --yes$"
 ok "without the client git is refused" "$($B git status --as A1)" "owner command: run it as root"
 SS() { env DMAOS_CONFDIR=$T/etc sh $SRC/setup/setup.sh "$@" 2>&1 </dev/null; }
-out=$(SS install)
+# a real project folder: install refuses to guess one (the guess from this checkout can be /, a system folder)
+mkdir -p $T/proj
+out=$(PROJECT=$T/proj SS install)
+no "install never plans a change to a system folder" "$out" "chgrp -R dmaos /$"
+ok "install refuses PROJECT=/ (it would chgrp/chmod the whole system)" "$(PROJECT=/ SS install)" "refusing: PROJECT=/"
 ok "install asks for git first (its first planned step)" "$(printf '%s\n' "$out" | grep -m1 'PLAN:')" "git details and the token first"
 ok "install plans the user gitsvc" "$out" "gitsvc"
 ok "install plans the user gitsync" "$out" "gitsync"

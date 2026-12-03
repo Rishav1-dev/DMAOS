@@ -381,12 +381,61 @@ ok "the second agent gets its own module" "$ml" "W-A2 .*agents A2"
 load=$($B estimate | grep '^LOAD')
 ok "the loads are close" "$load" "A1 .*A2"
 $B add "Job 5" --files lib/j5.py --as owner >/dev/null
-ok "a task added later is placed automatically" "$($B estimate T5)" "T5   W-A"
+ok "a task added later waits in the pool" "$($B estimate T5)" "T5   POOL"
 out=$($B wait --timeout 3 --as A1)
-ok "an agent takes its whole share at once" "$out" "CONTINUE: you have"
+ok "an agent takes its round at once" "$out" "CONTINUE: you are on T4"
 $B setting auto_balance off --as owner >/dev/null
 $B add "Job 6" --files lib/j6.py --as owner >/dev/null
 no "auto_balance off leaves new tasks unassigned" "$($B estimate T6)" "T6   W-A"
+no "auto_balance off releases the pool" "$($B estimate T5)" "POOL"
+
+echo "== dealing in rounds: part of the work up front, the rest to whoever finishes first"
+fresh
+for i in 1 2 3 4 5 6; do $B add "Job $i" --files lib/r$i.py --brief "$(printf 'x%.0s' $(seq 1 400))" --as owner >/dev/null; done
+$B setting agents A1,A2 --as owner >/dev/null
+est=$($B estimate)
+ok "the first round gives A1 part of the work" "$(printf '%s\n' "$est" | grep -c ' W-A1 ')" "^2$"
+ok "and A2 the same" "$(printf '%s\n' "$est" | grep -c ' W-A2 ')" "^2$"
+ok "the rest waits in the pool" "$(printf '%s\n' "$est" | grep -c ' POOL ')" "^2$"
+ok "nobody claims a pool task directly" "$($B claim T5 --as A1)" "waits in the pool"
+ok "A1 takes its round" "$($B wait --timeout 3 --as A1)" "CONTINUE: you have T1, T2"
+ok "A2 takes its round" "$($B wait --timeout 3 --as A2)" "CONTINUE: you have T3, T4"
+out=$($B submit W-A1 --how "x" --result "y" --as A1)
+ok "whoever finishes first gets the next round in the same command" "$out" "Claimed T5 of module W-A1"
+out=$($B submit W-A2 --how "x" --result "y" --as A2)
+ok "the next free agent gets what is left" "$out" "Claimed T6 of module W-A2"
+no "no review while its author still has a round" "$out" "REVIEWING"
+out=$($B submit W-A1 --how "x" --result "y" --as A1)
+no "nothing to review until the other module is finished" "$out" "REVIEWING"
+out=$($B submit W-A2 --how "x" --result "y" --as A2)
+ok "one review covers every round of a module" "$out" "REVIEWING module W-A1: T1, T2, T5"
+
+echo "== a team named before the tasks are added still gets full first rounds"
+fresh
+$B setting agents A1,A2 --as owner >/dev/null
+for i in 1 2 3 4 5 6; do $B add "Job $i" --files lib/r$i.py --brief "$(printf 'x%.0s' $(seq 1 400))" --as owner >/dev/null; done
+est=$($B estimate)
+ok "A1's round grows with the work added" "$(printf '%s\n' "$est" | grep -c ' W-A1 ')" "^2$"
+ok "and A2's too" "$(printf '%s\n' "$est" | grep -c ' W-A2 ')" "^2$"
+ok "the rest still waits in the pool" "$(printf '%s\n' "$est" | grep -c ' POOL ')" "^2$"
+$B wait --timeout 3 --as A1 >/dev/null
+$B add "Job 7" --files lib/r7.py --brief "$(printf 'x%.0s' $(seq 1 4000))" --as owner >/dev/null
+no "a round already started is not topped up" "$($B estimate T7)" "W-A1"
+
+echo "== rounds keep dependencies together"
+fresh
+for i in 1 2 3 4; do $B add "Job $i" --files lib/r$i.py --brief "$(printf 'x%.0s' $(seq 1 400))" --as owner >/dev/null; done
+$B add "Job 5" --files lib/r5.py --needs T1 --brief "$(printf 'x%.0s' $(seq 1 400))" --as owner >/dev/null
+$B setting agents A1,A2 --as owner >/dev/null
+ok "a pool task goes with the task it needs" "$($B estimate T5)" "T5   W-A1"
+$B wait --timeout 3 --as A1 >/dev/null
+$B wait --timeout 3 --as A2 >/dev/null
+$B add "Job 6" --files lib/r6.py --needs T2 --brief "$(printf 'x%.0s' $(seq 1 4000))" --as owner >/dev/null
+out=$($B submit W-A1 --how "x" --result "y" --as A1)
+ok "the task that needed it follows at once" "$out" "Claimed .*T5.* of module W-A1"
+no "work that needs another agent's task is not dealt to someone else" "$($B estimate T6)" "W-A1"
+out=$($B submit W-A2 --how "x" --result "y" --as A2)
+ok "it goes to the agent whose task it needs" "$($B estimate T6)" "T6   W-A2"
 
 echo "== a review already under way is shown again, not refused"
 fresh
@@ -418,6 +467,23 @@ ok "the owner takes over an agent's task in one step" "$out" "laimed T1"
 ok "... and holds it now" "$(python3 -c "import sqlite3; print(sqlite3.connect('$T/db/b.db').execute(\"select owner, status from tasks where id='T1'\").fetchone())")" "('owner', 'claimed')"
 $B release T1 --as owner >/dev/null
 ok "claim --force with --owner on a free task is a normal claim" "$($B claim T2 --force --owner)" "laimed T2"
+
+echo "== review sheet: when the diffs overflow, every file still shows its start, and the reviewer reads diffs, not files"
+fresh
+mkdir -p $T/proj/lib/rv
+$B module add RV --paths lib/rv/ --as owner >/dev/null
+$B add "big one" --module RV --files lib/rv/big.py --as owner >/dev/null
+$B add "small one" --module RV --files lib/rv/small.py --as owner >/dev/null
+$B claim RV --as A1 >/dev/null
+python3 -c "print('\n'.join('BIG_%03d = %d' % (i, i) for i in range(300)))" > $T/proj/lib/rv/big.py
+python3 -c "print('\n'.join('SMALL_%03d = %d' % (i, i) for i in range(300)))" > $T/proj/lib/rv/small.py
+out=$(BOARD_REVIEW_DIFF_CHARS=2000 $B submit RV --how x --result y --as A1 >/dev/null 2>&1; BOARD_REVIEW_DIFF_CHARS=2000 $B test RV --as A2 2>&1)
+ok "the first file's diff starts" "$out" "+BIG_000 = 0"
+ok "the second file's diff starts too (the budget is shared, not spent on the first file)" "$out" "+SMALL_000 = 0"
+no "the budget holds: the end of the first file is not shown" "$out" "+BIG_299"
+ok "a cut file says how much is left and how to see it" "$out" "more lines: board diff TRV1 lib/rv/big.py"
+ok "the note says the checks ran on the full code" "$out" "checks above ran on the full code"
+ok "... and asks for diffs, not whole files" "$out" "do not print whole files"
 
 echo
 echo "FAILED CHECKS: $FAILS"

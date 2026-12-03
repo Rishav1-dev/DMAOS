@@ -5,6 +5,9 @@ MIT License (see LICENSE). Everything here is deterministic: the same board stat
     spec length, number of assertions and heavy (randomised) test loops in the check scripts, and branch counts of
     the files it changes. History calibrates it: the board's own claim-to-submit times give seconds per unit.
   * `board balance`: hands each agent about the same effort (largest first to the least-loaded agent).
+  * Automatic balancing deals the work in rounds from a pool: each agent starts with part of it, and whoever
+    finishes a round first gets the next one, so a share that turns out bigger than estimated no longer leaves the
+    other agent idle. A module is still reviewed once, after its last round.
   * A task that runs much longer than its estimate while another agent is idle gets ONE split suggestion, shown on
     the agent's next `board try` or `board heartbeat`. Splitting is the agent's choice (`board split`), and the board
     accepts only independent pieces: own files each, no piece uses what another provides, moved pieces not started.
@@ -171,7 +174,8 @@ def cmd_estimate(con, a, me):
             t["id"], t["module"] or "-", units(con, t), units(con, t) * spu, s, ac, h, b))
     load = {}
     for t in rows:
-        who = t["owner"] or t["for_agent"] or _module_agent(con, t["module"]) or "(nobody)"
+        who = t["owner"] or t["for_agent"] or ("(pool)" if t["module"] == POOL else _module_agent(con, t["module"])) \
+            or "(nobody)"
         load[who] = load.get(who, 0) + units(con, t)
     if load:
         print("LOAD: " + ", ".join("%s %.1f units" % kv for kv in sorted(load.items())))
@@ -199,11 +203,11 @@ def cmd_balance(con, a, me):
     items = []  # (units, kind, name, task ids)
     mods = {}
     for t in open_:
-        if t["module"]:
+        if t["module"] and t["module"] != POOL:
             mods.setdefault(t["module"], []).append(t)
     for m, ts in mods.items():
         items.append((sum(units(con, t) for t in ts), "module", m, [t["id"] for t in ts]))
-    loose = [t for t in open_ if not t["module"]]
+    loose = [t for t in open_ if not t["module"] or t["module"] == POOL]
     groups = []
     for t in loose:  # tasks that share a file must go to the same agent
         files = set(core.norm_path(f) for f in core.jl(t["files"]))
@@ -253,46 +257,110 @@ def team(con):
     return [core.norm_id(x) for x in (v3.setting(con, "agents", "") or "").split(",") if x.strip()]
 
 
-def auto_balance(con):
-    """On by default (`board setting auto_balance off` stops it). Tasks nobody owns yet (no module, not started) are
-    grouped, shared files together, and given largest first to the least-loaded agent of the team, into that agent's
-    module. Started work and existing assignments never move."""
-    if v3.setting(con, "auto_balance", "on") == "off":
-        return
-    agents = team(con)
-    tasks = core.all_tasks(con)
-    loose = [t for t in core.sorted_tasks(tasks) if t["status"] == "todo" and not t["module"] and not t["for_agent"]]
-    if len(agents) < 2 or not loose:
-        return
-    load = {ag: 0.0 for ag in agents}
-    mod_of = {ag: v3.agent_module(con, ag) for ag in agents}
-    for t in tasks.values():
-        if t["module"] and t["status"] != "done":
-            ag = _module_agent(con, t["module"])
-            if ag in load:
-                load[ag] += units(con, t)
+POOL = "POOL"  # the module of work not dealt yet: nobody claims it; the board deals it round by round
+ROUNDS = float(os.environ.get("BOARD_ROUNDS", "2"))  # a round is 1/(ROUNDS x agents) of the work still open
+
+
+def _files(t):
+    return set(core.norm_path(f) for f in core.jl(t["files"]))
+
+
+def _groups(con, ts):
+    """Pool tasks that share a file or need one another stay together (one agent, one module: a submitted task
+    already counts for the next one in its module); largest first."""
     groups = []
-    for t in loose:
-        files = set(core.norm_path(f) for f in core.jl(t["files"]))
-        hit = [g for g in groups if g[1] & files]
+    for t in ts:
+        files = _files(t)
+        hit = [g for g in groups if g[1] & files or any(t["id"] in core.jl(x["needs"]) or x["id"] in core.jl(t["needs"])
+                                                         for x in g[0])]
         merged = ([x for g in hit for x in g[0]] + [t], files.union(*[g[1] for g in hit]) if hit else files)
         groups = [g for g in groups if not any(g is h for h in hit)] + [merged]
-    groups = sorted(((sum(units(con, t) for t in ts), ts, fs) for ts, fs in groups), key=lambda x: (-x[0], x[1][0]["n"]))
-    gave = {}
+    return sorted(((sum(units(con, t) for t in ts), ts, fs) for ts, fs in groups), key=lambda x: (-x[0], x[1][0]["n"]))
+
+
+def _bound_to(tasks, ts, fs, mod_of):
+    """The one team agent a pool group belongs with: its module holds unfinished work the group needs or whose files
+    it shares. None when there is no such agent (or more than one)."""
+    ids = {t["id"] for t in ts}
+    needs = {d for t in ts for d in core.jl(t["needs"])} - ids
+    hits = {ag for ag, m in mod_of.items() if m for x in tasks.values()
+            if x["module"] == m and x["status"] != "done" and (x["id"] in needs or _files(x) & fs)}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def auto_balance(con):
+    """On by default (`board setting auto_balance off` stops it). Work is dealt in rounds, because no estimate made
+    from text knows how long code takes to write: tasks nobody owns yet (no module, not started) wait in the pool,
+    and every team agent with nothing left to write gets the next round, largest tasks first, into its own module:
+    about 1/(2 x agents) of the work still open. A round nobody has started yet is topped up to that size as the
+    owner adds tasks. Whoever finishes first takes more, and a module is reviewed once, after its last round.
+    Dependencies: tasks that need one another or share a file are dealt together; a task that needs (or shares a file
+    with) unfinished work of one agent goes only to that agent; and work that can start now is dealt before work
+    that waits. Started work and existing assignments never move; file locks work as before (a task is claimed only
+    while nobody else holds its files)."""
+    agents = team(con)
     with core.tx(con):
-        for u, ts, fs in groups:
-            ag = min(agents, key=lambda x: (load[x], x))
-            load[ag] += u
+        if v3.setting(con, "auto_balance", "on") == "off" or len(agents) < 2:
+            con.execute("UPDATE tasks SET module=NULL WHERE module=? AND status='todo'", (POOL,))  # release it
+            return
+        tasks = core.all_tasks(con)
+        loose = [t for t in tasks.values() if t["status"] == "todo" and not t["for_agent"]
+                 and (not t["module"] or t["module"] == POOL)]
+        if not loose:
+            return
+        for t in loose:
+            if t["module"] != POOL:
+                con.execute("UPDATE tasks SET module=? WHERE id=?", (POOL, t["id"]))
+        mod_of = {ag: v3.agent_module(con, ag) for ag in agents}
+        team_mods = {m for m in mod_of.values() if m}
+        open_units = sum(units(con, t) for t in tasks.values()
+                         if t["module"] in team_mods and t["status"] in ("todo", "claimed", "incomplete"))
+        pool = [(u, ts, fs, _bound_to(tasks, ts, fs, mod_of)) for u, ts, fs in _groups(con, sorted(loose, key=lambda t: t["n"]))]
+        ready = {t["id"] for t in core.pick_ready(tasks)}
+        gave = {}
+        for ag in agents:
+            mine = [t for t in tasks.values() if mod_of[ag] and t["module"] == mod_of[ag]]
+            if any(t["status"] in ("claimed", "incomplete", "testing") for t in mine):
+                continue  # writing its round (or being reviewed): the next round comes when it is done
+            if any(t["status"] not in ("todo",) for t in mine) and not v3.alive(con, ag):
+                continue  # gone quiet after a round: the pool waits for agents that are here
+            if not pool:
+                break
+            share = (open_units + sum(g[0] for g in pool)) / (ROUNDS * len(agents))
+            have = sum(units(con, t) for t in mine if t["status"] == "todo" and t["id"] in ready)  # blocked work waits
+            if have >= share:
+                continue
             name = mod_of[ag] or "W-" + ag
             row = con.execute("SELECT paths FROM modules WHERE name=?", (name,)).fetchone()
-            paths = sorted(set(core.jl(row["paths"]) if row else []) | fs)
-            con.execute("INSERT OR REPLACE INTO modules(name, paths, created) VALUES(?,?,?)", (name, json.dumps(paths), time.time()))
+            paths = set(core.jl(row["paths"]) if row else [])
+            mine_ids = {t["id"] for t in mine}
+
+            def can_start(g):  # everything it needs outside the group is done, or is this agent's own work
+                ids = {t["id"] for t in g[1]}
+                return all(d in ids or d in mine_ids or tasks.get(d) is None or tasks[d]["status"] == "done"
+                           for t in g[1] for d in core.jl(t["needs"]))
+            for g in sorted([g for g in pool if g[3] in (None, ag)], key=lambda g: 0 if can_start(g) else 1):
+                if have >= share:
+                    break
+                u, ts, fs, _ = g
+                if have and have + u / 2 > share:
+                    continue  # more than half of it would not fit this round
+                pool = [x for x in pool if x is not g]
+                have += u
+                open_units += u
+                paths |= fs
+                for t in ts:
+                    con.execute("UPDATE tasks SET module=? WHERE id=?", (name, t["id"]))
+                    gave.setdefault(ag, []).append(t["id"])
+                    mine_ids.add(t["id"])
+            if ag not in gave:
+                continue  # nothing fitted (the rest belongs with another agent)
+            con.execute("INSERT OR REPLACE INTO modules(name, paths, created) VALUES(?,?,?)",
+                        (name, json.dumps(sorted(paths)), time.time()))
             con.execute("INSERT OR REPLACE INTO agent_modules(agent, module) VALUES(?,?)", (ag, name))
             mod_of[ag] = name
-            for t in ts:
-                con.execute("UPDATE tasks SET module=? WHERE id=?", (name, t["id"]))
-                gave.setdefault(ag, []).append(t["id"])
-        core.add_event(con, "board", "auto_balance", "", gave=gave, load={k: round(v, 1) for k, v in load.items()})
+        if gave:
+            core.add_event(con, "board", "auto_balance", "", gave=gave, pool=sum(len(g[1]) for g in pool))
 
 
 # ----------------------------------------------------------------------------------- split suggestions
@@ -420,7 +488,7 @@ def _imports(path):
                     names |= {x.name.split(".")[-1] for x in n.names}
                 elif isinstance(n, ast.ImportFrom) and n.module:
                     names.add(n.module.split(".")[-1])
-        except SyntaxError:
+        except (SyntaxError, RecursionError, MemoryError, ValueError):  # agent-written file: never crash the check
             pass
     else:
         names |= {os.path.splitext(os.path.basename(m))[0] for m in re.findall(r"require\(\s*['\"]([^'\"]+)", text)}

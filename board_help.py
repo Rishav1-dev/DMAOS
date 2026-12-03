@@ -74,6 +74,8 @@ AGENT_HELP = [
     ("board release ID", "give a task back"),
     ("board test ID|MODULE", "review someone else's finished work"),
     ("board verify ID", "run the checks of the work you are testing"),
+    ("board review-shell CMD", "during a review: run a command in your copy of the code under review"),
+    ("board review-status", "whether you are reviewing now"),
     ("board pass ID|MODULE", "it works"),
     ("board fail ID|MODULE --reason ...", "it does not: back to its author"),
     ("board split ID --piece ...", "split a task that is too big"),

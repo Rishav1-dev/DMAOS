@@ -27,6 +27,11 @@ if want files; then
   for v in workspace:/workspace board:/var/lib/board config:/etc/dmaos gitdata:/var/lib/dmaos; do
     ok "volume $v" "$Y" "      - $v$"
   done
+  for v in workspace board config gitdata; do
+    ok "volume $v has a fixed name, dmaos-$v (never the folder-based dmaos_$v of a hand-made container)" "$Y" "^    name: dmaos-$v$"
+  done
+  ok "an init process reaps zombies (pid 1 is docker-init)" "$Y" "^    init: true$"
+  ok "per-user process cap: nproc 100 (an agent cannot fork-bomb the container)" "$Y" "nproc: { soft: 100, hard: 100 }"
   ok "the project folder for a fresh install" "$Y" "PROJECT: /workspace/project"
   ok "the dashboard files outside the project" "$Y" "BOARD_OUT: /var/lib/board/out"
   ok "the container name for the help text" "$Y" "CONTAINER_NAME: dmaos"
@@ -102,7 +107,13 @@ if want clone; then
   ok "no git set up: refused" "$(SS project-clone --yes)" "git is not set up"
   ok "a failed clone says how to type the token again" "$(sed -n '/^git_clone()/,/^}/p' $SRC/setup/setup.sh)" "docker exec -it dmaos board git setup --owner"
   ok "desktop-commander is optional: no warning unless asked for (agents use the MCP server)" "$(sed -n '/^desktop_commander()/,/^}/p' $SRC/setup/setup.sh)" 'INSTALL_DC = 0 ] && \[ -z "$dc" \] && return 0'
-  ok "the default container name is dmaos (compose)" "$(sed -n 's/.*box = c.get("CONTAINER_NAME", "\([^"]*\)").*/\1/p' $SRC/setup/board_client.py)" "^dmaos$"
+  N=$(sed -n '/^final_notes()/,/^}/p' $SRC/setup/setup.sh)
+  ok "the closing notes start agents from the agent folder with claude" "$N" "agent folder"
+  ok "... say DMAOS never asks for the AI sign-in" "$N" "never asks for your AI sign-in"
+  ok "... use --owner" "$N" "board status --owner"
+  no "... no Claude window config blocks any more" "$N" "window A"
+  no "... no desktop-commander" "$N" "desktop-commander"
+  no "... no manual restart steps for compose" "$N" "After every container restart"
   ok "install writes the container name to board.env" "$(sed -n '/^write_conf()/,/^}/p' $SRC/setup/setup.sh)" 'CONTAINER_NAME=${CONTAINER_NAME:-dmaos}'
 fi
 

@@ -111,3 +111,92 @@ Why the time is 0.75 and not 0.5:
 - **Board agents spent longer per task than the single agent:** A1 50 to 60 s, A2 about 50 s, against 43 s. A1, for one, fuzz-tested well beyond the checks (3,000 inputs, 400 stdlib files). That is thorough work, but slower.
 - **The review adds about 15 s at the end.**
 - **A perfect split of this work would have ended near 230 s, about 0.54.**
+
+## Warm agents on the MCP path, 1 vs 2, G1-G10 (2026-12-03)
+
+Same tasks as the 2026-11-26 G run (`BENCHMARK_TASKS_G.md`). Each agent is a headless Claude Code session (`claude -p`, Sonnet 5.5) started in `agent/`. It connects to the live container through `dmaos-connect`, exactly as a developer's session does, and has the five dmaos tools plus Claude Code's default built-ins. Parts 1 and 2 are installed: the shell runs as `agentN-run`, and during a review it runs in the review copy.
+
+Warm: each session first got a warm-up message ("call the shell once, reply READY") in the same running process. The real task was sent when both were warm. Only the real task is counted.
+
+Tokens:
+- **Billed:** input + cache writes + cache reads + output, from the session's cumulative counters. This matches the cost.
+- **Context growth:** the conversation size at the end minus after the warm-up. This is the measure the earlier runs used.
+
+| Arm | Time (s) | Billed tokens | Context growth | Cost | Tool calls | Tasks | Notes |
+|---|---|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 130 | 135,826 (cache reads 84,643, output 23,555) | 27,618 | $0.35 | 12 (3 model calls) | 10/10 | wrote all ten files with parallel shell calls; every check passed first time |
+| C: 2 warm agents, board | 100 (board: first claim to last done 94) | 597,586 (A1 309,001 + A2 288,585; cache reads 513,762, output 25,510) | 58,288 (A1 32,021 + A2 26,267) | $0.54 ($0.26 + $0.28) | 19 | 10/10 | auto-balance: M1 (5 tasks) to A1, M2 (5) to A2; 2 module reviews, 0 fails. A1's review ran 2 shell commands in the review copy of M2 (part 2, live); the copy was gone after pass |
+
+Ratios C / A: **time 0.77**, **cost 1.52**, **context growth 2.11**, **billed tokens 4.40**. Most of the billed tokens are cache reads: each board call is a model round that re-reads the ~30k context.
+
+Against the docker-terminal run (2026-11-26):
+- **Arm A:** 431 s and 71,823 context growth there; 130 s and 27,618 here.
+- **Arm C:** 322 s and 75,507 there; 100 s and 58,288 here.
+- **The time ratio is about the same** (0.75 then, 0.77 now).
+- **Absolute times are not a clean comparison.** The MCP agents wrote whole files in parallel calls and passed first time, and that run's agents did not. One run per arm cannot separate the tool path from how the model happened to work.
+- **The plumbing itself is small:**
+  - a shell call through the helper costs +0.5 ms;
+  - `review-status` takes about 160 ms after state-changing board calls;
+  - a review-shell command took 0.2–0.5 s.
+
+Setup notes (fixed in the benchmark copy only):
+- The check scripts default to `/workspace/project`; the live project is `/workspace/oportunity-finder`, so `bench/verify/*.sh` was rewritten.
+- `bench_setup.sh` copies from the now root-only code folder, so its copies are 0600. They were made readable with `chmod` run as group dmaos, which keeps setgid; the container has no CAP_FSETID.
+- A first arm A attempt hit both problems and is void.
+
+### Run 2, same setup, with the review trim live (2026-12-03, later)
+
+The review sheet now splits its diff budget across all files and asks the reviewer to judge from the checks and diffs, not to print whole files. Everything else is unchanged from run 1. Arm C ran before arm A this time; each arm started from a reset workspace.
+
+| Arm | Time (s) | Billed tokens | Context growth | Cost | Tool calls | Tasks | Notes |
+|---|---|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 132 | 135,789 | 27,391 | $0.36 | 5 (3 model calls) | 10/10 | almost identical to run 1 (130 s, $0.35) |
+| C: 2 warm agents, board | 112 (board: first claim to last done 106) | 528,765 (A1 234,551 + A2 294,214) | 49,351 (A1 21,583 + A2 27,768) | $0.51 ($0.21 + $0.30) | 17 | 10/10 | same split as run 1 (M1 to A1, M2 to A2); 0 fails; **no file printing in either review** (run 1: 5 files, 11.2k tokens) |
+
+Ratios C / A for run 2: **time 0.85**, **cost 1.44**, **context growth 1.80**, **billed tokens 3.89**. Run 1 was 0.77, 1.52, 2.11 and 4.40.
+
+**Why the board arm was slower in run 2: the split, not the review.**
+- A1 submitted at +55 s; A2 at +102 s, 47 s later (run 1: 32 s). A1 had nothing to review until then.
+- The board's effort estimate is mostly the length of the task text (`1 + spec/400 + 0.15 × asserts + …`). It put the modules at 13.4 vs 14.2 units, but M2 holds the two biggest programs (regex engine, tokenizer).
+- A2 wrote 14.8k output tokens in run 1 and 16.7k in run 2; A1 wrote 10.7k and 10.2k.
+
+**Where the board arm's $0.51 goes (run 2):**
+
+| Where | Tokens | Cost | Share |
+|---|---|---|---|
+| Output (the code) | 26.9k | $0.27 | 53% |
+| Own code read back in | ~24.7k | ~$0.10 | 19% |
+| Review sheets | ~13.7k | ~$0.06 | 11% |
+| Context re-reads | 452k | $0.05 | 9% |
+| Board chatter (status, wait, try) | ~6.5k | ~$0.03 | 5% |
+
+Prices fitted from run 1: cache write $4/M, cache read $0.10/M, output $10/M. Each agent starts from a ~27.5k base context (Claude Code's system prompt and its default tools); it is re-read on every call.
+
+### Run 3, same setup, with work dealt in rounds (2026-12-03, later)
+
+The board now deals the work in rounds from a pool instead of splitting it in two up front: each agent starts with about a quarter, and whoever submits a round first gets the next one in the same `submit`. The review trim is still live. Arm C ran first, then arm A, each from a reset workspace.
+
+| Arm | Time (s) | Billed tokens | Context growth | Cost | Tool calls | Tasks | Notes |
+|---|---|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 132 | 317,364 | 28,498 | $0.37 | 7 | 10/10 | same time as runs 1 and 2; more tool calls this time (7 vs 5), so more re-reads |
+| C: 2 warm agents, board | 103 (board: first claim to last done 95) | 763,788 (A1 408,769 + A2 355,019) | 52,911 (A1 26,162 + A2 26,749) | $0.56 ($0.29 + $0.27) | 26 | 10/10 | A1 did 3 rounds, A2 2; 0 fails; no file printing in reviews |
+
+Ratios C / A for run 3: **time 0.78**, **cost 1.53**, **context growth 1.86**, **billed tokens 2.41**. Run 2 was 0.85, 1.44, 1.80 and 3.89; run 1 was 0.77, 1.52, 2.11 and 4.40.
+
+**The rounds (board log, seconds after the first claim):**
+
+| s | What |
+|---|---|
+| 0 | A1 takes T1, T3; A2 takes T2, T10 (first round; 6 tasks in the pool) |
+| 41 | A2 submits its round and is dealt T6, T7, T9 in the same command |
+| 44 | A1 submits and is dealt T4, T5 |
+| 76 | A1 submits and is dealt T8, the last pool task |
+| 79 | A2 submits its last round |
+| 91 | A1 submits T8; the two modules are reviewed crosswise |
+| 95 | both reviews pass; all done |
+
+**What the rounds did:**
+- The idle wait at the end fell from 47 s (run 2) to 12 s. The agents' busy time came out even: model time 92.5 s and 83.5 s, against 57.6 s and 103.9 s in run 2.
+- Board time fell from 106 s to 95 s, and wall time from 112 s to 103 s. That's about run 1's 100 s, but run 1 still had a 32 s idle wait, and A2's share in run 1 happened to be smaller.
+- The extra rounds cost more turns: 26 tool calls instead of 17. Output rose from 26.9k to 28.0k tokens, cache writes from 49k to 53k, and re-reads from 452k to 764k. So arm C cost $0.56 instead of $0.51, about 5 cents more.
+- Each run is one sample. The ±10 s spread between runs 1 to 3 is about the size of the effect, so a few more runs would be needed for a firm number.

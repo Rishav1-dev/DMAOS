@@ -348,13 +348,23 @@ def handle_runner(conn, uid):
     run_id = ""
     try:
         req = read_request(conn)
+        a = active_conf()
+        review = str(req.get("review") or "")
+        if review:  # R9: a reviewer's command, in its own copy kept for the whole review (never the project)
+            if req.get("end"):
+                gitops.review_end(git_conf(a), review, str(req.get("run") or "") or None)
+                conn.sendall(json.dumps({"rc": 0, "out": ""}).encode())
+                return
+            # with git set up the copy comes only from the test copy of the held bytes, never the shared folder
+            cwd = gitops.review_dir(git_conf(a), review, str(req.get("run") or "") or None,
+                                    None if git_ready(a) else a["PROJECT"])
         argv = req["argv"]
         timeout = clamp_timeout(req.get("timeout"))
         if not argv:
             raise ValueError("empty command")
-        run_id = req.get("run") or ""
-        a = active_conf()
-        cwd = gitops.fresh_work_dir(git_conf(a), run_id) if run_id else a["PROJECT"]
+        if not review:
+            run_id = req.get("run") or ""
+            cwd = gitops.fresh_work_dir(git_conf(a), run_id) if run_id else a["PROJECT"]
     except (ValueError, OSError, KeyError, TypeError, socket.timeout, gitops.GitopsError) as e:
         conn.sendall(json.dumps({"rc": 126, "out": "bad runner request: %s" % e}).encode())
         return

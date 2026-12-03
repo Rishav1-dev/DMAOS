@@ -38,6 +38,10 @@ if want server; then
   out=$(D "[$INIT, $(call 4 write_file '{"path":"a/b.txt","content":"one\ntwo\n"}')]")
   ok "write_file writes inside the project (folders made)" "$(cat $T/proj/a/b.txt 2>&1)" "^one$"
   ok "new files are group-writable (other agents of the project can edit them)" "$(stat -c %A $T/proj/a/b.txt)" "^-rw-rw-"
+  out=$(DMAOS_SHELL_FD=99 D "[$INIT, $(call 5 shell '{"command":"echo RAN-AS-AGENT > ran.txt; echo RAN-AS-AGENT"}')]")
+  ok "shell with its helper gone: an error, never run as the agent itself" "$out" "shell helper"
+  no "... and the command did not run" "$out" "RAN-AS-AGENT"
+  ok "... (no file written)" "$(ls $T/proj/ran.txt 2>&1)" "No such file"
   ok "... and so are new folders" "$(stat -c %A $T/proj/a)" "^drwxrwx"
   out=$(D "[$INIT, $(call 5 read_file '{"path":"a/b.txt"}')]")
   ok "read_file reads it back" "$out" 'one\\ntwo'
@@ -69,6 +73,39 @@ if want server; then
   ok "the OS walls hold: another user's file is refused" "$out" 'Permission denied'
   no "... and its content is not shown" "$out" 'root-only'
   ok "the server has no credential code" "$(grep -ciE 'oauth|api[_-]?key|token|password' $SRC/setup/mcp_server.py)" "^0$"
+  echo "== server: during a review the shell runs in the review copy and the project is read-only (R9)"
+  cat > $T/bin/board <<EOB
+#!/bin/sh
+case "\$1" in
+  prompt) echo "worker agent";;
+  review-status) if [ -e $T/reviewing ]; then echo "REVIEWING A: TA1. Your shell runs in a review copy"; else echo "not reviewing"; fi;;
+  review-shell) if [ -e $T/ended ]; then echo "REFUSED: you are not reviewing anything"; exit 1; fi; echo "REVIEW-SHELL \$*";;
+  pass) rm -f $T/reviewing; echo "PASSED";;
+  *) echo "BOARD \$*";;
+esac
+EOB
+  echo keep > $T/proj/r.txt; touch $T/reviewing
+  out=$(D "[$INIT, $(call 20 shell '{"command":"echo IN-PROJECT > rv.txt"}')]")
+  ok "while reviewing, the shell goes to board review-shell" "$out" "REVIEW-SHELL review-shell --timeout 120 -- echo IN-PROJECT > rv.txt"
+  ok "... and nothing ran in the project" "$(ls $T/proj/rv.txt 2>&1)" "No such file"
+  out=$(D "[$INIT, $(call 21 shell '{"command":"--help"}')]")
+  ok "... a command that looks like an option is still the command" "$out" "REVIEW-SHELL review-shell --timeout 120 -- --help"
+  out=$(D "[$INIT, $(call 22 write_file '{"path":"r.txt","content":"HACK"}')]")
+  ok "write_file is refused while reviewing" "$out" "you are reviewing A"
+  ok "... and the file is unchanged" "$(cat $T/proj/r.txt)" "^keep$"
+  out=$(D "[$INIT, $(call 23 edit_file '{"path":"r.txt","old":"keep","new":"HACK"}')]")
+  ok "edit_file is refused while reviewing" "$out" "read-only for you until you pass or fail"
+  ok "... and the file is unchanged" "$(cat $T/proj/r.txt)" "^keep$"
+  ok "read_file still works" "$(D "[$INIT, $(call 24 read_file '{"path":"r.txt"}')]")" "keep"
+  out=$(D "[$INIT, $(call 25 shell '{"command":"true"}'), $(call 26 board '{"args":"pass A --close"}'), $(call 27 shell '{"command":"echo NORMAL > rv2.txt; echo NORMAL"}')]")
+  ok "after pass the shell is the normal shell again (same session)" "$(cat $T/proj/rv2.txt 2>&1)" "^NORMAL$"
+  touch $T/reviewing $T/ended
+  out=$(D "[$INIT, $(call 28 shell '{"command":"echo AFTER-SWEEP"}')]")
+  ok "a review the board already ended: the normal shell" "$out" "AFTER-SWEEP"
+  no "... without a refusal shown" "$out" "REFUSED"
+  rm -f $T/reviewing $T/ended
+  out=$(D "[$INIT, $(call 29 write_file '{"path":"r.txt","content":"new"}')]")
+  ok "not reviewing: write_file works" "$(cat $T/proj/r.txt)" "^new$"
 fi
 
 if want connect; then
@@ -88,7 +125,7 @@ if want connect; then
 
   # a throwaway board, project and run folder; the real agent1/agent2 users are only dropped to
   C=$T/c; rm -rf $C; mkdir -p $C/proj $C/db $C/out $C/run $C/etc $C/bin
-  chmod 777 $C $C/proj
+  chmod 777 $C; chgrp dmaos $C/proj 2>/dev/null; setpriv --regid dmaos --clear-groups -- chmod 2777 $C/proj 2>/dev/null || chmod 777 $C/proj   # like a real project: group dmaos, setgid (as group dmaos: no CAP_FSETID)
   printf '#!/bin/sh\nif [ "$1" = prompt ]; then echo "worker agent called $(id -un)"; exit 0; fi\necho "BOARD $*"\n' > $C/bin/board
   chmod 755 $C/bin $C/bin/board
   cat > $C/board.env <<EOC
@@ -114,6 +151,21 @@ EOC
   CX() { DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py $*" python3 $HERE/mcp_drv.py "[$INIT]" 2>&1; }
   out=$(CX)
   ok "a session gets the first free agent, as that Linux user" "$out" "worker agent called agent1"
+  SH() { DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py --agent A1" python3 $HERE/mcp_drv.py "[$INIT, $1]" 2>&1; }
+  out=$(SH "$(call 2 shell '{"command":"id -un; id -nG; echo x > by-shell.txt"}')")
+  ok "the shell runs as the agent's run user, never as the agent (code cannot act as A1 on the board)" "$out" "agent1-run"
+  no "... which is not in boardusers (it cannot reach the board socket)" "$out" "boardusers"
+  ok "... and is in the project group" "$out" "dmaos"
+  ok "files the shell makes are group-writable" "$(stat -c %A $C/proj/by-shell.txt 2>&1)" "^-rw-rw-"
+  ok "the agent's edit_file can edit what the shell made" "$(SH "$(call 3 edit_file '{"path":"by-shell.txt","old":"x","new":"y"}')")" "edited by-shell.txt"
+  SH "$(call 4 write_file '{"path":"by-agent.txt","content":"a\n"}')" >/dev/null
+  SH "$(call 5 shell '{"command":"echo b >> by-agent.txt"}')" >/dev/null
+  ok "the shell can edit what write_file made" "$(tr '\n' ' ' < $C/proj/by-agent.txt)" "^a b $"
+  out=$(SH "$(call 6 shell '{"command":"sleep 30 & sleep 30","timeout":2}')")
+  ok "a shell timeout is reported" "$out" "timed out after 2"
+  sleep 1
+  ok "... and kills the whole command, background jobs too" "$(pgrep -u agent1-run sleep | wc -l)" "^0$"
+  ok "the shell helper ends with the session" "$(pgrep -u agent1-run | wc -l)" "^0$"
   out=$(DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py" python3 $HERE/mcp_drv.py "[$INIT]" 2>/dev/null)
   ok "... and stdout carries only the MCP answer" "$out" '^{"jsonrpc"'
   ok "the board heard that A1 joined" "$($B status --as owner --recent 5 2>&1)" "A1 joined"
