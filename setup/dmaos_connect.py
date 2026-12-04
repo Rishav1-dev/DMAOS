@@ -116,11 +116,15 @@ def live_sessions(folder):
             uid, start = proc_id(pid)
             agent_uid = pwd.getpwnam(name).pw_uid
             if len(parts) > 1:
-                # the same process (pid and start time). It is still root for a moment after the lock is released
-                # (the exec into setpriv, before it drops to the agent): that window counts as the session too
-                if parts[1] != start or uid not in (agent_uid, 0):
-                    continue
-            elif uid != agent_uid:  # an old lease without a start time: only the agent's own process counts
+                # the same process (pid and start time) is the session: the lease was written by that very process
+                # just before it became the MCP server. Its command line is NOT checked: Linux frees the slot lock in
+                # the middle of that exec, before the new command line is filled in, so a session waiting on the
+                # lock could read it empty and take this agent too (seen live 2026-12-04). It is still root for a
+                # moment (the exec into setpriv, before it drops to the agent): that window counts as the session too
+                if parts[1] == start and uid in (agent_uid, 0):
+                    out.add(name)
+                continue
+            if uid != agent_uid:  # an old lease without a start time: only the agent's own process counts
                 continue
             if b"mcp_server" in open("/proc/%d/cmdline" % pid, "rb").read():
                 out.add(name)

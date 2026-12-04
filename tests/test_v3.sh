@@ -348,15 +348,15 @@ ok "the parent's checks wait for its parts" "$out" "checks of T1 run once every 
 printf 'import a\ndef g():\n    return 2\n' > $T/proj/lib/m1/b.py
 ok "a part that imports its sibling is refused at submit" "$($B submit T2 --result "b" --as A2)" "imports a, which belongs to T1"
 printf 'def g():\n    return 2\n' > $T/proj/lib/m1/b.py
-out=$($B submit T2 --result "b" --wait --as A2)
-ok "submit --wait goes straight on to the next work" "$out" "REVIEWING module M1: T1"
+out=$(BOARD_REVIEW_GRACE_SECONDS=0 $B submit T2 --result "b" --wait --as A2)  # A3 was seen but never takes it
+ok "submit --wait goes straight on to the next work: one review of both parts" "$out" "REVIEWING module M1: T1, T2"
 ok "the parent's checks run on the combined result" "$out" "check 1 PASS"
+ok "an author reviewing split work is warned" "$out" "WARNING: A2 reviews module M1 including its own work (T2)"
+ok "... and the news says so in words" "$($B status --as A1)" "A2 reviews module M1 including its own work (T2), because"
 out=$(BOARD_WAIT_SECONDS=3 $B pass M1 --close --wait --as A2)
-ok "pass --close --wait finishes and then waits" "$out" "DONE T1"
-ok "the waiting ends by itself" "$out" "Still nothing for you after 3 s"
-out=$($B test M1 --as A1)
-ok "the other agent reviews the split-off part" "$out" "REVIEWING module M1: T2"
-ok "and closes it" "$($B pass M1 --close --as A1)" "DONE T2"
+ok "pass --close --wait finishes both parts" "$out" "DONE T1, T2"
+ok "... and nothing is left" "$out" "NOTHING LEFT FOR YOU"
+no "no second review of the split-off part" "$($B test M1 --as A1 2>&1)" "REVIEWING"
 
 echo "== board balance: about the same effort for every agent"
 fresh
@@ -437,6 +437,324 @@ no "work that needs another agent's task is not dealt to someone else" "$($B est
 out=$($B submit W-A2 --how "x" --result "y" --as A2)
 ok "it goes to the agent whose task it needs" "$($B estimate T6)" "T6   W-A2"
 
+echo "== adaptive team: a second agent joins only when the work repays it; rounds have a minimum size"
+fresh
+for i in 1 2 3 4; do $B add "Tiny $i" --files lib/t$i.py --as owner >/dev/null; done  # 4 x 1 unit: about 48 s in all
+$B setting agents A1,A2 --as owner >/dev/null
+est=$($B estimate)
+ok "a small job goes to one agent, whole" "$(printf '%s\n' "$est" | grep -c ' W-A1 ')" "^4$"
+ok "... the second agent gets none of it" "$(printf '%s\n' "$est" | grep -c ' W-A2 ')" "^0$"
+ok "... and nothing waits in the pool" "$(printf '%s\n' "$est" | grep -c ' POOL ')" "^0$"
+ok "the one agent takes it in one round" "$($B wait --timeout 3 --as A1)" "CONTINUE: you have T1, T2, T3, T4"
+$B submit W-A1 --how "x" --result "y" --as A1 >/dev/null 2>&1
+ok "the other agent still reviews it" "$($B wait --timeout 3 --as A2)" "REVIEWING module W-A1"
+fresh
+for i in 1 2 3 4; do $B add "Job $i" --files lib/j$i.py --brief "$(printf 'x%.0s' $(seq 1 400))" --as owner >/dev/null; done
+$B setting agents A1,A2 --as owner >/dev/null
+ok "a job big enough brings in the second agent" "$($B estimate | grep -c ' W-A2 ')" "^1$"
+fresh
+for i in $(seq 1 12); do $B add "Small $i" --files lib/s$i.py --as owner >/dev/null; done  # 12 x 1 unit
+$B setting agents A1,A2,A3 --as owner >/dev/null  # a share would be 12/6 = 2 units; the minimum is 30 s = 2.5 units
+ok "a round is never smaller than the minimum (about 30 s of work)" "$($B estimate | grep -c ' W-A1 ')" "^3$"
+ok "... for every agent dealt" "$($B estimate | grep -c ' W-A2 ')" "^3$"
+# (after 3 finished tasks the board uses its own measured seconds per unit instead of the 12 s default)
+
+echo "== finish-time team: another agent joins when it would finish the work sooner, start-up included"
+br() { printf 'x%.0s' $(seq 1 $1); }  # a brief of N characters: 400 = 1 unit = 12 s
+five() {  # T1, a 5-minute task: 1 unit + 8 heavy check loops x 3 units = 25 units = 300 s (briefs stop at 2000 characters)
+  $B add "Five minutes" --files lib/f.py --as owner >/dev/null
+  for i in 1 2 3 4 5 6 7 8; do echo "for _ in range(1000): pass"; done > $T/proj/lib/chk_f.py
+  $B check add T1 "it runs" --cmd "python3 lib/chk_f.py" --as owner >/dev/null
+}
+fresh
+$B add "One minute" --files lib/m.py --brief "$(br 1600)" --as owner >/dev/null
+$B add "Quick a" --files lib/qa.py --brief "$(br 100)" --as owner >/dev/null
+$B add "Quick b" --files lib/qb.py --brief "$(br 100)" --as owner >/dev/null
+$B setting agents A1,A2 --as owner >/dev/null
+est=$($B estimate)
+ok "a 1-minute task does not take the quick ones with it" "$(printf '%s\n' "$est" | grep -c ' W-A2 ')" "^2$"
+ok "... it is a round of its own" "$(printf '%s\n' "$est" | grep -c ' W-A1 ')" "^1$"
+fresh
+five
+$B add "Half minute" --files lib/h.py --brief "$(br 600)" --as owner >/dev/null
+$B setting agents A1,A2 --as owner >/dev/null
+ok "next to a 5-minute task, a 30 s task goes to the second agent" "$($B estimate T2)" "T2   W-A2"
+fresh
+five
+$B setting agents A1,A2 --as owner >/dev/null
+$B wait --timeout 3 --as A1 >/dev/null
+$B add "Half minute" --files lib/h.py --brief "$(br 600)" --as owner >/dev/null
+$B wait --timeout 3 --as A2 >/dev/null
+ok "an agent busy for 5 more minutes does not hold back new work" "$($B estimate T2)" "T2   W-A2"
+fresh
+five
+$B setting agents A1,A2 --as owner >/dev/null
+$B wait --timeout 3 --as A1 >/dev/null
+python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set claimed_at=? where id='T1'\", (time.time()-290,)); c.commit()"
+$B add "Half minute" --files lib/h.py --brief "$(br 600)" --as owner >/dev/null
+$B wait --timeout 3 --as A2 >/dev/null
+ok "... but work waits for an agent about to finish, when that is sooner" "$($B estimate T2)" "T2   POOL"
+
+echo "== estimates learn from history: a prior, a floor and a spread"
+hist() {  # finished tasks that took the given seconds each (1 unit apiece), before any team is named
+  i=0; for s in "$@"; do i=$((i+1)); $B add "Hist $i" --files lib/h$i.py --as owner >/dev/null; done
+  python3 - "$T/db/b.db" "$@" <<'PY'
+import sqlite3, sys, time
+con = sqlite3.connect(sys.argv[1]); t0 = time.time() - 100000
+ids = [r[0] for r in con.execute("select id from tasks where title like 'Hist %' order by rowid")]
+for k, (tid, s) in enumerate(zip(ids, sys.argv[2:])):
+    con.execute("insert into events(ts,actor,kind,task,detail) values(?,?,?,?,?)", (t0 + k * 1000, "H", "claim", tid, "{}"))
+    con.execute("insert into events(ts,actor,kind,task,detail) values(?,?,?,?,?)", (t0 + k * 1000 + float(s), "H", "submit", tid, "{}"))
+    con.execute("update tasks set status='done' where id=?", (tid,))
+con.commit()
+PY
+}
+fresh
+hist 0.5 0.5 0.5
+ok "tasks submitted within a second of their claim say nothing about time" "$($B estimate | head -1)" "1 unit = 12 s, default"
+fresh
+hist 3 3 3
+ok "a task done in a few seconds is real work and counts (fast agents finish small tasks in 2-5 s)" "$($B estimate | head -1)" "from 3 finished tasks"
+fresh
+hist 6 6 6
+out=$($B estimate | head -1)
+ok "a short history is blended with the default, not trusted alone" "$out" "1 unit = 9 s"
+ok "... the header says what the unit is built from" "$out" "from 3 finished tasks and the 12 s default"
+fresh
+hist $(for i in $(seq 1 30); do echo 20; done)
+ok "a long history outweighs the default" "$($B estimate | head -1)" "1 unit = 1[89] s"
+fresh
+hist 10 10 10 10 10 10 10 10 25 30
+ok "estimate shows how far tasks run over their estimate" "$($B estimate | head -1)" "9 in 10 took at most 2.5x"
+$B add "Big" --files lib/big.py --brief "$(br 8000)" --as owner >/dev/null
+$B claim T11 --as A1 >/dev/null
+e=$($B estimate T11 | sed -n 's/.*~ *\([0-9]*\) s.*/\1/p')
+back() { python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set claimed_at=? where id='T11'\", (time.time()-$1*$e,)); c.commit()"; }
+$B status --as A2 >/dev/null
+back 2.2
+no "no split suggestion while a task is within what this board's tasks usually take" "$($B heartbeat --as A1 2>&1)" "SPLIT?"
+$B status --as A2 >/dev/null
+back 2.7
+ok "a split suggestion once it runs past that" "$($B heartbeat --as A1 2>&1)" "SPLIT? T11 has run"
+
+echo "== better estimates: a size from whoever writes the task, and weights fitted to this board when they predict better"
+fresh
+$B add "Sized" --files lib/z.py --size L --as owner >/dev/null
+ok "a task can be added with a size" "$($B estimate T1)" "T1 .* 4.0 units"
+$B add "Huge" --files lib/zz.py --size xl --as owner >/dev/null
+ok "XL is 8 units" "$($B estimate T2)" "T2 .* 8.0 units"
+ok "a size must be S, M, L or XL" "$($B add "Bad" --files lib/zb.py --size Q --as owner 2>&1)" "size is S, M, L or XL"
+fresh
+hist 20 20 20
+ok "with few finished tasks, accuracy says what it needs" "$($B estimate --accuracy)" "needs 8 finished tasks"
+hist2() {  # finished tasks: BRIEF_CHARS:ASSERTS:SECONDS each
+  j=0; for spec in "$@"; do j=$((j+1))
+    c=${spec%%:*}; r=${spec#*:}; a=${r%%:*}; s=${r#*:}
+    out=$($B add "Hist $s" --files lib/hh$j.py --brief "$(br $c)" --as owner)
+    id=$(printf '%s' "$out" | sed -n 's/^ADDED \(T[0-9]*\).*/\1/p')
+    if [ "$a" -gt 0 ]; then
+      for k in $(seq 1 $a); do echo "assert True"; done > $T/proj/lib/chk_$id.py
+      $B check add $id "it runs" --cmd "python3 lib/chk_$id.py" --as owner >/dev/null
+    fi
+    printf '%s %s\n' "$id" "$s" >> $T/hist2
+  done
+  python3 - "$T/db/b.db" "$T/hist2" <<'PY'
+import sqlite3, sys, time
+con = sqlite3.connect(sys.argv[1]); t0 = time.time() - 100000
+for k, line in enumerate(open(sys.argv[2])):
+    tid, s = line.split()
+    con.execute("insert into events(ts,actor,kind,task,detail) values(?,?,?,?,?)", (t0 + k * 1000, "H", "claim", tid, "{}"))
+    con.execute("insert into events(ts,actor,kind,task,detail) values(?,?,?,?,?)", (t0 + k * 1000 + float(s), "H", "submit", tid, "{}"))
+    con.execute("update tasks set status='done' where id=?", (tid,))
+con.commit()
+PY
+  rm -f $T/hist2
+}
+fresh
+hist2 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72 4800:0:72
+acc=$($B estimate --accuracy)
+ok "accuracy compares the formula, fitted weights and the median" "$acc" "every task = median"
+ok "the formula stays in use when it predicts as well" "$acc" "board formula .*<- in use"
+fresh
+hist2 2000:0:15 2000:0:16 2000:0:14 2000:0:15 2000:0:15 2000:0:16 50:10:90 50:10:88 50:10:92 50:10:90 50:10:91 50:10:89
+acc=$($B estimate --accuracy)
+ok "when this board's tasks do not follow the formula, the fitted weights win" "$acc" "fitted to this board .*<- in use"
+ok "... and the header says so" "$($B estimate | head -1)" "fitted to this board"
+$B add "New long" --files lib/nl.py --brief "$(br 2000)" --as owner >/dev/null
+out=$($B add "New short" --files lib/ns.py --brief "$(br 50)" --as owner)
+id=$(printf '%s' "$out" | sed -n 's/^ADDED \(T[0-9]*\).*/\1/p')
+for k in $(seq 1 10); do echo "assert True"; done > $T/proj/lib/chk_$id.py
+$B check add $id "it runs" --cmd "python3 lib/chk_$id.py" --as owner >/dev/null
+sl=$($B estimate T13 | sed -n 's/.*~ *\([0-9]*\) s.*/\1/p'); ss=$($B estimate $id | sed -n 's/.*~ *\([0-9]*\) s.*/\1/p')
+ok "a short task with many asserts is now estimated longer than a long brief" "$([ "$ss" -gt "$sl" ] && echo yes || echo "no: $ss vs $sl")" "^yes$"
+
+echo "== split work: one review of both parts, by a third agent when one is here, else by an author with a warning"
+splitjob() {  # team $1; A1 gets T1 (two files) and splits lib/s/b.py off to A2; both parts are submitted
+  fresh
+  $B add "Two parts" --files lib/s/a.py,lib/s/b.py --as owner >/dev/null
+  $B setting agents $1 --as owner >/dev/null
+  $B wait --timeout 3 --as A1 >/dev/null
+  $B split T1 --piece 'files=lib/s/a.py;provides=f' --piece 'files=lib/s/b.py;provides=g' --to A2 --as A1 >/dev/null
+  $B wait --timeout 3 --as A2 >/dev/null
+  mkdir -p $T/proj/lib/s; echo 'def f(): return 1' > $T/proj/lib/s/a.py; echo 'def g(): return 2' > $T/proj/lib/s/b.py
+  $B submit T1 --how x --result y --as A1 >/dev/null 2>&1
+}
+splitjob A1,A2,A3
+$B status --as A3 >/dev/null 2>&1  # A3 is here, with nothing in hand
+out=$($B submit T2 --how x --result y --as A2 2>&1)
+no "an author does not review split work while a third agent is here" "$out" "REVIEWING"
+no "... not even the other author's part" "$($B wait --timeout 3 --as A1)" "REVIEWING"
+out=$($B wait --timeout 3 --as A3)
+ok "the third agent reviews both parts in one review" "$out" "REVIEWING module W-A1: T1, T2, written by A1, A2"
+no "... with no warning" "$out" "WARNING"
+splitjob A1,A2,A3
+$B status --as A3 >/dev/null 2>&1
+$B submit T2 --how x --result y --as A2 >/dev/null 2>&1
+python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set stage_at=? where status='review'\", (time.time()-40,)); c.commit()"
+out=$($B wait --timeout 3 --as A1)
+ok "nobody else took it within 30 s: an author reviews all of it" "$out" "REVIEWING module W-A1: T1, T2"
+ok "... with a warning that is recorded" "$out" "WARNING: A1 reviews module W-A1 including its own work"
+ok "... saying why" "$out" "A3 did not take it within 30 s"
+ok "the author can pass it" "$($B pass W-A1 --close --as A1 2>&1)" "PASSED\|passed\|DONE\|done"
+splitjob A1,A2
+out=$($B submit T2 --how x --result y --as A2 2>&1)
+ok "with no third agent, the author who is free first reviews it at once" "$out" "REVIEWING module W-A1: T1, T2"
+ok "... with the warning" "$out" "because no third agent is here"
+splitjob A1,A2,A3
+$B status --as A3 >/dev/null 2>&1
+python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update agents set last_seen=? where name='A3'\", (time.time()-660,)); c.commit()"
+out=$($B submit T2 --how x --result y --as A2 2>&1)
+ok "an agent away for 10 minutes does not count as here" "$out" "REVIEWING module W-A1: T1, T2"
+out=$($B status --full --as owner)
+ok "status tags each agent: away" "$out" "A3 (away"
+ok "... active (on a task or a review)" "$out" "A2 (active"
+ok "... idle (here, nothing in hand)" "$out" "A1 (idle"
+
+echo "== kept history: reset-board keeps how fast tasks went, so the next board does not start from the 12 s guess"
+fresh
+hist 6 6 6 6 6 6
+$B admin reset-board --yes >/dev/null
+out=$($B estimate | head -1)
+ok "after a reset the board starts from the kept speed, not the 12 s default" "$out" "1 unit = 6 s"
+ok "... and says where it comes from" "$out" "6 tasks kept from earlier boards"
+hist 12
+ok "the new board's own tasks count at once (the kept speed weighs as one task)" "$($B estimate | head -1)" "1 unit = 9 s"
+$B admin reset-board --yes >/dev/null
+ok "a second reset keeps both boards' tasks" "$($B estimate | head -1)" "7 tasks kept from earlier boards"
+fresh
+ok "a board with nothing kept still starts from the default" "$($B estimate | head -1)" "1 unit = 12 s, default"
+
+echo "== work still running raises the unit: a task far past its estimate proves the unit is too small"
+fresh
+$B add "Slow" --files lib/s1.py --brief "$(br 400)" --as owner >/dev/null
+$B add "Next" --files lib/s2.py --brief "$(br 400)" --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+claimed_ago() { python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set claimed_at=? where id='$1'\", (time.time()-$2,)); c.commit()"; }
+claimed_ago T1 30
+no "a task 30 s in says nothing yet" "$($B estimate | head -1)" "running"
+claimed_ago T1 240
+out=$($B estimate)
+ok "a task 240 s into a 2-unit estimate makes the unit at least 120 s" "$(echo "$out" | head -1)" "1 unit = 120 s"
+ok "... and the header says why" "$(echo "$out" | head -1)" "work still running shows at least 120 s"
+ok "... so the next task's estimate grows with it" "$(echo "$out" | grep '^  T2')" "~ 240 s"
+python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update agents set last_seen=? where name='A1'\", (time.time()-720,)); c.commit()"
+no "an agent that is away (maybe dropped) does not raise it" "$($B estimate | head -1)" "running"
+
+echo "== the estimate at claim, and a split offer for a big task"
+fresh
+$B add "Small" --files lib/s.py --brief "$(br 400)" --as owner >/dev/null
+out=$($B claim T1 --as A1)
+ok "the claim shows the task's estimate and how hard it is" "$out" "effort: about 24 s (easy)"
+fresh
+br 2000 > $T/proj/lib/spec.md
+$B add "Big" --files lib/b1.py,lib/b2.py --brief "$(br 2000)" --ctx lib/spec.md --as owner >/dev/null
+out=$($B claim T1 --as A1)
+ok "a big task shows as hard" "$out" "effort: about 1[2-9][0-9] s (hard)"
+no "... but with nobody else here there is no split offer" "$out" "SPLIT IT?"
+fresh
+br 2000 > $T/proj/lib/spec.md
+$B add "Big" --files lib/b1.py,lib/b2.py --brief "$(br 2000)" --ctx lib/spec.md --as owner >/dev/null
+$B add "Other" --files lib/o.py --brief "$(br 400)" --as owner >/dev/null
+$B claim T2 --as A2 >/dev/null
+out=$($B claim T1 --as A1)
+ok "with another agent here, a big task with several files offers a split before it is started" "$out" "SPLIT IT? T1 is hard"
+ok "... with the command, written for its files" "$out" "board split T1 --piece \"files=lib/b1.py"
+ok "the brief shows the offer too" "$($B brief --as A1)" "SPLIT IT? T1"
+out=$($B split T1 --piece "files=lib/b1.py;provides=f" --piece "files=lib/b2.py;provides=g" --as A1 2>&1)
+ok "split at claim gives the piece to the agent free soonest, even when none is idle" "$out" "goes to A2"
+ok "... and the piece has its own estimate in its brief" "$($B brief T3)" "effort: about"
+fresh
+br 2000 > $T/proj/lib/spec.md
+$B add "Big one file" --files lib/b1.py --brief "$(br 2000)" --ctx lib/spec.md --as owner >/dev/null
+$B status --as A2 >/dev/null
+no "a big task with one file is not offered a split (pieces need their own files)" "$($B claim T1 --as A1)" "SPLIT IT?"
+
+echo "== split pieces go first, and a split parent waits for its pieces"
+fresh
+$B setting auto_balance off --as owner >/dev/null
+$B add "Big" --files lib/p1.py,lib/p2.py --brief "$(br 400)" --as owner >/dev/null
+$B add "Later 1" --files lib/l1.py --brief "$(br 400)" --as owner >/dev/null
+$B add "Later 2" --files lib/l2.py --brief "$(br 400)" --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+$B split T1 --piece "files=lib/p1.py;provides=f" --piece "files=lib/p2.py;provides=g" --to A2 --as A1 >/dev/null
+$B wait --timeout 3 --as A2 >/dev/null
+ok "a split piece comes before its agent's other ready work (its parent waits on it)" "$($B status)" "T4 IN PROGRESS (A2"
+echo 'def f(): return 1' > $T/proj/lib/p1.py
+$B submit T1 --result "my part" --as A1 >/dev/null 2>&1
+out=$($B wait --timeout 3 --as A3 2>&1)
+no "a split parent submitted before its pieces is not offered for review" "$out" "reviewing T1"
+echo 'def g(): return 2' > $T/proj/lib/p2.py
+$B submit T4 --result "piece" --as A2 >/dev/null 2>&1
+ok "... and it goes to review once every piece is submitted" "$($B status --full)" "T1  TESTING"
+
+echo "== the only agent here: the board says so, and a sub-agent may review its work"
+alonejob() {  # A1 gets T1, A2 gets T2; A2 was here once (two families exist) but left 12 minutes ago; A1 writes T1
+  fresh
+  $B add "One" --files lib/o1.py --brief "$(br 2000)" --as owner >/dev/null
+  $B add "Two" --files lib/o2.py --brief "$(br 2000)" --as owner >/dev/null
+  $B setting agents A1,A2 --as owner >/dev/null
+  $B estimate --as A2 >/dev/null 2>&1
+  python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update agents set last_seen=? where name='A2'\", (time.time()-720,)); c.commit()"
+  $B wait --timeout 3 --as A1 >/dev/null
+  echo 'x = 1' > $T/proj/lib/o1.py
+}
+alonejob
+out=$($B submit W-A1 --how x --result y --as A1 2>&1)
+ok "the only agent here is told so" "$out" "ONLY YOU ARE HERE: you are the only active agent (A2 away)"
+ok "... with the way out for its review: a sub-agent" "$out" "board test W-A1 --as A1.1"
+ok "... and the work that waits for the away agent" "$out" "A2's work (T2) waits for A2"
+out=$($B wait --timeout 3 --as A1)
+ok "board wait says it at once instead of waiting" "$out" "ONLY YOU ARE HERE"
+out=$($B wait --timeout 3 --as A1.1)
+ok "the sub-agent reviews the module" "$out" "REVIEWING module W-A1: T1"
+ok "... with a recorded warning" "$out" "allowed because no other agent is here"
+alonejob
+$B status --as A2 >/dev/null 2>&1  # A2 is here (and takes T2)
+out=$($B submit W-A1 --how x --result y --as A1 2>&1)
+no "with another agent here, nothing is said" "$out" "ONLY YOU ARE HERE"
+ok "... and a sub-agent may not review its own family's work" "$($B test W-A1 --as A1.1 2>&1)" "REFUSED"
+
+echo "== fewer turns: submit runs the checks, so there is no board try before it"
+fresh
+for i in 1 2 3 4; do $B add "Job $i" --files lib/f$i.py --as owner >/dev/null; done
+$B check add T1 "the file exists" --cmd "test -f lib/f1.py" --as owner >/dev/null
+$B setting agents A1,A2 --as owner >/dev/null
+out=$($B wait --timeout 3 --as A1)
+ok "a round says: write, then submit" "$out" "Write them all, then: board submit W-A1 --wait"
+ok "and that submit runs the checks" "$out" "submit runs every check first"
+no "it no longer asks for board try first" "$out" "board try"
+out=$($B submit W-A1 --how "x" --result "y" --as A1 2>&1)
+ok "a failing check still stops the submit and says which" "$out" "T1 check 1 FAIL"
+ok "nothing is submitted" "$out" "nothing was submitted"
+fresh
+$B add "Solo" --files lib/s.py --as owner >/dev/null
+out=$($B wait --timeout 3 --as A1)
+ok "one task: work it, then submit" "$out" "CONTINUE: you are on T1. Do not ask the owner. Work it, then board submit"
+no "one task: no board try first" "$out" "board try"
+out=$($B prompt --as A1)
+ok "the agent prompt says submit runs the checks" "$out" "board submit runs the owner-approved checks first"
+no "the agent prompt no longer asks for board try first" "$out" "Check your work with: board try"
+
 echo "== a review already under way is shown again, not refused"
 fresh
 mkdir -p $T/proj/lib/m1
@@ -474,6 +792,7 @@ mkdir -p $T/proj/lib/rv
 $B module add RV --paths lib/rv/ --as owner >/dev/null
 $B add "big one" --module RV --files lib/rv/big.py --as owner >/dev/null
 $B add "small one" --module RV --files lib/rv/small.py --as owner >/dev/null
+echo 'BIG = 0' > $T/proj/lib/rv/big.py; echo 'SMALL = 0' > $T/proj/lib/rv/small.py  # modified files keep their diffs
 $B claim RV --as A1 >/dev/null
 python3 -c "print('\n'.join('BIG_%03d = %d' % (i, i) for i in range(300)))" > $T/proj/lib/rv/big.py
 python3 -c "print('\n'.join('SMALL_%03d = %d' % (i, i) for i in range(300)))" > $T/proj/lib/rv/small.py
@@ -484,6 +803,56 @@ no "the budget holds: the end of the first file is not shown" "$out" "+BIG_299"
 ok "a cut file says how much is left and how to see it" "$out" "more lines: board diff TRV1 lib/rv/big.py"
 ok "the note says the checks ran on the full code" "$out" "checks above ran on the full code"
 ok "... and asks for diffs, not whole files" "$out" "do not print whole files"
+
+echo "== review sheet: a new file is shown as an outline, the board's own output is not news, and news is per module"
+fresh
+mkdir -p $T/proj/lib/nw $T/proj/dash
+export BOARD_OUT=$T/proj/dash  # the board's dashboard inside the project, as on the live install
+$B module add NW --paths lib/nw/ --as owner >/dev/null
+$B add "parser" --module NW --files lib/nw/parse.py --as owner >/dev/null
+$B add "helper" --module NW --files lib/nw/help.js --as owner >/dev/null
+$B claim NW --as A1 >/dev/null
+$B status --as A2 >/dev/null 2>&1  # A2 is on the board before the news
+cat > $T/proj/lib/nw/parse.py <<'PY'
+"""A tiny parser."""
+LIMIT = 10
+
+
+class Parser:
+    """Parses one line at a time."""
+
+    def feed(self, line, strict=False):
+        body_marker_one = line.strip()
+        return body_marker_one
+
+
+def parse(text):
+    """Parse all of text."""
+    body_marker_two = [Parser().feed(x) for x in text.splitlines()]
+    return body_marker_two
+PY
+cat > $T/proj/lib/nw/help.js <<'JS'
+export function helpText(name) {
+  const body_marker_three = "hi " + name;
+  return body_marker_three;
+}
+JS
+news=$($B submit NW --how x --result "parser and helper" --as A1 >/dev/null 2>&1; $B status --as A2 2>&1)
+ok "news groups a module's tasks into one line" "$news" "A1 SUBMITTED module NW: TNW1, TNW2"
+ok "... only one SUBMITTED line" "$(printf '%s\n' "$news" | grep -c 'SUBMITTED')" "^1$"
+out=$($B test NW --as A2 2>&1)
+ok "a new file shows its outline: classes" "$out" "L5 *class Parser: *Parses one line at a time."
+ok "... methods with their arguments" "$out" "L8 *def feed(self, line, strict=False)"
+ok "... functions with their docstring" "$out" "L13 *def parse(text): *Parse all of text."
+ok "... the module docstring" "$out" "L1 *\"\"\"A tiny parser.\"\"\""
+ok "... and functions in other languages" "$out" "L1 *export function helpText(name)"
+no "the body is not printed" "$out" "body_marker"
+ok "the outline says how to see the whole file" "$out" "full code: board diff TNW1 lib/nw/parse.py"
+no "the board's own output folder is not listed as an undeclared change" "$out" "undeclared dash/"
+news=$($B status --as A1 2>&1)
+ok "the reviewer's TESTING news is one line per module" "$(printf '%s\n' "$news" | grep -c 'is TESTING')" "^1$"
+ok "... naming the module and its tasks" "$news" "A2 is TESTING module NW: TNW1, TNW2"
+export BOARD_OUT=$T/out
 
 echo
 echo "FAILED CHECKS: $FAILS"

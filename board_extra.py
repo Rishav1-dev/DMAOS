@@ -358,7 +358,9 @@ def snapshot_task(con, t):
 def undeclared_since(since, tracked, limit=40):
     cfg = config()
     own = os.path.relpath(core.HERE, core.ROOT).replace(os.sep, "/")  # wherever the board itself lives
-    skip = [core.norm_path(x) for x in list(DEFAULT_IGNORE) + [own] + cfg.get("ignore", []) + cfg.get("always_allow", [])]
+    outd = os.path.relpath(core.OUT_DIR, core.ROOT).replace(os.sep, "/")  # and its own output (dashboard, state)
+    mine = [x for x in (own, outd) if x != "." and not x.startswith("..")]
+    skip = [core.norm_path(x) for x in list(DEFAULT_IGNORE) + mine + cfg.get("ignore", []) + cfg.get("always_allow", [])]
     out = []
     for dp, dn, fn in os.walk(core.ROOT):
         dn[:] = [d for d in dn if d not in core.SKIP_DIRS and not d.startswith(".venv") and d != "venv"]
@@ -579,10 +581,11 @@ Use the board command for everything below, always with --as {name}. Every tool 
 
 0. If the board says PLANNING, follow it: interview the owner, write the plan (board plan format), board plan submit PATH.
 1. Start with: board wait --as {name}. It hands you your work (the brief is printed with it).
-2. Work only on the files your task lists. Check your work with: board try --as {name} (it runs the owner-approved
-   checks and may add a note from the board, such as a split suggestion).
-3. When it passes: board submit TASK --as {name} --result "one line" --wait (a whole module: board submit M1 ...).
-   --wait hands you the next work or review in the same command. A task that holds no files: board done TASK --no-review.
+2. Work only on the files your task lists. Write them all, then submit in the same turn: board submit TASK --as {name}
+   --result "one line" --wait (a whole module: board submit M1 ...). board submit runs the owner-approved checks first:
+   if one fails it prints which and why and nothing is submitted; fix it and submit again. (board try runs the same
+   checks without submitting, if you want them midway.)
+3. --wait hands you the next work or review in the same command. A task that holds no files: board done TASK --no-review.
 4. If the board suggests a split (SPLIT?), split only parts you have not started and that do not use each other:
    board split TASK --piece "files=a.py;provides=f" --piece "files=b.py;provides=g". Otherwise ignore it.
 5. To review another agent's work (board test, or board test M1): it runs the checks and shows the diff. Do not edit.

@@ -200,3 +200,80 @@ Ratios C / A for run 3: **time 0.78**, **cost 1.53**, **context growth 1.86**, *
 - Board time fell from 106 s to 95 s, and wall time from 112 s to 103 s. That's about run 1's 100 s, but run 1 still had a 32 s idle wait, and A2's share in run 1 happened to be smaller.
 - The extra rounds cost more turns: 26 tool calls instead of 17. Output rose from 26.9k to 28.0k tokens, cache writes from 49k to 53k, and re-reads from 452k to 764k. So arm C cost $0.56 instead of $0.51, about 5 cents more.
 - Each run is one sample. The ±10 s spread between runs 1 to 3 is about the size of the effect, so a few more runs would be needed for a firm number.
+
+### Run 4, fewer turns and outline review sheets (2026-12-04)
+
+Changes since run 3:
+- Agents submit without a `board try` first, since submit runs the same checks.
+- The benchmark prompt starts with `board wait`, not `board status`.
+- New files appear in the review sheet as an outline: classes and functions with their arguments and first docstring line. The full code is one `board diff` away.
+- The board's own output folder no longer shows up as "undeclared" changes.
+- News is one line per module.
+
+The rounds are unchanged. Arm C ran first, then arm A, each from a reset workspace.
+
+| Arm | Time (s) | Billed tokens | Context growth | Cost | Model calls | Tasks | Notes |
+|---|---|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 151 | 280,612 | 29,935 | $0.39 | 6 | 10/10 | slower than in runs 1-3 (130-132 s, $0.35-0.37): it wrote more code (25.0k output tokens) |
+| C: 2 warm agents, board | 88 (board: first claim to last done 82) | 701,615 (A1 314,773 + A2 386,842) | 41,903 (A1 21,656 + A2 20,247) | $0.50 ($0.25 + $0.25) | 16 | 10/10 | 3 rounds each; 0 fails; idle at the end 2 s |
+
+Ratios C / A for run 4: **time 0.59**, **cost 1.27**, **context growth 1.40**, **billed tokens 2.50**. Arm A was slower than usual this time. Against its usual 131 s and $0.36, arm C's ratios would be about **0.67** and **1.38**.
+
+**What changed in arm C, run 3 to run 4:**
+
+| | Run 3 | Run 4 |
+|---|---|---|
+| Wall time | 103 s | **88 s** |
+| Board time (first claim to all done) | 95 s | **82 s** |
+| Idle at the end | 12 s | **2 s** |
+| Model calls (A1 + A2) | 19 | **16** |
+| Review sheet | 13.5k characters | **4.6k and 6.2k** |
+| Review call, new input | 7.0k and 6.9k tokens | **3.5k and 2.8k** |
+| Context growth | 52,911 | **41,903** |
+| Cost | $0.56 | **$0.50** |
+
+- **Turns:** no `board try` calls remain. The 16 calls include one tool-search call (C2) and three of the agents' own choices: C1 read a check script, and C2 tried its code with python once and wrote a file in a separate call.
+- **Review sheets** are a third to a half of their run 3 size. They hold no `DMAOS-staging` noise and outlines instead of file openings. Neither reviewer asked for `board diff`; both passed after reading the checks and outlines.
+- **Board timeline:** A1 took T1, T6, T10 and A2 took T2, T3. At 39 s A1 was dealt T7, T9; at 46 s A2 got T5; at 57 s A2 got T4; at 67 s A1 got T8. Both last rounds were in by 78 s, and both reviews passed by 82 s.
+- One run per arm, as before. Arm A's 151 s shows the spread: about 20 s between runs of the same arm.
+
+## Long tasks on the MCP path, 1 vs 2, L1-L6 and X1-X8 (14 tasks, 2026-12-04)
+
+Same harness as runs 1-4 (warm `claude -p --model sonnet` sessions, `dmaos-connect`, the go flag starts the real task). The tasks are the 6 LARGE and 8 XL reimplementations, each checked against the real library. The first try was invalid: both board sessions became A1 (a race in `dmaos_connect.py`, fixed and installed the same day). In this run they connected in the same clock tick and became A1 and A2.
+
+| Arm | Time (s) | Billed tokens | Context growth | Cost | Model calls | Tasks | Notes |
+|---|---|---|---|---|---|---|---|
+| A: 1 warm agent, no board | 96 | 247,034 | 24,656 | $0.29 | 7 | 14/14 | 16.8k output tokens; one fix (a banned word in a docstring) |
+| C: 2 warm agents, board | 94 | 766,991 (A1 470,846 + A2 296,155) | 40,698 (A1 23,456 + A2 17,242) | $0.45 ($0.28 + $0.17) | 31 | 14/14 | 0 failed submits; each module reviewed by the other agent |
+
+Ratios C / A: **time 0.98**, **cost 1.57**, **context growth 1.65**, **billed tokens 3.10**.
+
+- **No speed-up this time.** These "long" tasks took Sonnet about 7 s each (14 tasks in 96 s alone), so the job was as short as G1-G10. The board's start-up, rounds and review take a fixed part of a short job.
+- **Dealing (corrected after a closer look):** by task count A1 got 10 and A2 got 4, but by time the two were close. A1 worked from 0 to 82 s; A2 from 0 to 68 s, then about 14 s until A1's module was ready for its review. A2 was not idle. It wrote its 4 files in one shell command, then wrote and ran its own fuzz-test script (with a 110 s time limit) before submitting. The finish-time rule did what it says: each new round went to whoever was free first, and that was always A1 (at 26, 42 and 52 s). The pool was empty at 52 s, before A2 came back at 68 s.
+- **The estimates were 2 to 4 times too high:** 28-45 s a task, 528 s in all. The real time was about 5-17 s a task. `reset-board` had removed the history, so the board started from its 12 s default. After the run, fitted to these 14 tasks, it is 4 s a unit, and `board estimate --accuracy` says the task text predicts the time no better than "every task = the median".
+- **Neither agent saw an estimate or a split prompt.** The claim text shows no effort. The only split rule is the mid-task hint: it fires when a task has run past max(120 s, overrun factor x its estimate) while another agent is idle, and no task ran 120 s. The split-at-claim prompt the owner proposed (show "hard: split it?" when claiming) is not built yet; it was left until the estimates were better.
+- **These were not long tasks for this model.** LARGE and XL are the biggest sets in `tests/`, but Sonnet wrote them in 33-146 lines each (1,209 lines in all), about 7 s a task alone. The G1-G10 job of run 4 took arm A 15 s a task and more output (25.0k against 16.8k tokens). So this "long" job was smaller than G1-G10. A job that takes each agent minutes needs new tasks.
+- **Wasted calls:** A1 once called `board board pass ...` (refused, then repeated correctly). A2 spent one call printing library source and one running its own fuzz script.
+- **To try next:** keep the board's speed history across `reset-board`; show each task's estimate (and a split offer for big ones) at claim; and write tasks that take an agent minutes.
+- One run per arm, as before.
+
+## Calibration run (2026-12-05): does the board learn task sizes?
+
+100 tasks on one board, dealing off, two Sonnet agents in sessions of about six tasks (18 sessions, $5.43, 17 minutes of wall time). 66 public tasks (HumanEval, MBPP), 31 of our own, and 3 oversized tasks (Z2, Z6, Z4). The first 60 were for training and the last 40 for testing. My size labels (S/M/L/XL) were written before the run and never given to the board. Real time = claim to first submit. Every prediction is made online, from tasks finished before the claim. "Miss" is the typical (median) factor between predicted and real time.
+
+| Test part (40 tasks) | miss | within 2x | rank match |
+|---|---|---|---|
+| board, live | 3.41x | 20% | 0.35 |
+| median of finished tasks | 1.19x | 65% | 0.02 |
+| board formula | 2.82x | 30% | 0.52 |
+| fitted model | 1.67x | 68% | 0.59 |
+| my labels only | 1.29x | 68% | 0.57 |
+| fitted model + my labels | 1.44x | 72% | 0.64 |
+
+Findings:
+- The live board got worse from training (2.36x) to testing (3.41x). Its `QUICK_SECONDS = 5` rule drops any task submitted within 5 s of its claim as "written before the claim". Here that is wrong: a small task really takes 2-5 s (the board auto-claims the next task inside submit, then one shell call writes it). The rule threw away 26 of the 40 test timings, and the board learned only from the slow ones.
+- Learning works offline: a fitted model beats the formula (1.67x against 2.82x), and adding the owner's labels gives the best ranking (0.64). The median has a low miss only because most tasks take about 3 s; it cannot tell big from small (rank 0.02).
+- Real seconds by my label: S 3 (2-27), M 7 (2-19), L 28 (9-80), XL 64 (40-228). The order is right; the scale was my guess.
+- The oversized tasks: the board estimated 12-23 s for all three (it reads nothing from randomised checks). Z6 took 40 s (Sonnet wrote 511 lines of ipaddress, statistics and JSON that pass 1,700 random comparisons, checked again in isolation), Z4 64 s, Z2 229 s. The board never offered a split. The agent split Z2 by itself into three pieces, which finished in about 10 minutes all told.
+- Two split bugs: (1) the pieces got new numbers (T101, T102) and waited behind every other ready task of their agent for about 7 minutes while the parent waited; (2) the parent was accepted for submit and review before its pieces existed, so its first review failed ("z2_tokenize.py is missing") and cost one review cycle.
+- Next calibration: tasks must be hard for this agent (lots of output, fix cycles, reading an existing codebase), and their size should be measured in a one-agent pilot before they enter the pool.

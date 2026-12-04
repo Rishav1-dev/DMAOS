@@ -79,7 +79,7 @@ AGENT_HELP = [
     ("board pass ID|MODULE", "it works"),
     ("board fail ID|MODULE --reason ...", "it does not: back to its author"),
     ("board split ID --piece ...", "split a task that is too big"),
-    ("board add TITLE --files ...", "propose a task (the owner approves it)"),
+    ("board add TITLE --files ... [--size S|M|L|XL]", "propose a task (the owner approves it); the size is how much code it needs"),
     ("board approve ID", "owner only"),
     ("board remove ID", "owner only"),
     ("board needs ID --needs ...", "change what a task waits for"),

@@ -27,7 +27,15 @@ v3 = None      # board_v3
 SECS_PER_UNIT = float(os.environ.get("BOARD_SECS_PER_UNIT", "12"))      # before there is history
 SPLIT_FACTOR = float(os.environ.get("BOARD_SPLIT_FACTOR", "2"))          # suggest a split at 2x the estimate
 SPLIT_MIN = float(os.environ.get("BOARD_SPLIT_MIN_SECONDS", "120"))      # ... and never before this
+PRIOR_TASKS = 3     # the default seconds per unit counts as this many finished tasks
+SPREAD_TASKS = 5    # finished tasks needed before the board trusts its own spread (how far tasks run over)
+QUICK_SECONDS = 1   # a task submitted sooner than this after its claim is left out of the history (fast agents
+#                     finish small tasks in 2-5 s; the 2026-12-05 calibration run lost most real timings at 5)
 IDLE_SECONDS = 30                                                        # an agent seen this recently, with no task
+KEEP_TASKS = 40     # reset-board keeps finished tasks' speed; the next board starts from the last this many
+KEPT_WEIGHT = 1     # ... and that kept speed counts as this many of the new board's own finished tasks
+# (2026-12-04 replay of 46 batches on 11 old boards: starting each board from the 12 s default missed by 3.25x
+# typically, 9 in 10 within 8.1x; starting from the kept speed missed by 1.41x, 9 in 10 within 2.5x)
 
 
 def migrate(con):
@@ -38,6 +46,27 @@ def migrate(con):
                 con.execute("ALTER TABLE tasks ADD COLUMN %s TEXT" % col)
             except Exception:
                 pass
+    con.execute("CREATE TABLE IF NOT EXISTS speed_history(id INTEGER PRIMARY KEY, ts REAL, units REAL, secs REAL, "
+                "x TEXT, title TEXT)")  # reset-board does not clear it
+
+
+def keep_history(con):
+    """Called by reset-board before it clears the tasks: keep each finished task's units and real seconds."""
+    tasks = core.all_tasks(con)
+    rows = history(con)
+    for tid, u, secs in rows:
+        con.execute("INSERT INTO speed_history(ts, units, secs, x, title) VALUES(?,?,?,?,?)",
+                    (time.time(), u, secs, json.dumps(_x(con, tasks[tid])), tasks[tid]["title"]))
+    return len(rows)
+
+
+def kept_rates(con):
+    """Seconds per unit of the last KEEP_TASKS tasks kept from earlier boards, sorted."""
+    try:
+        rows = con.execute("SELECT units, secs FROM speed_history ORDER BY id DESC LIMIT ?", (KEEP_TASKS,)).fetchall()
+    except Exception:  # an old board without the table
+        return []
+    return sorted(r["secs"] / r["units"] for r in rows if r["units"] and r["units"] > 0)
 
 
 # ------------------------------------------------------------------------------------------- effort
@@ -115,15 +144,29 @@ def features(con, t):
     return spec / 400.0, asserts, heavy, _code_score(t)
 
 
-SIZE_UNITS = {"S": 1, "M": 2, "L": 4}  # the size a plan gave the task (planning phase)
+SIZE_UNITS = {"S": 1, "M": 2, "L": 4, "XL": 8}  # the size a plan, or whoever added the task, gave it
+W_FORMULA = [1, 1, 0.15, 3, 0.1, 1]  # the formula as weights of _x: 1, spec, asserts, heavy, branches, size
+
+
+def _x(con, t):
+    size = t["size"] if "size" in t.keys() else None
+    if size in SIZE_UNITS:
+        return [0, 0, 0, 0, 0, SIZE_UNITS[size]]
+    s, a, h, b = features(con, t)
+    return [1, s, a, h, b, 0]
+
+
+def formula_units(con, t):
+    """The board's formula: 1 + spec/400 + 0.15 x asserts + 3 x heavy + 0.1 x branches, or the task's size."""
+    return round(sum(w * v for w, v in zip(W_FORMULA, _x(con, t))), 2)
 
 
 def units(con, t):
-    size = t["size"] if "size" in t.keys() else None
-    if size in SIZE_UNITS:
-        return float(SIZE_UNITS[size])
-    s, a, h, b = features(con, t)
-    return round(1 + s + 0.15 * a + 3 * h + 0.1 * b, 2)
+    """Effort in units of secs_per_unit. The formula, unless weights fitted to this board predict better (model)."""
+    w, spu = model(con)[:2]
+    if not w:
+        return formula_units(con, t)
+    return round(max(sum(a * b for a, b in zip(w, _x(con, t))), 0.25 * spu) / spu, 2)
 
 
 def history(con):
@@ -135,29 +178,207 @@ def history(con):
     subs = {}
     for r in con.execute("SELECT task, ts FROM events WHERE kind='submit' ORDER BY id"):
         subs.setdefault(r["task"], r["ts"])
-    groups = {}
+    groups, start = {}, {}
     for tid, (actor, ts) in claims.items():
         if tid in subs and tid in tasks:
-            groups.setdefault((actor, int(ts)), []).append(tid)
+            groups.setdefault((actor, int(ts)), []).append(tid)  # one claim of a batch: same agent, same second
+            start[(actor, int(ts))] = min(ts, start.get((actor, int(ts)), ts))
     out = []
-    for (actor, ts), ids in groups.items():
-        total = max(subs[i] for i in ids) - ts
-        us = {i: units(con, tasks[i]) for i in ids}
+    for key, ids in groups.items():
+        total = max(subs[i] for i in ids) - start[key]  # from the real claim time, not the second it fell in
+        if total < QUICK_SECONDS:
+            continue  # submitted within a second of the claim: written before it, so it says nothing about time
+        us = {i: formula_units(con, tasks[i]) for i in ids}
         for i in ids:
             out.append((i, us[i], max(total * us[i] / sum(us.values()), 1)))
     return out
 
 
-def secs_per_unit(con):
-    h = [secs / u for _, u, secs in history(con) if u > 0]
-    if len(h) < 3:
-        return SECS_PER_UNIT
-    h.sort()
-    return h[len(h) // 2]  # the median: robust against one odd task
+def _rates(con):
+    return sorted(secs / u for _, u, secs in history(con) if u > 0)
+
+
+RUN_FLOOR_SECONDS = 60  # a batch running at least this long sets a floor under the unit
+
+
+def batch_key(t):
+    """The claimed batch a task belongs to (same agent, same second), or None when it is not running."""
+    return (t["owner"], int(t["claimed_at"])) if t["status"] == "claimed" and t["claimed_at"] and t["owner"] else None
+
+
+_LOWS = {}
+
+
+def _running_lows(con):
+    """{batch: ran/units} for batches that have run RUN_FLOOR_SECONDS, of agents that are here (cached 2 s)."""
+    now = time.time()
+    hit = _LOWS.get(id(con))
+    if hit and now - hit[0] < 2:
+        return hit[1]
+    groups = {}
+    for t in core.all_tasks(con).values():
+        k = batch_key(t)
+        if k:
+            groups.setdefault(k, []).append(t)
+    lows = {}
+    for k, ts in groups.items():
+        ran = now - min(t["claimed_at"] for t in ts)
+        u = sum(formula_units(con, t) for t in ts)
+        if ran >= RUN_FLOOR_SECONDS and u > 0 and v3.alive(con, k[0].split(".")[0]):
+            lows[k] = ran / u
+    _LOWS.clear()
+    _LOWS[id(con)] = (now, lows)
+    return lows
+
+
+def running_floor(con, exclude=None):
+    """The least the unit can be, from work still running: a batch claimed `ran` seconds ago holding `u` units has
+    already taken ran/u per unit. The median over batches of agents that are here (a dropped agent's batch says
+    nothing), once a batch has run RUN_FLOOR_SECONDS; 0 when there is none. A new kind of task (bigger than the kept
+    history knows) raises the unit this way before the first one finishes. A batch never raises its own estimate
+    (exclude it), or it could never count as overrunning."""
+    lows = sorted(v for k, v in _running_lows(con).items() if k != exclude)
+    return lows[len(lows) // 2] if lows else 0
+
+
+def secs_per_unit(con, rates=None, live=True, exclude=None):
+    """The median seconds per unit of this board's finished tasks (robust against one odd task), blended with the
+    default while there are few: the default counts as PRIOR_TASKS finished tasks. Never below a quarter of the
+    default, because tasks that finish in a second say nothing about real work."""
+    r = _rates(con) if rates is None else rates
+    kept = kept_rates(con)
+    prior, weight = (kept[len(kept) // 2], KEPT_WEIGHT) if kept else (SECS_PER_UNIT, PRIOR_TASKS)
+    if not r:
+        blend = max(prior, SECS_PER_UNIT / 4) if kept else SECS_PER_UNIT
+    else:
+        blend = max((weight * prior + len(r) * r[len(r) // 2]) / (weight + len(r)), SECS_PER_UNIT / 4)
+    return max(blend, running_floor(con, exclude)) if live else blend
+
+
+def overrun_factor(con, rates=None):
+    """How far past its estimate a task may run before it counts as overrunning: what 9 in 10 of this board's
+    finished tasks stayed within (actual/estimate, at least 1.5x, at most 4x) once SPREAD_TASKS have finished;
+    SPLIT_FACTOR before that, or whenever BOARD_SPLIT_FACTOR is set."""
+    r = _rates(con) if rates is None else rates
+    if len(r) < SPREAD_TASKS:
+        r = sorted(r + kept_rates(con))  # too few of its own yet: the kept tasks of earlier boards fill in
+    if "BOARD_SPLIT_FACTOR" in os.environ or len(r) < SPREAD_TASKS:
+        return SPLIT_FACTOR
+    p90 = r[min(len(r) - 1, int(math.ceil(0.9 * len(r))) - 1)]
+    return min(max(p90 / r[len(r) // 2], 1.5), 4.0)
+
+
+FIT_TASKS = 8  # finished tasks needed before weights are fitted to this board
+
+
+def _solve(a, b):
+    """Gaussian elimination with partial pivoting; a is n x n (small)."""
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(m[r][c]))
+        m[c], m[p] = m[p], m[c]
+        if abs(m[c][c]) < 1e-12:
+            return None
+        for r in range(n):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def _fit(rows, spu):
+    """Weights in seconds for rows of (x, secs): least squares pulled towards the formula (W_FORMULA x spu), as
+    strongly as PRIOR_TASKS tasks would pull, so a few tasks only nudge it and many tasks decide it."""
+    k = len(W_FORMULA)
+    w0 = [w * spu for w in W_FORMULA]
+    lam = [PRIOR_TASKS * max(sum(x[j] ** 2 for x, _ in rows) / max(len(rows), 1), 1e-3) for j in range(k)]
+    a = [[sum(x[i] * x[j] for x, _ in rows) + (lam[i] if i == j else 0) for j in range(k)] for i in range(k)]
+    b = [sum(x[i] * s for x, s in rows) + lam[i] * w0[i] for i in range(k)]
+    return _solve(a, b) or w0
+
+
+def _ranks(v):
+    order = sorted(range(len(v)), key=lambda i: v[i])
+    r = [0.0] * len(v)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and v[order[j + 1]] == v[order[i]]:
+            j += 1
+        for q in range(i, j + 1):
+            r[order[q]] = (i + j) / 2.0
+        i = j + 1
+    return r
+
+
+def _spearman(a, b):
+    if len(a) < 3:
+        return None
+    ra, rb = _ranks(a), _ranks(b)
+    ma, mb = sum(ra) / len(ra), sum(rb) / len(rb)
+    sab = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    sa, sb = sum((x - ma) ** 2 for x in ra) ** .5, sum((y - mb) ** 2 for y in rb) ** .5
+    return sab / (sa * sb) if sa and sb else None
+
+
+def _score(pred, actual):
+    """(typical error in s = median absolute error, share within 30% of the actual, rank match)."""
+    err = sorted(abs(p - y) for p, y in zip(pred, actual))
+    within = sum(1 for p, y in zip(pred, actual) if abs(p - y) <= 0.3 * y) / len(actual)
+    return err[len(err) // 2], within, _spearman(pred, actual)
+
+
+_MODEL = {}
+
+
+def model(con):
+    """(fitted weights or None, secs_per_unit, report). On this board's finished tasks, each one is predicted from the
+    others: by the formula, by weights fitted to the others, and by the median time (the baseline any estimate must
+    beat). The fitted weights are used only once FIT_TASKS tasks have finished and their typical error is at least
+    10% below the formula's."""
+    key = (id(con), con.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE kind IN ('claim','submit')").fetchone()[0])
+    if key in _MODEL:
+        return _MODEL[key]
+    tasks = core.all_tasks(con)
+    h = [(tasks[i], u, s) for i, u, s in history(con)]
+    rates = sorted(s / u for _, u, s in h if u > 0)
+    spu = secs_per_unit(con, rates, live=False)
+    out = (None, spu, {"n": len(h)})
+    if len(h) >= FIT_TASKS:
+        rows = [(_x(con, t), s, u) for t, u, s in h]
+        pf, pw, pm, actual = [], [], [], []
+        for i, (x, s, u) in enumerate(rows):
+            rest = rows[:i] + rows[i + 1:]
+            spu_i = secs_per_unit(con, sorted(r[1] / r[2] for r in rest if r[2] > 0), live=False)
+            w = _fit([(r[0], r[1]) for r in rest], spu_i)
+            pf.append(u * spu_i)
+            pw.append(max(sum(a * b for a, b in zip(w, x)), 0.25 * spu_i))
+            secs = sorted(r[1] for r in rest)
+            pm.append(secs[len(secs) // 2])
+            actual.append(s)
+        rep = {"n": len(h), "formula": _score(pf, actual), "fitted": _score(pw, actual),
+               "median": _score(pm, actual)[:2] + (None,)}  # a constant guess ranks nothing
+        use = rep["fitted"][0] < 0.9 * rep["formula"][0]
+        rep["use"] = "fitted" if use else "formula"
+        out = (_fit([(r[0], r[1]) for r in rows], spu) if use else None, spu, rep)
+    _MODEL.clear()
+    _MODEL[key] = out
+    return out
+
+
+def time_left(con, t, spu, factor, now):
+    """Seconds of work a task still holds: its estimate, less the time it has run once claimed. Past its estimate,
+    up to what 9 in 10 tasks stayed within; never less than a tenth of the estimate."""
+    if t["status"] != "claimed" or not t["claimed_at"]:
+        return units(con, t) * spu
+    est = units(con, t) * secs_per_unit(con, exclude=batch_key(t))  # its own running time does not raise it
+    ran = now - t["claimed_at"]
+    return max((est if ran < est else factor * est) - ran, 0.1 * est)
 
 
 def estimate(con, t, spu=None):
-    return units(con, t) * (spu or secs_per_unit(con))
+    return units(con, t) * (spu or secs_per_unit(con, exclude=batch_key(t)))
 
 
 def cmd_estimate(con, a, me):
@@ -167,11 +388,26 @@ def cmd_estimate(con, a, me):
     mod = v3.resolve_module(con, want) if want else None
     rows = [t for t in core.sorted_tasks(tasks) if t["status"] not in ("done",) and
             (not want or t["id"] == core.norm_id(want) or (mod and t["module"] == mod))]
-    print("EFFORT (1 unit = %.0f s, %s)" % (spu, "from this board's history" if len(history(con)) >= 3 else "default"))
+    rates = _rates(con)
+    w, _, rep = model(con)
+    if getattr(a, "accuracy", False):
+        return print_accuracy(rep)
+    kept = len(kept_rates(con))
+    if kept:
+        src = "from %s%d task%s kept from earlier boards" % ("%d finished tasks and " % len(rates) if rates else "", kept,
+                                                                "" if kept == 1 else "s")
+    else:
+        src = "from %d finished tasks and the %.0f s default" % (len(rates), SECS_PER_UNIT) if rates else "default"
+    if spu > secs_per_unit(con, rates, live=False):
+        src += "; work still running shows at least %.0f s" % spu
+    print("EFFORT (1 unit = %.0f s, %s%s%s)" % (
+        spu, src,
+        "; 9 in 10 took at most %.1fx their estimate" % overrun_factor(con, rates) if len(rates) >= SPREAD_TASKS else "",
+        "; sizes fitted to this board (board estimate --accuracy)" if w else ""))
     for t in rows:
         s, ac, h, b = features(con, t)
         print("  %-4s %-8s %5.1f units  ~%4.0f s   spec %.1f, checks %d asserts / %d heavy, code %d branches" % (
-            t["id"], t["module"] or "-", units(con, t), units(con, t) * spu, s, ac, h, b))
+            t["id"], t["module"] or "-", units(con, t), estimate(con, t), s, ac, h, b))
     load = {}
     for t in rows:
         who = t["owner"] or t["for_agent"] or ("(pool)" if t["module"] == POOL else _module_agent(con, t["module"])) \
@@ -179,6 +415,22 @@ def cmd_estimate(con, a, me):
         load[who] = load.get(who, 0) + units(con, t)
     if load:
         print("LOAD: " + ", ".join("%s %.1f units" % kv for kv in sorted(load.items())))
+
+
+def print_accuracy(rep):
+    n = rep["n"]
+    if "formula" not in rep:
+        print("ESTIMATE ACCURACY: %d finished task(s) so far; it needs %d finished tasks to compare the board formula, "
+              "weights fitted to this board and the median. The board formula is in use." % (n, FIT_TASKS))
+        return
+    print("ESTIMATE ACCURACY on %d finished tasks (each predicted from the others):" % n)
+    print("  %-24s %14s %11s %11s" % ("", "typical error", "within 30%", "rank match"))
+    for key, label in (("formula", "board formula"), ("fitted", "fitted to this board"), ("median", "every task = median")):
+        err, within, rho = rep[key]
+        print("  %-24s %12.0f s %10.0f%% %11s%s" % (label, err, 100 * within, "-" if rho is None else "%+.2f" % rho,
+                                                   "   <- in use" if rep.get("use") == key else ""))
+    if rep["formula"][0] >= rep["median"][0] and rep["fitted"][0] >= rep["median"][0]:
+        print("  Neither beats the median: on this board the task text says little about how long a task takes.")
 
 
 def _module_agent(con, mod):
@@ -259,6 +511,8 @@ def team(con):
 
 POOL = "POOL"  # the module of work not dealt yet: nobody claims it; the board deals it round by round
 ROUNDS = float(os.environ.get("BOARD_ROUNDS", "2"))  # a round is 1/(ROUNDS x agents) of the work still open
+MIN_ROUND_SECONDS = float(os.environ.get("BOARD_MIN_ROUND_SECONDS", "30"))  # ... but never less than this much work
+JOIN_SECONDS = float(os.environ.get("BOARD_JOIN_SECONDS", "40"))  # start-up of an agent that has had no work yet
 
 
 def _files(t):
@@ -294,6 +548,13 @@ def auto_balance(con):
     and every team agent with nothing left to write gets the next round, largest tasks first, into its own module:
     about 1/(2 x agents) of the work still open. A round nobody has started yet is topped up to that size as the
     owner adds tasks. Whoever finishes first takes more, and a module is reviewed once, after its last round.
+    Who takes part: the pool is laid out, largest first, on whichever agent would finish each piece first, counting
+    the time each agent still needs for the work it holds (its estimates less the time already run) and JOIN_SECONDS
+    of start-up for an agent that has had no work yet. Agents that this gives nothing to wait; if it gives
+    everything to one agent, that agent takes all of it at once. So a small job stays with one agent (the others
+    still review it), a quick task next to a long one goes to a second agent, and new work goes to a free agent
+    when the busy one would take longer, but waits for one about to finish. A round is never smaller than
+    MIN_ROUND_SECONDS of work.
     Dependencies: tasks that need one another or share a file are dealt together; a task that needs (or shares a file
     with) unfinished work of one agent goes only to that agent; and work that can start now is dealt before work
     that waits. Started work and existing assignments never move; file locks work as before (a task is claimed only
@@ -317,16 +578,45 @@ def auto_balance(con):
                          if t["module"] in team_mods and t["status"] in ("todo", "claimed", "incomplete"))
         pool = [(u, ts, fs, _bound_to(tasks, ts, fs, mod_of)) for u, ts, fs in _groups(con, sorted(loose, key=lambda t: t["n"]))]
         ready = {t["id"] for t in core.pick_ready(tasks)}
+        rates = _rates(con)
+        spu, factor, now = secs_per_unit(con, rates), overrun_factor(con, rates), time.time()
+        min_u = MIN_ROUND_SECONDS / spu
         gave = {}
+
+        def held(ag):
+            return [t for t in tasks.values() if mod_of[ag] and t["module"] == mod_of[ag]]
+
+        def free_in(ag):  # seconds until the agent could start something new
+            mine = held(ag)
+            if not mine:
+                return JOIN_SECONDS  # never had work: its start-up
+            s = sum(time_left(con, t, spu, factor, now) for t in mine if t["status"] in ("todo", "claimed", "incomplete"))
+            return s + (JOIN_SECONDS if any(t["status"] == "testing" for t in mine) else 0)  # about one review
+        here = [ag for ag in agents if not (any(t["status"] != "todo" for t in held(ag)) and not v3.alive(con, ag))]
+        free = {ag: free_in(ag) for ag in here}
+        if here and not any(held(ag) for ag in here):
+            free[here[0]] = 0  # someone has to start: the start-up counts only for an extra agent
+        takers = set()
+        for g in pool:  # largest first, each to whoever would finish it first
+            fit = [x for x in free if g[3] in (None, x)]
+            if fit:
+                x = min(fit, key=lambda x: free[x] + g[0] * spu)
+                free[x] += g[0] * spu
+                takers.add(x)
         for ag in agents:
-            mine = [t for t in tasks.values() if mod_of[ag] and t["module"] == mod_of[ag]]
+            mine = held(ag)
             if any(t["status"] in ("claimed", "incomplete", "testing") for t in mine):
                 continue  # writing its round (or being reviewed): the next round comes when it is done
-            if any(t["status"] not in ("todo",) for t in mine) and not v3.alive(con, ag):
+            if ag not in here:
                 continue  # gone quiet after a round: the pool waits for agents that are here
             if not pool:
                 break
-            share = (open_units + sum(g[0] for g in pool)) / (ROUNDS * len(agents))
+            if ag not in takers:
+                continue  # another agent would finish the work sooner, start-up included
+            share = max((open_units + sum(g[0] for g in pool)) / (ROUNDS * len(agents)), min_u)
+            if takers == {ag} and not any(t["status"] in ("todo", "claimed", "incomplete")
+                                          for x in agents if x != ag for t in held(x)):
+                share = float("inf")  # the only agent working, and nobody would finish any of it sooner: all at once
             have = sum(units(con, t) for t in mine if t["status"] == "todo" and t["id"] in ready)  # blocked work waits
             if have >= share:
                 continue
@@ -374,7 +664,8 @@ def idle_agents(con, me):
 
 
 def split_hint(con, me):
-    """At most one suggestion per task: it runs at SPLIT_FACTOR x its estimate and another agent is idle."""
+    """At most one suggestion per task: it runs past what 9 in 10 of this board's tasks stayed within
+    (overrun_factor x its estimate) and another agent is idle."""
     if not me or me == "owner":
         return
     now = time.time()
@@ -382,7 +673,7 @@ def split_hint(con, me):
         if t["status"] != "claimed" or t["owner"] != me or t["split_of"]:
             continue
         ran, est = now - (t["claimed_at"] or now), estimate(con, t)
-        if ran < max(SPLIT_MIN, SPLIT_FACTOR * est):
+        if ran < max(SPLIT_MIN, overrun_factor(con) * est):
             continue
         idle = idle_agents(con, me)
         if not idle or con.execute("SELECT 1 FROM events WHERE kind='split_hint' AND task=?", (t["id"],)).fetchone():
@@ -413,6 +704,23 @@ def _piece(spec):
     return d
 
 
+def soonest_free(con, me):
+    """The agent of another family, here now, that would be free first (by the time its held work still needs)."""
+    here = v3.others_here(con, me)[0]
+    if not here:
+        return None
+    tasks = core.all_tasks(con)
+    rates = _rates(con)
+    spu, factor, now = secs_per_unit(con, rates), overrun_factor(con, rates), time.time()
+
+    def left(ag):
+        mod = v3.agent_module(con, ag)
+        return sum(time_left(con, t, spu, factor, now) for t in tasks.values()
+                   if t["status"] in ("todo", "claimed", "incomplete") and
+                   (t["owner"] == ag or t["for_agent"] == ag or (mod and t["module"] == mod and not t["owner"])))
+    return min(here, key=lambda ag: (left(ag), ag))
+
+
 def cmd_split(con, a, me):
     pieces = [_piece(p) for p in (a.piece or [])]
     tid = core.norm_id(a.id)
@@ -441,9 +749,9 @@ def cmd_split(con, a, me):
                 full = os.path.join(core.ROOT, f)
                 if os.path.exists(full) and os.path.getmtime(full) > (t["claimed_at"] or 0):
                     raise core.Refuse("%s was already changed since the claim; only unstarted parts can go to another agent" % f)
-        to = core.norm_id(a.to) if a.to else (idle_agents(con, me) or [None])[0]
+        to = core.norm_id(a.to) if a.to else (idle_agents(con, me) or [None])[0] or soonest_free(con, me)
         if not to or to == me:
-            raise core.Refuse("no other agent is free; name one with --to A2")
+            raise core.Refuse("no other agent is here; name one with --to A2")
         n = con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0]
         made = []
         for p in pieces[1:]:
@@ -542,11 +850,14 @@ def cmd_try(con, a, me):
 def register(sub, cmd):
     core.AGENT_CMDS.update({"try", "split"})
     cmd("try", cmd_try, "run your task's approved checks through the board").add_argument("id", nargs="?", default="")
-    cmd("estimate", cmd_estimate, "effort of open tasks and the load per agent").add_argument("id", nargs="?", default="")
+    sp = cmd("estimate", cmd_estimate, "effort of open tasks and the load per agent")
+    sp.add_argument("id", nargs="?", default="")
+    sp.add_argument("--accuracy", action="store_true",
+                    help="how well the estimates have predicted this board's finished tasks")
     sp = cmd("balance", cmd_balance, "spread the open work evenly over the agents (owner applies)")
     sp.add_argument("--agents", default="")
     sp.add_argument("--apply", action="store_true")
-    sp = cmd("split", cmd_split, "split an overrunning task into independent pieces")
+    sp = cmd("split", cmd_split, "split a task into independent pieces (offered at claim for a hard task, or when one overruns)")
     sp.add_argument("id")
     sp.add_argument("--piece", action="append", default=[], help='"files=a.py;provides=f;uses=g" (repeat)')
     sp.add_argument("--to", default="", help="agent for the other pieces (default: a free one)")

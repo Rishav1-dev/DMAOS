@@ -163,14 +163,71 @@ def solo():
 
 
 def family_blocks(author, me):
-    """True when me may not review author's work: same family and not solo."""
-    return author != me and family(author) == family(me) and not solo()
+    """True when me may not review author's work: same family, more than one family exists, and another family
+    is here (while none is, a sub-agent may review, so the only agent here is not stuck; owner 2026-12-04)."""
+    return author != me and family(author) == family(me) and not solo() and not alone_now(me)
+
+
+def others_here(con, me, seen=None):
+    """(agents of other families that are here, every agent of another family the board knows)."""
+    seen = core.seen_map(con) if seen is None else seen
+    others = sorted(n for n in (set(seen) | set(plan.team(con))) - {"owner"} if family(n) != family(me))
+    return [n for n in others if alive(con, n, seen)], others
+
+
+_ALONE = {}
+
+
+def alone_now(me):
+    """True when other agent families exist but none of them is here (not seen for INACTIVE_MINUTES)."""
+    f = family(me)
+    hit = _ALONE.get(f)
+    if hit and time.time() - hit[0] < 5:
+        return hit[1]
+    con = core.connect()
+    try:
+        here, others = others_here(con, me)
+    finally:
+        con.close()
+    _ALONE[f] = (time.time(), bool(others) and not here)
+    return _ALONE[f][1]
+
+
+def alone_hint(con, me):
+    """What the only agent here must do so it is not stuck, or None: its work waiting for a review (a sub-agent may
+    review it now) and work dealt to agents who are away."""
+    if not me or me == "owner":
+        return None
+    here, others = others_here(con, me)
+    if here or not others:
+        return None
+    tasks = core.all_tasks(con)
+    lines = []
+    waiting = [t for t in core.sorted_tasks(tasks) if t["status"] == "review" and family(t["owner"] or "") == family(me)]
+    for key in sorted({t["module"] or t["id"] for t in waiting}):
+        ids = [t["id"] for t in waiting if (t["module"] or t["id"]) == key]
+        lines.append("  - your %s waits for a review: have a sub-agent review it: board test %s --as %s.1 "
+                     "(allowed while you are the only agent here; recorded)" % (
+                         ("module %s (%s)" % (key, ", ".join(ids))) if key not in ids else key, key, family(me)))
+    team = plan.team(con)
+    for ag in others:
+        mod = agent_module(con, ag)
+        ids = [t["id"] for t in core.sorted_tasks(tasks) if mod and t["module"] == mod and t["status"] in ("todo", "incomplete")]
+        if ids:
+            lines.append("  - %s's work (%s) waits for %s: tell the owner one line if it should come to you" % (
+                ag, ", ".join(ids), ag))
+    if not lines:
+        return None
+    shown = [n for n in others if n in team] or others
+    return "ONLY YOU ARE HERE: you are the only active agent (%s away). Otherwise you will be stuck:\n%s" % (
+        ", ".join(shown), "\n".join(lines))
 
 
 def warn_sibling(con, me, author, what):
     if author != me and family(author) == family(me):
-        print("WARNING: %s reviews %s by %s, its own family (allowed only because one family exists; recorded)"
-              % (me, what, author))
+        print("WARNING: %s reviews %s by %s, its own family (%s; recorded)" % (
+            me, what, author, "allowed only because one family exists" if solo()
+            else "allowed because no other agent is here"))
         with core.tx(con):
             core.add_event(con, me, "sibling_review", "", target=what, author=author)
 
@@ -387,7 +444,7 @@ def holder_text(t, seen):
 def render_status_compact(con):
     tasks = core.all_tasks(con)
     if not tasks or FULL_STATUS[0]:
-        return ORIG["render_status"](con)
+        return render_status_full(con)
     seen = core.seen_map(con)
     counts = {}
     for t in tasks.values():
@@ -407,7 +464,19 @@ def render_status_compact(con):
     locks = core.live_locks(con)
     if locks:
         lines.append("LOCKS: " + ", ".join("%s->%s" % (l["name"], l["holder"]) for l in locks))
+    tags = agent_tags(con, tasks, seen)
+    if len(tags) > 1:
+        lines.append("AGENTS: " + ", ".join("%s (%s)" % (n, s) for n, s, _ in tags))
     return "\n".join(lines)
+
+
+def render_status_full(con):
+    """The full status, with each agent tagged active, idle or away."""
+    out = ORIG["render_status"](con)
+    tags = agent_tags(con)
+    line = "AGENTS: " + (", ".join("%s (%s, seen %s)" % (n, s, core.ago(ts) if ts else "never") for n, s, ts in tags)
+                         or "none yet")
+    return re.sub(r"(?m)^AGENTS: .*$", lambda m: line, out)
 
 
 # ============================================================== step 5: modules and one-ping offers
@@ -452,7 +521,8 @@ def offers(con, me):
     ready = core.pick_ready(tasks)
     items = [("takeover", t) for t in inc if mine(t) and not goes_back(t)]
     items += [("start", t) for t in ready if mine(t) and not goes_back(t)]
-    items.sort(key=lambda it: 0 if it[1]["fix_by"] == me else 1)
+    # a failed task back with its author first, then split pieces given to me (their parent waits on them)
+    items.sort(key=lambda it: 0 if it[1]["fix_by"] == me else 1 if it[1]["for_agent"] == me else 2)
     if not items and mod and setting(con, "cross_module") == "on":
         items = [("cross", t) for t in inc + ready if not mine(t) and not goes_back(t) and not t["for_agent"]]
     return items[:CAP], len(items), tasks
@@ -494,6 +564,9 @@ def next_step(con, me, show_none=True, best=True):
             pass  # the command goes on waiting by itself (--wait)
         elif show_none and any(x["status"] not in ("done", "proposed") for x in tasks.values()):
             print("NOTHING LEFT FOR YOU right now; other work is still open. Wait for it without polling: board wait")
+            hint = alone_hint(con, me)
+            if hint:
+                print(hint)
         elif show_none:
             print("NOTHING LEFT FOR YOU. Tell the owner one line only (for example: 'T1 done, nothing else is free') and stop.")
         return
@@ -516,12 +589,13 @@ def next_step(con, me, show_none=True, best=True):
                       what, what, what, " --tasks T.." if t["module"] else ""))
         elif len(mine_claimed(con, me)) > 1:
             ids = mine_claimed(con, me)
-            print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, check them with board try %s, "
-                  "then submit them together: board submit %s --wait --result \"one line\"" % (
-                      ", ".join(ids), t["module"], t["module"], t["module"]))
+            print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, then submit them together: "
+                  "board submit %s --wait --result \"one line\" (submit runs every check first; if one fails it says "
+                  "which and nothing is submitted)" % (", ".join(ids), t["module"], t["module"]))
         else:
-            print("CONTINUE: you are on %s. Do not ask the owner. Work it, check it with board try, then board submit "
-                  "it --wait. When you stop, tell the owner one line only, for example: 'T1 done'." % t["id"])
+            print("CONTINUE: you are on %s. Do not ask the owner. Work it, then board submit it --wait (submit runs "
+                  "every check first; if one fails it says which and nothing is submitted). When you stop, tell the "
+                  "owner one line only, for example: 'T1 done'." % t["id"])
         now_tasks = core.all_tasks(con)
         rest = [x for x in rest if now_tasks[x["id"]]["status"] == "todo"]
         if rest:
@@ -616,6 +690,10 @@ def parse_ctx(spec):
 
 def wrap_add(orig):
     def run(con, a, me):
+        size = (getattr(a, "size", "") or "").strip().upper() or None
+        if size and size not in plan.SIZE_UNITS:
+            raise core.Refuse("size is S, M, L or XL (how much code the task needs: S under 50 lines, M 50-150, "
+                              "L 150-400, XL more)")
         mod = (a.module or "").strip() or None
         if mod is None and me not in (None, "owner"):
             mod = agent_module(con, me)  # an agent's own proposals stay in its module
@@ -644,6 +722,8 @@ def wrap_add(orig):
                     tid = new
                 con.execute("UPDATE tasks SET module=?, brief=?, ctx=? WHERE id=?",
                             (mod, (a.brief or "")[:2000], json.dumps(parse_ctx(a.ctx)), tid))
+                if size:
+                    con.execute("UPDATE tasks SET size=? WHERE id=?", (size, tid))
         if out is not None:
             sys.stdout.write(out)
         plan.auto_balance(con)
@@ -760,6 +840,27 @@ def extract(spec, cap=2600):  # (brief limit raised 2026-11-24)
     return out[:cap] + (" ..." if len(out) > cap else "")
 
 
+def split_offer(con, t, me, est):
+    """For a hard task its agent has just claimed and not started: split it now, while another agent is here.
+    Pieces need their own files, so a one-file task is never offered a split."""
+    files = core.jl(t["files"])
+    if t["status"] != "claimed" or t["owner"] != me or t["split_of"] or len(files) < 2:
+        return None
+    here = others_here(con, me)[0]
+    if not here:
+        return None
+    for f in files:
+        full = os.path.join(core.ROOT, f)
+        if os.path.exists(full) and os.path.getmtime(full) > (t["claimed_at"] or 0):
+            return None  # already started
+    half = (len(files) + 1) // 2
+    return ("SPLIT IT? %s is hard (about %d s) and %s %s here. If its files can be written apart, split it now, before "
+            "you start: board split %s --piece \"files=%s;provides=...\" --piece \"files=%s;provides=...\" (the first "
+            "piece stays yours, the rest go to whoever is free first; a piece that uses another piece's work cannot "
+            "go). Otherwise just start." % (t["id"], round(est), ", ".join(here), "is" if len(here) == 1 else "are",
+                                           t["id"], ",".join(files[:half]), ",".join(files[half:])))
+
+
 def cmd_brief(con, a, me):
     tasks = core.all_tasks(con)
     if a.id:
@@ -769,6 +870,13 @@ def cmd_brief(con, a, me):
         if not t:
             raise core.Refuse("you have no task: board brief T3")
     out = ['BRIEF %s "%s"%s' % (t["id"], t["title"], ("  module %s" % t["module"]) if t["module"] else "")]
+    if t["status"] != "done":
+        est = plan.estimate(con, t)
+        hard = est >= plan.SPLIT_MIN
+        out.append("effort: about %d s (%s)" % (round(est), "hard" if hard else "medium" if est >= 60 else "easy"))
+        offer = split_offer(con, t, me, est) if hard else None
+        if offer:
+            out.append(offer)
     goal = (t["brief"] or t["note"] or "").strip()
     if goal:
         out.append("goal: " + trunc(goal, 700))
@@ -1154,12 +1262,81 @@ def review_ready(tasks, mod):
     return not any(t["status"] in ("claimed", "incomplete") or t["id"] in pickable for t in group)
 
 
-def patch_flow():
-    orig_reviews = core.waiting_reviews
+REVIEW_GRACE_SECONDS = float(os.environ.get("BOARD_REVIEW_GRACE_SECONDS", "30"))
 
+
+def agent_state(con, ag, tasks=None, seen=None):
+    """active: on a task or a review; idle: here (seen within INACTIVE_MINUTES) with nothing in hand; away: not seen
+    for INACTIVE_MINUTES."""
+    tasks = core.all_tasks(con) if tasks is None else tasks
+    if not alive(con, ag, seen):
+        return "away"
+    return "active" if core.active_task(tasks, ag) else "idle"
+
+
+def agent_tags(con, tasks=None, seen=None):
+    tasks = core.all_tasks(con) if tasks is None else tasks
+    seen = core.seen_map(con) if seen is None else seen
+    names = sorted((set(seen) | set(plan.team(con))) - {"owner"})
+    return [(n, agent_state(con, n, tasks, seen), seen.get(n)) for n in names]
+
+
+def split_authors(tasks, mod):
+    """The agents who wrote split work in module mod (a split task and its parts); empty if it holds none."""
+    group = [t for t in tasks.values() if t["module"] == mod]
+    parents = {t["split_of"] for t in group if t["split_of"]}
+    return {t["owner"] for t in group if t["owner"] and (t["id"] in parents or t["split_of"] in parents)}
+
+
+def author_review(con, tasks, mod, me):
+    """Why me, an author of split work in mod, may review the whole module (its own part included), or None.
+    One review covers every part, by an agent who wrote none of it while one is here; an author takes it only when
+    no such agent is here (away = not seen for INACTIVE_MINUTES), or none took it within REVIEW_GRACE_SECONDS, for
+    example because its owner keeps it free (its context is nearly full)."""
+    authors = split_authors(tasks, mod)
+    if me not in authors:
+        return None
+    seen = core.seen_map(con)
+    others = (set(seen) | set(plan.team(con))) - authors - {"owner"}
+    here = sorted(ag for ag in others if not any(family_blocks(a, ag) for a in authors)
+                  and agent_state(con, ag, tasks, seen) != "away")
+    if not here:
+        return "no third agent is here"
+    since = max([t["stage_at"] or 0 for t in tasks.values() if t["module"] == mod and t["status"] == "review"] or [0])
+    if time.time() - since >= REVIEW_GRACE_SECONDS:
+        return "%s did not take it within %d s" % (", ".join(here), REVIEW_GRACE_SECONDS)
+    return None
+
+
+def _author_review(tasks, mod, me):
+    con = core.connect()
+    try:
+        return author_review(con, tasks, mod, me)
+    finally:
+        con.close()
+
+
+def patch_flow():
     def waiting_reviews(tasks, me):
-        return [t for t in orig_reviews(tasks, me) if (not t["module"] or review_ready(tasks, t["module"]))
-                and not family_blocks(t["owner"], me)]
+        """Reviews me may take, oldest first. A module with split work is reviewed whole: never by one of its authors
+        while a third agent could (author_review)."""
+        out, why = [], {}
+        for t in sorted([t for t in tasks.values() if t["status"] == "review"], key=lambda t: t["stage_at"] or 0):
+            if any(x["split_of"] == t["id"] and x["status"] not in ("review", "testing", "passed", "done")
+                   for x in tasks.values()):
+                continue  # a split parent is reviewed with its pieces, once every piece is submitted
+            mod = t["module"]
+            if mod and not review_ready(tasks, mod):
+                continue
+            if mod and me and me in split_authors(tasks, mod):
+                if mod not in why:
+                    why[mod] = _author_review(tasks, mod, me)
+                if why[mod]:
+                    out.append(t)
+                continue
+            if t["owner"] != me and not family_blocks(t["owner"], me):
+                out.append(t)
+        return out
 
     def unmet(t, tasks):
         """Needs not done yet. Inside one module a submitted task already counts: the module is reviewed as one."""
@@ -1230,8 +1407,15 @@ def module_test(con, me, mod):
         if not review_ready(tasks, mod):
             open_ = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("todo", "claimed", "incomplete")]
             raise core.Refuse("module %s is not ready for review yet%s" % (mod, (": still open " + ", ".join(open_)) if open_ else ""))
-        group = [t for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "review" and t["owner"] != me
-                 and not family_blocks(t["owner"], me)]
+        why = None
+        if me in split_authors(tasks, mod):
+            why = author_review(con, tasks, mod, me)
+            if not why:
+                raise core.Refuse("module %s holds split work you wrote part of: an agent who wrote none of it reviews "
+                                  "all of it. If nobody takes it within %d s, an author may: board wait"
+                                  % (mod, REVIEW_GRACE_SECONDS))
+        group = [t for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] == "review"
+                 and (why or (t["owner"] != me and not family_blocks(t["owner"], me)))]
         if not group:
             raise core.Refuse("nothing in module %s waits for your review (nobody reviews their own or their family's "
                               "tasks)" % mod)
@@ -1239,8 +1423,14 @@ def module_test(con, me, mod):
         for t in group:
             con.execute("UPDATE tasks SET status='testing', reviewer=?, stage_at=? WHERE id=?", (me, now, t["id"]))
             core.add_event(con, me, "test", t["id"], module=mod)
+        if why:
+            core.add_event(con, me, "author_review", "", module=mod, why=why,
+                           own=[t["id"] for t in group if t["owner"] == me])
     ids = [t["id"] for t in group]
-    for author in sorted({t["owner"] for t in group}):
+    if why:
+        print("WARNING: %s reviews module %s including its own work (%s), because %s (recorded)" % (
+            me, mod, ", ".join(t["id"] for t in group if t["owner"] == me), why))
+    for author in sorted({t["owner"] for t in group} - {me}):
         warn_sibling(con, me, author, "module " + mod)
     core.say("%s is REVIEWING module %s (%s)" % (me, mod, ", ".join(ids)))
     print("REVIEWING module %s: %s, written by %s. Read and run only; do not edit." % (
@@ -1270,6 +1460,62 @@ def diff_shares(sizes, cap):
     for k, (s, i) in enumerate(todo):
         out[i] = min(s, left // (len(todo) - k))
         left -= out[i]
+    return out
+
+
+OUTLINE_MAX = 40  # outline lines per new file
+_DECL = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?\s+\w+|class\s+\w+)|"
+                   r"^\s*(?:export\s+)?(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|\w+\s*=>)|"
+                   r"^\s*(?:\w+\s*\(\)\s*\{|function\s+\w+)")
+
+
+def added_text(diff):
+    """The content of a new file, from its stored diff (every line after the header is a + line)."""
+    return "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+
+
+def _doc1(node):
+    import ast
+    d = ast.get_docstring(node) or ""
+    return d.strip().splitlines()[0][:80] if d.strip() else ""
+
+
+def outline(path, text):
+    """What a new file declares, one line each ("L12  def name(args): first docstring line"): the summary a reviewer
+    reads instead of the file. None when nothing can be outlined (the sheet then shows the start of the diff)."""
+    lines = []
+    if path.endswith(".py"):
+        import ast
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = None
+        if tree is not None:
+            if _doc1(tree):
+                lines.append((1, '"""%s"""' % _doc1(tree)))
+
+            def walk(body, pad):
+                for n in body:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        if isinstance(n, ast.ClassDef):
+                            head = "class %s%s:" % (n.name, "(%s)" % ", ".join(ast.unparse(b) for b in n.bases)
+                                                    if n.bases else "")
+                        else:
+                            head = "%sdef %s(%s):" % ("async " if isinstance(n, ast.AsyncFunctionDef) else "", n.name,
+                                                      ast.unparse(n.args))
+                        lines.append((n.lineno, pad + head + ("  " + _doc1(n) if _doc1(n) else "")))
+                        if isinstance(n, ast.ClassDef):
+                            walk(n.body, pad + "  ")
+            walk(tree.body, "")
+    else:
+        for i, l in enumerate(text.splitlines(), 1):
+            if _DECL.match(l):
+                lines.append((i, l.strip().rstrip("{").strip()[:120]))
+    if not lines:
+        return None
+    out = ["L%-4d %s" % (n, s) for n, s in lines[:OUTLINE_MAX]]
+    if len(lines) > OUTLINE_MAX:
+        out.append("... %d more declarations" % (len(lines) - OUTLINE_MAX))
     return out
 
 
@@ -1313,11 +1559,19 @@ def review_sheet(con, me, ids, mod):
     print("  Changes:")
     entries = [(tid, r) for tid in ids for r in con.execute(
         "SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,))]
-    shares = diff_shares([len(r["diff"] or "") if r["kind"] in ("added", "modified", "deleted") else 0
-                          for _, r in entries], DIFF_CAP)
+    outlines = [outline(r["path"], added_text(r["diff"] or "")) if r["kind"] == "added" and r["diff"] else None
+                for _, r in entries]
+    shares = diff_shares([len(r["diff"] or "") if r["kind"] in ("added", "modified", "deleted") and not o else 0
+                          for (_, r), o in zip(entries, outlines)], DIFF_CAP)
     cut = False
-    for (tid, r), n in zip(entries, shares):
+    for (tid, r), n, o in zip(entries, shares, outlines):
         print("  %s %s %s +%d -%d" % (tid, r["kind"], r["path"], r["added"], r["removed"]))
+        if o:  # a new file: its outline is the summary; the whole file is one command away
+            cut = True
+            print("    outline (full code: board diff %s %s):" % (tid, r["path"]))
+            for line in o:
+                print("    " + line)
+            continue
         text = (r["diff"] or "").rstrip("\n")
         if not n or not text:
             continue
@@ -1327,8 +1581,9 @@ def review_sheet(con, me, ids, mod):
             cut = True
             print("  ... %d more lines: board diff %s %s" % (text[len(shown):].strip("\n").count("\n") + 1, tid, r["path"]))
     if cut:
-        print("  (diffs shortened so that every file shows its start. The checks above ran on the full code: judge "
-              "from them and these diffs; do not print whole files.)")
+        print("  (new files are shown as outlines and long diffs are shortened. The checks above ran on the full "
+              "code: judge from them, these outlines and diffs; to see more of a file, board diff ID PATH; do not "
+              "print whole files.)")
     what = mod or ids[0]
     print("Then: board pass %s --close%s --wait   or   board fail %s%s --reason \"what is wrong\" --wait" % (
         what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
@@ -1602,7 +1857,7 @@ def wrap_submit(orig):
             if prob:
                 raise core.Refuse(prob)
             if plan.children(con, tid) and not plan.parts_ready(con, tid):
-                print("checks of %s run once every split part is submitted" % tid)
+                print("checks of %s run once every split part is submitted; it waits for review until then" % tid)
                 return orig(con, a, me)
             failed, total, lines = run_checks(con, tid, me)
             if failed:
@@ -1624,6 +1879,15 @@ def cmd_wait(con, a, me):
     if project.phase(con) == "planning" and not project.wait_planning(con, a, me):
         return
     plan.auto_balance(con)
+    if not core.active_task(core.all_tasks(con), me) and not offers(con, me)[0]:
+        hint = alone_hint(con, me)
+        last = con.execute("SELECT detail FROM events WHERE kind='alone_hint' AND actor=? ORDER BY id DESC LIMIT 1",
+                           (me,)).fetchone()
+        if hint and (not last or json.loads(last["detail"] or "{}").get("text") != hint):
+            with core.tx(con):  # said once at once, instead of waiting minutes for an agent who is away
+                core.add_event(con, me, "alone_hint", "", text=hint)
+            print(hint)
+            return
     limit = a.timeout or WAIT_SECONDS
     t0 = last_sweep = time.time()
     while True:
@@ -1688,8 +1952,8 @@ def batch_claim(con, me, mod):
     for tid in ids:
         extra.snapshot_task(con, tasks[tid])
     core.say("%s TOOK %s (module %s)" % (me, ", ".join(ids), mod))
-    print("Claimed %s of module %s. Write them all, run each check, then: board submit %s --result \"one line\""
-          % (", ".join(ids), mod, mod))
+    print("Claimed %s of module %s. Write them all, then: board submit %s --wait --result \"one line\" (submit runs "
+          "every check first and says which fail)" % (", ".join(ids), mod, mod))
     for tid in ids:
         show_brief(con, me, tid)
     return ids
@@ -1742,8 +2006,47 @@ def patch_pings():
         if CMD[0] in NO_PINGS:  # not marked seen either
             return []
         evs = [e for e in orig(con, me) if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
-        return sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
+        evs = sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
+        return group_news(evs, core.all_tasks(con))
     core.collect_pings = collect_pings
+    orig_text = core.ping_text
+
+    def ping_text(ev, tasks, me):
+        """A grouped event reads as one line for the module: 'A2 is TESTING module M1: T1, T3'."""
+        d = json.loads(ev["detail"] or "{}")
+        ids, mod = d.get("group"), d.get("module")
+        s = orig_text(ev, tasks, me)
+        if not ids:
+            return s
+        t = tasks.get(ev["task"])
+        one = '%s "%s"' % (ev["task"], t["title"]) if t else ev["task"]
+        s = s.replace(one, "module %s: %s" % (mod, ", ".join(ids)), 1)
+        return re.sub(r"\b(board (?:test|claim) )%s\b" % re.escape(ev["task"]), r"\g<1>" + mod, s)
+    core.ping_text = ping_text
+
+
+GROUPED = ("claim", "submit", "test", "pass", "done")
+
+
+def group_news(evs, tasks):
+    """Back-to-back news of one agent doing the same thing to tasks of one module becomes one item."""
+    out = []
+    for e in evs:
+        t = tasks.get(e["task"])
+        mod = t["module"] if t else None
+        last = out[-1] if out else None
+        if (last and mod and e["kind"] in GROUPED and last["kind"] == e["kind"] and last["actor"] == e["actor"]
+                and last["_mod"] == mod):
+            d = json.loads(last["detail"] or "{}")
+            d.setdefault("group", [last["task"]]).append(e["task"])
+            d["module"] = mod
+            d["changed"] = sorted(set(d.get("changed") or []) | set(json.loads(e["detail"] or "{}").get("changed") or []))
+            last["detail"] = json.dumps(d)
+            continue
+        x = dict(e)
+        x["_mod"] = mod
+        out.append(x)
+    return out
 
 
 def patch_events():
@@ -1758,6 +2061,16 @@ def patch_events():
             d = json.loads(ev["detail"] or "{}")
             return "SECURITY: %s failed ID checks from OS user %s within %s min. Review: board admin failures" % (
                 d.get("count"), d.get("os_user"), d.get("window_min"))
+        if ev["kind"] == "alone_hint":
+            return "%s was told it is the only agent here (the others are away)" % ev["actor"]
+        if ev["kind"] == "author_review":
+            d = json.loads(ev["detail"] or "{}")
+            return "%s reviews module %s including its own work (%s), because %s" % (
+                ev["actor"], d.get("module"), ", ".join(d.get("own", [])), d.get("why"))
+        if ev["kind"] == "sibling_review":
+            d = json.loads(ev["detail"] or "{}")
+            return "%s reviews %s by %s, its own family (only one family exists)" % (
+                ev["actor"], d.get("target"), d.get("author"))
         return orig(ev, tasks)
     core.event_core = event_core
 
@@ -1860,6 +2173,8 @@ def register(sub, cmd):
     opt("add", "--module", default="")
     opt("add", "--brief", default="")
     opt("add", "--ctx", default="")
+    opt("add", "--size", default="", help="S, M, L or XL: how much code the task needs (S under 50 lines, "
+                                         "M 50-150, L 150-400, XL more); the board's estimate uses it")
     opt("status", "--full", action="store_true")
     opt("pass", "--attest", default="")
     opt("fail", "--check", type=int, default=0)

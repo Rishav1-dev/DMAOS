@@ -229,13 +229,18 @@ def cmd_admin(con, a, me):
         os.makedirs(bdir, exist_ok=True)
         dest = os.path.join(bdir, "board-before-reset-%d.db" % int(time.time()))
         shutil.copy(core.DB_PATH, dest)
+        import sys
+        plan = sys.modules.get("board_plan")
         with core.tx(con):
+            kept = plan.keep_history(con) if plan and plan.core else 0  # the next board's estimates start from it
             for t in ("tasks", "events", "locks", "usage", "diffs", "snapshots", "checks", "check_runs", "failures"):
                 try:
                     con.execute("DELETE FROM %s" % t)
                 except sqlite3.OperationalError:
                     pass
         print("Board reset. Backup: %s" % dest)
+        if kept:
+            print("Kept the speed of %d finished tasks: the next estimates start from it." % kept)
 
 
 def cmd_whoami(con, a, me):

@@ -220,7 +220,7 @@ MCP_SERVER=$SRC/setup/mcp_server.py
 BOARD_CMD=$C/bin/board
 EOC
   env BOARD_DB=$C/db/b.db BOARD_OUT=$C/out BOARD_ROOT=$C/proj python3 $SRC/board.py setting phase work --as owner >/dev/null
-  for i in 1 2 3; do
+  for i in $(seq 1 ${RACE_ROUNDS:-3}); do
     rm -f $C/run/sessions/agent*
     ( sleep 10 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
     ( sleep 10 ) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py >/dev/null 2>&1 &
@@ -228,6 +228,21 @@ EOC
     ok "round $i: both agents are in use, once each" "$(ls $C/run/sessions | grep agent | tr '\n' ' ')" "^agent1 agent2 $"
     wait
   done
+  # The live failure (2026-12-04): Linux frees the slot lock in the middle of the first session's exec, before its
+  # command line is filled in; the second session read an empty command line and took agent1 as well. A root
+  # process whose command line is not (yet) the MCP server stands in for that instant.
+  rm -f $C/run/sessions/agent*
+  sleep 30 & sp=$!
+  st=$(python3 -c "import sys; print(open('/proc/%s/stat' % sys.argv[1]).read().rsplit(')', 1)[1].split()[19])" $sp)
+  printf '%s %s' $sp "$st" > $C/run/sessions/agent1
+  out=$( (sleep 2) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py 2>&1 >/dev/null)
+  ok "a session caught between execs (no MCP command line yet) still holds its agent" "$out" "this session is A2"
+  printf '%s %s' $sp 12345 > $C/run/sessions/agent1
+  rm -f $C/run/sessions/agent2
+  out=$( (sleep 2) | DMAOS_CONF=$C/board.env python3 $SRC/setup/dmaos_connect.py 2>&1 >/dev/null)
+  ok "... but a lease whose process started at another time (a reused pid) frees the agent" "$out" "this session is A1"
+  kill $sp 2>/dev/null
+  wait
 fi
 
 if want agentdir; then

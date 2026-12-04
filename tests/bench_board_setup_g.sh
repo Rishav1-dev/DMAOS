@@ -13,7 +13,7 @@ S=bench/board_src
 n=0
 add() {  # check id, file, title
   n=$((n + 1))
-  board add "$1 $3" --files "$S/$2" --brief "Edit only $S/$2. The task text is below. Check: board try" \
+  board add "$1 $3" --files "$S/$2" --brief "Edit only $S/$2. The task text is below. The board runs its check at submit." \
     --ctx "$D/BENCHMARK_TASKS_G.md#$1:" --as owner >/dev/null
   board check add T$n "the task's check prints ok" --cmd "sh bench/verify/$1.sh" --as owner >/dev/null
 }
