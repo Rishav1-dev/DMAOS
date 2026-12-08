@@ -164,6 +164,9 @@ def formula_units(con, t):
 def units(con, t):
     """Effort in units of secs_per_unit. The formula, unless weights fitted to this board predict better (model)."""
     w, spu = model(con)[:2]
+    tp = three_point(con, t)
+    if tp:  # 2026-12-08: once fitted, dealing works in the three-point mean (expected seconds), in units of spu
+        return round(tp[1] / spu, 2)
     if not w:
         return formula_units(con, t)
     return round(max(sum(a * b for a, b in zip(w, _x(con, t))), 0.25 * spu) / spu, 2)
@@ -367,9 +370,79 @@ def model(con):
     return out
 
 
+# ---------------------------------------------- three-point estimate (2026-12-08, from the 2026-12-05 calibration run)
+# Task times are a fixed per-task floor plus a long-tailed (log-normal) part. Fitted on log(time - floor) with the
+# task's size as one input, the offline replay of the calibration run gave typical misses of 1.28x and 9-in-10 times
+# that held for 88% of tasks (today's units x median: 3.4x live). Sizes it has not seen yet scale by SIZE_SCALE, the
+# time ratios measured in that run, until the board's own tasks say otherwise.
+FLOOR_SECONDS = 2.0
+SIZE_SCALE = {"S": 1.0, "M": 2.4, "L": 9.5, "XL": 22.0}
+Z90 = 1.2816
+_THREE = {}
+
+
+def _lx(con, t):
+    """Inputs of the three-point model: 1, log spec, log asserts, log files, has a size, log of its size scale."""
+    s, a, _, _ = features(con, t)
+    size = t["size"] if "size" in t.keys() else None
+    return [1.0, math.log(1 + s), math.log(1 + a), math.log(max(len(core.jl(t["files"])), 1)),
+            1.0 if size in SIZE_SCALE else 0.0, math.log(SIZE_SCALE[size]) if size in SIZE_SCALE else 0.0]
+
+
+# Pulled towards: time grows with the spec as the formula has it (1 + spec/400) and with the measured size scale;
+# the rest towards nothing. A board whose finished tasks never varied in an input keeps exactly this weight for it.
+PRIOR_W = [0, 1.0, 0, 0, 0, 1.0]
+MODULE_CAUTION = 3  # a module's correction counts as this many tasks with no correction (replay 2: 3 was best)
+MODULE_CAP = 1.0    # ... and no one task pulls it by more than e^1 = 2.7x, so one lucky task barely moves it
+
+
+def _ridge(rows):
+    """Weights for rows of (x, y), each one pulled towards PRIOR_W as strongly as one task would (not the intercept)."""
+    k = len(PRIOR_W)
+    a = [[sum(x[i] * x[j] for x, _ in rows) + (1.0 if i == j and i else 0) for j in range(k)] for i in range(k)]
+    b = [sum(x[i] * y for x, y in rows) + (PRIOR_W[i] if i else 0) for i in range(k)]
+    return _solve(a, b)
+
+
+def three_point(con, t):
+    """(median, mean, 9-in-10) seconds for a task, or None before FIT_TASKS tasks have finished on this board."""
+    key = (id(con), con.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE kind IN ('claim','submit')").fetchone()[0])
+    if key not in _THREE:
+        tasks = core.all_tasks(con)
+        done = [(tasks[i], s) for i, _, s in history(con)]
+        rows = [(_lx(con, d), math.log(max(s - FLOOR_SECONDS, 0.2))) for d, s in done]
+        fit = None
+        if len(rows) >= FIT_TASKS:
+            w = _ridge(rows)
+            if w:
+                res = [y - sum(p * q for p, q in zip(w, x)) for x, y in rows]
+                mean = sum(res) / len(res)
+                by_mod = {}
+                for (d, _), r in zip(done, res):  # the module correction (replay 2, 2026-12-08)
+                    if d["module"] and d["module"] != POOL:
+                        by_mod.setdefault(d["module"], []).append(max(min(r, MODULE_CAP), -MODULE_CAP))
+                fit = (w, (sum((r - mean) ** 2 for r in res) / len(res)) ** .5,
+                       {k: sum(v) / (len(v) + MODULE_CAUTION) for k, v in by_mod.items()})
+        _THREE.clear()
+        _THREE[key] = fit
+    fit = _THREE[key]
+    if not fit:
+        return None
+    w, sd, mods = fit
+    m = sum(p * q for p, q in zip(w, _lx(con, t))) + mods.get(t["module"], 0.0)
+    return (FLOOR_SECONDS + math.exp(m), FLOOR_SECONDS + math.exp(m + sd * sd / 2),
+            FLOOR_SECONDS + math.exp(m + Z90 * sd))
+
+
 def time_left(con, t, spu, factor, now):
     """Seconds of work a task still holds: its estimate, less the time it has run once claimed. Past its estimate,
     up to what 9 in 10 tasks stayed within; never less than a tenth of the estimate."""
+    tp = three_point(con, t)
+    if tp:  # its mean, then up to its own 9-in-10 time
+        if t["status"] != "claimed" or not t["claimed_at"]:
+            return tp[1]
+        ran = now - t["claimed_at"]
+        return max((tp[1] if ran < tp[1] else tp[2]) - ran, 0.1 * tp[1])
     if t["status"] != "claimed" or not t["claimed_at"]:
         return units(con, t) * spu
     est = units(con, t) * secs_per_unit(con, exclude=batch_key(t))  # its own running time does not raise it
@@ -406,8 +479,10 @@ def cmd_estimate(con, a, me):
         "; sizes fitted to this board (board estimate --accuracy)" if w else ""))
     for t in rows:
         s, ac, h, b = features(con, t)
-        print("  %-4s %-8s %5.1f units  ~%4.0f s   spec %.1f, checks %d asserts / %d heavy, code %d branches" % (
-            t["id"], t["module"] or "-", units(con, t), estimate(con, t), s, ac, h, b))
+        tp = three_point(con, t)
+        print("  %-4s %-8s %5.1f units  ~%4.0f s%s   spec %.1f, checks %d asserts / %d heavy, code %d branches" % (
+            t["id"], t["module"] or "-", units(con, t), tp[0] if tp else estimate(con, t),
+            " (9 in 10 within %.0f s)" % tp[2] if tp else "", s, ac, h, b))
     load = {}
     for t in rows:
         who = t["owner"] or t["for_agent"] or ("(pool)" if t["module"] == POOL else _module_agent(con, t["module"])) \
@@ -672,8 +747,10 @@ def split_hint(con, me):
     for t in core.sorted_tasks(core.all_tasks(con)):
         if t["status"] != "claimed" or t["owner"] != me or t["split_of"]:
             continue
-        ran, est = now - (t["claimed_at"] or now), estimate(con, t)
-        if ran < max(SPLIT_MIN, overrun_factor(con) * est):
+        ran, est, tp = now - (t["claimed_at"] or now), estimate(con, t), three_point(con, t)
+        if tp:
+            est = tp[0]  # the median the brief showed
+        if ran < max(SPLIT_MIN, tp[2] if tp else overrun_factor(con) * est):  # past its 9-in-10 time
             continue
         idle = idle_agents(con, me)
         if not idle or con.execute("SELECT 1 FROM events WHERE kind='split_hint' AND task=?", (t["id"],)).fetchone():

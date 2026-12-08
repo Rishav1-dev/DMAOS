@@ -211,7 +211,7 @@ no "... without showing its content" "$out" "SECRET-MARKER"
 cp $P/good.plan $T/proj/plan.txt
 out=$($B plan submit plan.txt --as A1)
 ok "a clean plan gets the summary" "$out" '^PLAN v1 from A1: "Shop app", 2 modules, 3 tasks, 2 draft checks$'
-ok "... with both estimates" "$out" "^  planner's estimate: about 30 hours for 2 agents | board's estimate: about .* h for 2 agents$"
+ok "... with both estimates" "$out" "^  planner's estimate: about 30 hours for 2 agents | board's estimate: about .* \(h\|min\) for 2 agents$"
 ok "... a line per module" "$out" "^  A Auth (src/auth/) 2 tasks, needs nothing outside A$"
 ok "... cross-module needs named" "$out" "^  B Cart (src/cart/) 1 tasks, needs A$"
 ok "... the distinct check commands, each in full on its own line" "$out" "^  automatic check commands (1 distinct):$"
@@ -347,6 +347,124 @@ printf 'project: P\nmodule A\n--TA2: again | files: src/auth/c.py | size: S\n---
 ok "a removed task's ID is never reused by a plan" "$($HA1 $B plan submit q.txt)" "^line 3: TA2 comes before TA3$"
 ok "... nor by board add --module" "$($B add "Again" --files src/auth/d.py --module A --as owner)" "^ADDED TA3 "
 
+echo "== owner requests and amendments (2026-12-08)"
+unset BOARD_HARDENED BOARD_PEER_USER BOARD_PRESENTED_ID
+fresh
+$B status --as A1 >/dev/null
+cp $P/good.plan $T/proj/plan.txt
+$B plan submit plan.txt --as A1 >/dev/null
+$B plan approve --version $(PV) --as owner >/dev/null
+q() { python3 -c "import sqlite3, sys; c = sqlite3.connect('$T/db/b.db'); print(*c.execute(sys.argv[1]).fetchone(), sep=' | ')" "$1"; }
+ok "board help --owner lists plan request" "$($B help --owner)" "board plan request \"TEXT\" --owner"
+ok "an agent cannot file a request" "$($B plan request 'x' --as A2 2>&1)" "REFUSED"
+ok "the owner files a request" "$($B plan request 'Add orders; the cart waits for them' --as owner)" "^REQUEST R1 recorded"
+ok "it is listed as open" "$($B plan requests --as owner)" "^R1 open .*Add orders"
+out=$($B status --as A2)
+no "another agent is not given the active planner's request" "$out" "OWNER REQUEST"
+ok "... but hears of it in plain words" "$out" "the owner filed request R1: Add orders"
+ok "the planner gets it on its next command" "$($B status --as A1)" "^OWNER REQUEST R1: Add orders; the cart waits for them"
+sql "UPDATE agents SET last_seen=0 WHERE name='A1'"
+ok "an inactive planner's request goes to the next agent" "$($B status --as A2)" "^OWNER REQUEST R1"
+printf 'project: Orders\nmodule B widen: src/orders/\n--TB1 edit: | needs: TA1, TB2 | about: waits for orders now\n--TA2 drop: logout moves to the auth service\nmodule B\n--TB2: Orders | files: src/orders/o.py | size: M\n' > $T/proj/amend.txt
+out=$($B plan submit amend.txt --as A2)
+ok "the amendment is tied to the request" "$out" "(an addition to the running board, for request R1)$"
+ok "the summary shows the edit" "$out" "^  edits TB1: needs, about$"
+ok "... the drop" "$out" "^  drops TA2: logout moves to the auth service$"
+ok "... and the wider folders" "$out" "^  widens B: + src/orders/$"
+no "nobody is told to plan it while it waits for the owner" "$($B status --as A3)" "OWNER REQUEST"
+$B plan reject --version $(PV) --as owner --reason 'keep logout' >/dev/null
+ok "a rejected amendment leaves the request open" "$($B plan requests --as owner)" "^R1 open"
+out=$($B status --as A2)
+ok "its author hears the reason" "$out" "PLAN REJECTED by the owner: keep logout"
+ok "... and still has the request" "$out" "OWNER REQUEST R1"
+$B plan submit amend.txt --as A2 >/dev/null
+out=$($B plan approve --version $(PV) --as owner)
+ok "approving applies it" "$out" "^Also: edited TB1, dropped TA2, widened B\.$"
+ok "TB1 has its new needs and brief" "$(q "SELECT needs, brief FROM tasks WHERE id='TB1'")" '^\["TA1", "TB2"\] | waits for orders now$'
+ok "TA2 is gone" "$(q "SELECT COUNT(*) FROM tasks WHERE id='TA2'")" "^0$"
+ok "module B has the new folder" "$(q "SELECT paths FROM modules WHERE name='B'")" "src/orders"
+ok "the request is done" "$($B plan requests --as owner)" "^R1 done"
+no "and nobody is asked again" "$($B status --as A2)" "OWNER REQUEST"
+$B claim TA1 --as A1 >/dev/null
+printf 'project: x\n--TA1 edit: | about: y\n' > $T/proj/e1.txt
+ok "a started task cannot be edited" "$($B plan submit e1.txt --as A2)" "^line 2: TA1 is claimed; only tasks nobody has started can be edited or dropped$"
+printf 'project: x\n--TB2 drop: not needed\n' > $T/proj/e2.txt
+ok "a task others need cannot be dropped" "$($B plan submit e2.txt --as A2)" "^line 2: TB1 still needs TB2 (edit its needs in this plan)$"
+printf 'project: x\n--TB2 drop: not needed\n--TB1 edit: | needs: TA1\n' > $T/proj/e3.txt
+ok "... unless the same plan edits that need away" "$($B plan submit e3.txt --as A2)" "^PLAN v4 from A2"
+$B plan reject --version $(PV) --as owner --reason no >/dev/null
+printf 'project: x\n--TZ9 edit: | about: y\n--TB1 edit:\nmodule B widen: src/auth/x/\n' > $T/proj/e4.txt
+out=$($B plan submit e4.txt --as A2)
+ok "an edit of a missing task is refused" "$out" "^line 2: TZ9 does not exist$"
+ok "an edit that changes nothing is refused" "$out" "^line 3: an edit line changes nothing$"
+ok "a widened folder cannot overlap another module" "$out" "^line 4: folder src/auth/x/ overlaps module A's folder src/auth"
+ok "edit lines only change a running board" "$(checkp $T/proj/e3.txt)" "only change a running board"
+sql "UPDATE tasks SET status='claimed', owner='A1'"
+sql "UPDATE agents SET last_seen=0 WHERE name='A1'"
+(sleep 2; $B plan request 'Later idea' --as owner >/dev/null) &
+ok "a waiting agent wakes for a new request" "$($B wait --as A2 --timeout 8)" "OWNER REQUEST R2: Later idea"
+wait
+
+echo "== the owner's spec (2026-12-08)"
+fresh
+ok "a new board has no spec" "$($B plan spec --as A1)" "^No spec yet"
+ok "an agent cannot set the spec" "$($B plan spec 'x' --as A1 2>&1)" "REFUSED"
+ok "the owner sets it inline" "$($B plan spec 'An indie dungeon game; v1 only' --as owner)" "^SPEC saved"
+ok "any agent reads it" "$($B plan spec --as A2)" "An indie dungeon game; v1 only"
+out=$($B status --as A1)
+ok "the planner is told to plan from it" "$out" "The owner's spec: board plan spec"
+ok "... and sees the whole spec without running a command" "$out" "An indie dungeon game; v1 only"
+ok "... and its news says so in plain words" "$out" "the owner set the spec ([0-9]* characters)"
+no "... once" "$($B status --as A1)" "An indie dungeon game"
+$B plan release --as owner >/dev/null
+$B plan spec --as A3 >/dev/null
+no "reading the spec does not make an agent the planner" "$($B status --as A2)" "A3 is planning"
+printf '# Spec\nline two\n' > $T/proj/SPEC.md
+ok "the owner sets it from a project file" "$($B plan spec --file SPEC.md --as owner)" "^SPEC saved"
+ok "... and the whole file is kept" "$($B plan spec --as A1)" "line two"
+ok "a file outside the project is refused" "$($B plan spec --file /etc/passwd --as owner 2>&1)" "inside the project"
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\n' > $T/proj/p.txt
+$B plan release --as owner >/dev/null
+$B plan submit p.txt --as A1 >/dev/null
+ok "plan show names the spec next to the plan" "$($B plan show --as owner)" "^  spec: [0-9]* characters"
+ok "board help --owner lists plan spec" "$($B help --owner)" "board plan spec"
+ok "a mistyped command gets the closest one" "$($B checkwalls 2>&1)" "did you mean: board check-walls?"
+ok "a mistyped action too" "$($B plan aprove 2>&1)" "did you mean: board plan approve?"
+no "nothing close: no guess" "$($B zqxv 2>&1)" "did you mean"
+
 echo
+
+echo "== benchmark run 1 fixes (2026-12-08)"
+fresh
+$B plan spec 'Spec for the bench fixes' --as owner >/dev/null
+$B review-status --as A2 >/dev/null 2>&1
+$B prompt --as A2 >/dev/null 2>&1
+$B review-status --as A1 >/dev/null 2>&1
+$B prompt --as A1 >/dev/null 2>&1
+out=$($B status --as A1)
+ok "the MCP server's own calls do not use up the spec display" "$out" "Spec for the bench fixes"
+ok "... nor elect a planner (the first agent to act is the planner)" "$out" "^PLANNING: you are the planner"
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: S\n--TA2: b | files: src/auth/b.py | size: S\n' > $T/proj/p.txt
+$B plan submit p.txt --as A1 >/dev/null
+out=$($B plan show --as owner)
+ok "a small plan's board estimate is in minutes, not 0.0 h" "$out" "board's estimate: about [0-9]* min for"
+sql "INSERT INTO identities(name, num, label, id_hash) VALUES('A1', 1, 'a', 'h1'), ('A2', 2, 'b', 'h2'), ('A3', 3, 'c', 'h3')"
+ok "the estimate counts the board's agents" "$($B plan show --as owner)" "board's estimate: .* for 3 agents"
+$B plan approve --version $(PV) --as owner >/dev/null
+sql "UPDATE tasks SET status='done'"
+$B plan request 'Add logout' --as owner >/dev/null
+out=$($B status --as A2)
+no "an open owner request: no agent is told to stop" "$out" "and stop"
+ok "... it is told to wait" "$out" "board wait"
+$B status --as A1 >/dev/null
+printf 'project: P\nmodule A\n--TA3: logout | files: src/auth/c.py | size: S\n' > $T/proj/add.txt
+$B plan submit add.txt --as A1 >/dev/null
+ok "a plan addition waiting for the owner" "$($B plan show --as owner)" "an addition to the running board"
+out=$($B status --as A3)
+no "... no agent is told to stop" "$out" "and stop"
+ok "... it is told to wait" "$out" "board wait"
+$B plan approve --version $(PV) --as owner >/dev/null
+sql "UPDATE tasks SET status='done'"
+ok "once everything is done and planned, agents are told to stop" "$($B status --as A2)" "and stop"
 echo "FAILED CHECKS: $FAILS"
 [ $FAILS = 0 ]

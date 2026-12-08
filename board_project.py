@@ -55,6 +55,8 @@ SIZES = ("S", "M", "L")
 PROJECT_RE = re.compile(r"^project\s*:\s*(.*)$", re.I)
 MODULE_RE = re.compile(r"^module\s+([A-Za-z]+)\s*(?::(.*))?$", re.I)
 TASK_LINE_RE = re.compile(r"^--(?!-)\s*([A-Za-z0-9]+)\s*:(.*)$")
+CHANGE_RE = re.compile(r"^--(?!-)\s*([A-Za-z0-9]+)\s+(edit|drop)\s*:(.*)$", re.I)  # amend an unstarted task
+WIDEN_RE = re.compile(r"^module\s+([A-Za-z]+)\s+widen\s*:(.*)$", re.I)  # more folders for an existing module
 CHECK_RE = re.compile(r"^----\s*check(\s+manual)?\s*:(.*)$", re.I)
 FIELD_RE = re.compile(r"^\s*([A-Za-z]+)\s*:(.*)$")
 FIELDS = {"project": ("estimate",), "module": ("folders", "about"), "task": ("files", "needs", "size", "about")}
@@ -113,7 +115,7 @@ def parse(text, first_module=1, task_base=None):
     first_module: the number of the first NEW module (1 for a new project; the next letters for an addition).
     task_base: {letters: highest task number on the board} for existing modules named by a bare 'module X' line."""
     task_base = task_base or {}
-    plan = {"project": "", "estimate": "", "modules": []}
+    plan = {"project": "", "estimate": "", "modules": [], "edits": [], "drops": [], "widen": []}
     errs = []
     seen_project = False
     mod = task = None
@@ -135,6 +137,45 @@ def parse(text, first_module=1, task_base=None):
                 errs.append("line %d: cannot read this line" % ln)
             else:
                 task["checks"].append({"cmd": "" if m.group(1) else body, "text": body})
+            continue
+        m = CHANGE_RE.match(line)
+        if m:  # --TA3 edit: [new title] | needs: ... | files: ... | size: ... | about: ...   or   --TA4 drop: reason
+            tid, verb, rest = m.group(1).upper(), m.group(2).lower(), m.group(3).strip()
+            task = None
+            if verb == "drop":
+                if not rest:
+                    errs.append("line %d: missing reason" % ln)
+                plan["drops"].append({"id": tid, "reason": rest[:MAX_TEXT], "line": ln})
+                continue
+            title, f = _fields(rest, "task", ln, errs)
+            if not title and not f:
+                errs.append("line %d: an edit line changes nothing" % ln)
+            size = (f.get("size") or "").upper()
+            if size and size not in SIZES:
+                errs.append("line %d: size must be S, M or L" % ln)
+            if len(title) > MAX_TEXT or len(f.get("about", "")) > MAX_TEXT:
+                errs.append("line %d: text longer than %d characters" % (ln, MAX_TEXT))
+            ch = {"id": tid, "line": ln, "title": title}
+            if "files" in f:
+                ch["files"] = _list(f["files"])
+            if "needs" in f:
+                ch["needs"] = _list(f["needs"], True)
+            if size:
+                ch["size"] = size
+            if "about" in f:
+                ch["about"] = f["about"]
+            plan["edits"].append(ch)
+            continue
+        m = WIDEN_RE.match(line)
+        if m:  # module B widen: src/orders/, more/
+            folders = _list(m.group(2))
+            if not folders:
+                errs.append("line %d: missing folders" % ln)
+            for d in folders:
+                if _bad_folder(d):
+                    errs.append("line %d: folder %s must be relative, without .." % (ln, d))
+            plan["widen"].append({"letters": m.group(1).upper(), "folders": folders, "line": ln})
+            task = None
             continue
         m = TASK_LINE_RE.match(line)
         if m:
@@ -276,8 +317,11 @@ def validate(con, plan, addition):
     errs = []
     tasks = core.all_tasks(con)
     onboard = board_modules(con)
+    changes = plan.get("edits", []) + plan.get("drops", []) + plan.get("widen", [])
+    if not addition and changes:
+        errs.append("line %d: edit, drop and widen lines only change a running board" % changes[0]["line"])
     if not addition and (tasks or onboard):
-        return ["the board already has work: submit this as an addition in the work phase"]
+        return errs + ["the board already has work: submit this as an addition in the work phase"]
     folders = {m: list(f) for m, f in onboard.items()}  # module -> normalised folders, board first
     for mod in plan["modules"]:
         L = mod["letters"]
@@ -300,8 +344,45 @@ def validate(con, plan, addition):
                     break
             mine.append(d)
         folders[L] = mine
+    for w in plan.get("widen", []):
+        L = w["letters"]
+        if L not in onboard:
+            errs.append("line %d: module %s does not exist yet" % (w["line"], L))
+            continue
+        for raw in w["folders"]:
+            d = core.norm_path(raw)
+            for other, theirs in folders.items():
+                hit = next((o for o in theirs if other != L and (_inside(d, o) or _inside(o, d))), None)
+                if hit is not None:
+                    errs.append("line %d: folder %s overlaps module %s's folder %s" % (w["line"], raw, other, hit))
+                    break
+            folders[L] = folders.get(L, []) + [d]
     known = set(tasks) | {t["id"] for m in plan["modules"] for t in m["tasks"]}
     graph = {tid: core.jl(t["needs"]) for tid, t in tasks.items()}
+    touched = {}
+    for ch in plan.get("edits", []) + plan.get("drops", []):
+        t = tasks.get(ch["id"])
+        if t is None:
+            errs.append("line %d: %s does not exist" % (ch["line"], ch["id"]))
+        elif t["status"] not in ("todo", "proposed"):
+            errs.append("line %d: %s is %s; only tasks nobody has started can be edited or dropped"
+                        % (ch["line"], ch["id"], t["status"]))
+        elif ch["id"] in touched:
+            errs.append("line %d: %s is already changed on line %d" % (ch["line"], ch["id"], touched[ch["id"]]))
+        touched.setdefault(ch["id"], ch["line"])
+    for ch in plan.get("edits", []):
+        t = tasks.get(ch["id"])
+        if t is None:
+            continue
+        own = folders.get(t["module"], [])
+        for f in ch.get("files", []):
+            if own and not any(_inside(core.norm_path(f), d) for d in own):
+                errs.append("line %d: %s is outside module %s's folders" % (ch["line"], f, t["module"]))
+        if "needs" in ch:
+            for n in ch["needs"]:
+                if n not in known or n == ch["id"]:
+                    errs.append("line %d: %s needs %s, which does not exist" % (ch["line"], ch["id"], n))
+            graph[ch["id"]] = [n for n in ch["needs"] if n in known]
     for mod in plan["modules"]:
         own = folders.get(mod["letters"], [])
         for t in mod["tasks"]:
@@ -312,6 +393,13 @@ def validate(con, plan, addition):
                 if n not in known:
                     errs.append("line %d: %s needs %s, which does not exist" % (t["line"], t["id"], n))
             graph[t["id"]] = [n for n in t["needs"] if n in known]
+    dropped = {d["id"]: d["line"] for d in plan.get("drops", []) if d["id"] in tasks}
+    for d in dropped:
+        graph.pop(d, None)
+    for tid in sorted(graph):
+        for n in graph[tid]:
+            if n in dropped:
+                errs.append("line %d: %s still needs %s (edit its needs in this plan)" % (dropped[n], tid, n))
     loop = _loop(graph)
     if loop:
         errs.append("dependency loop: " + " -> ".join(loop))
@@ -341,6 +429,7 @@ def check_text(con, text, addition):
 # ------------------------------------------------------------------ phase, planner and the planning gate
 
 ALLOWED = {"status", "whoami", "wait", "plan", "prompt", "post", "inbox", "usage"}
+MACHINE_CALLS = {"prompt", "review-status"}  # the MCP server runs these itself; their output never reaches the agent
 PLANNING_TEXT = ("PLANNING: you are the planner. Ask the owner what the project is, how big, its parts. Then write the "
                  "plan file (format: board plan format) and run board plan submit PATH.")
 
@@ -349,7 +438,109 @@ def migrate(con):
     con.executescript("""
 CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY AUTOINCREMENT, ver INTEGER, kind TEXT, by_agent TEXT,
     path TEXT, text TEXT, status TEXT, reason TEXT, created REAL, decided REAL);
+CREATE TABLE IF NOT EXISTS plan_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, status TEXT,
+    assigned TEXT, created REAL, done REAL, plan_ver INTEGER);
 """)
+    if "request" not in {r[1] for r in con.execute("PRAGMA table_info(plans)")}:
+        con.execute("ALTER TABLE plans ADD COLUMN request INTEGER")
+
+
+# ------------------------------------------------------------------ owner requests: features asked for mid-project
+
+MAX_REQUEST = 2000
+
+
+def request_for(con, me):
+    """The oldest open owner request this agent should plan now, or None. It goes to the planner while the planner is
+    active, else to whoever uses the board first; nobody is asked while an amendment for it waits for the owner."""
+    if not me or me == "owner":
+        return None
+    row = con.execute("SELECT * FROM plan_requests WHERE status='open' ORDER BY id LIMIT 1").fetchone()
+    if row is None or con.execute("SELECT 1 FROM plans WHERE status='pending' AND request=?", (row["id"],)).fetchone():
+        return None
+    who = row["assigned"] or planner(con)
+    if who and who != me and v3.alive(con, who):
+        return None
+    if row["assigned"] != me:
+        with core.tx(con):
+            con.execute("UPDATE plan_requests SET assigned=? WHERE id=? AND status='open'", (me, row["id"]))
+    return row
+
+
+def request_banner(row):
+    return ("OWNER REQUEST R%d: %s\n  Plan it as an addition to the running board: new tasks, and edit, drop or widen "
+            "lines for work nobody has started (board plan format). Then board plan submit PATH; the owner approves it."
+            % (row["id"], row["text"]))
+
+
+def file_request(con, a, me):
+    v3.require_owner(me, "board plan request")
+    if phase(con) != "work":
+        raise core.Refuse("the board is still planning: tell the planner directly")
+    text = " ".join((a.path or "").split())
+    if not text:
+        raise core.Refuse('usage: board plan request "what you want" --as owner')
+    if len(text) > MAX_REQUEST:
+        raise core.Refuse("the request is longer than %d characters" % MAX_REQUEST)
+    with core.tx(con):
+        rid = con.execute("INSERT INTO plan_requests(text, status, assigned, created) VALUES(?,?,?,?)",
+                          (text, "open", "", time.time())).lastrowid
+        core.add_event(con, "owner", "plan_request", "", req=rid, text=text[:120])
+    print("REQUEST R%d recorded. The planner (or the next agent to use the board) plans it; you approve the plan "
+          "with board plan show." % rid)
+
+
+# ------------------------------------------------------------------ the owner's spec (2026-12-08)
+
+MAX_SPEC = 128 * 1024
+
+
+def cmd_spec(con, a, me):
+    """board plan spec: anyone reads the spec; only the owner sets it (inline text, or --file inside the project)."""
+    path = getattr(a, "file", "") or ""
+    if not path and not a.path:
+        text = v3.setting(con, "spec", "")
+        print(text if text else "No spec yet. The owner sets it: board plan spec \"TEXT\" --owner (or --file PATH)")
+        return
+    v3.require_owner(me, "setting the spec (board plan spec)")
+    text = read_plan_file(path, core.ROOT) if path else a.path
+    text = text.replace("\r\n", "\n").strip()
+    if not text:
+        raise core.Refuse("the spec is empty")
+    if len(text) > MAX_SPEC:
+        raise core.Refuse("the spec is longer than %d characters" % MAX_SPEC)
+    with core.tx(con):
+        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('spec', ?)", (text,))
+        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('spec_set', ?)", (str(time.time()),))
+        core.add_event(con, "owner", "spec_set", "", chars=len(text))
+    print("SPEC saved (%d characters). The planner plans from it; agents read it with: board plan spec" % len(text))
+
+
+def spec_line(con):
+    text = v3.setting(con, "spec", "")
+    return ("  spec: %d characters, set by the owner (board plan spec)" % len(text)) if text else \
+        "  spec: none (the planner planned from what you told it)"
+
+
+def owner_pending(con):
+    """Work that is coming although no task is open: an owner request not planned yet, or a plan waiting for the
+    owner. '' when there is none. (Bench run 1: all agents were told to stop while an addition waited.)"""
+    row = con.execute("SELECT ver FROM plans WHERE status='pending' ORDER BY id DESC LIMIT 1").fetchone()
+    if row:
+        return "plan v%d waits for the owner" % row["ver"]
+    row = con.execute("SELECT id FROM plan_requests WHERE status='open' ORDER BY id LIMIT 1").fetchone()
+    if row:
+        return "the owner's request R%d is being planned" % row["id"]
+    return ""
+
+
+def list_requests(con):
+    rows = con.execute("SELECT * FROM plan_requests ORDER BY id").fetchall()
+    if not rows:
+        print("No requests.")
+    for r in rows:
+        where = ("plan v%d" % r["plan_ver"]) if r["status"] == "done" else (r["assigned"] or "not picked up yet")
+        print("R%d %s (%s) %s" % (r["id"], r["status"], where, r["text"]))
 
 
 def set_setting(con, key, value):
@@ -393,6 +584,15 @@ def planner_banner(con, me):
     row = latest(con, me)
     if row and row["status"] == "pending":
         return "PLAN v%d is waiting for the owner. Tell the owner: board plan show --as owner" % row["ver"]
+    spec = v3.setting(con, "spec", "")
+    if spec:
+        text = ("PLANNING: you are the planner. The owner's spec: board plan spec (read all of it). Plan the project "
+                "from it: write the plan file (format: board plan format) and run board plan submit PATH.")
+        stamp = v3.setting(con, "spec_set", "")
+        if v3.setting(con, "spec_seen_" + me, "") != stamp:  # the whole spec once, so the planner needs no command
+            set_setting(con, "spec_seen_" + me, stamp)
+            text += "\n== THE OWNER'S SPEC ==\n%s\n== END OF SPEC ==" % spec
+        return text
     return PLANNING_TEXT
 
 
@@ -400,7 +600,13 @@ def gate(name, fn):
     """Agents only (the owner and anonymous callers pass): in planning, elect the planner, tell every agent what is
     going on, and refuse everything but the planning commands."""
     def run(con, a, me):
-        if me and me != "owner":
+        reading = name == "plan" and getattr(a, "action", "") in ("spec", "format") and not getattr(a, "path", "")
+        machine = name in MACHINE_CALLS  # the MCP server's own calls: their output never reaches the agent
+        import board_git
+        line = board_git.notice(name)  # git not set up: say so on every command, so nobody is left guessing
+        if line:
+            print(line)
+        if me and me != "owner" and not reading and not machine:  # reading the spec or the format elects no one
             if phase(con) == "planning":
                 who = planner(con)
                 if not who:
@@ -414,6 +620,9 @@ def gate(name, fn):
                 news = rejection_news(con, me)  # an addition the owner rejected
                 if news:
                     print(news)
+                req = request_for(con, me)
+                if req:
+                    print(request_banner(req))
         fn(con, a, me)
     return run
 
@@ -447,6 +656,12 @@ Rules
 - ----check: COMMAND (run by the board once the owner approves it) and ----check manual: TEXT, under a task.
 - Adding to a running board: the same file shape. A bare "module A" line (no title) adds tasks to the existing
   module A, numbered after its last task; new modules continue the lettering.
+- An addition may also change work nobody has started (each on its own line):
+  --TA3 edit: [new title] | needs: TA1, TC2 | files: ... | size: M | about: ...   (only the fields given change)
+  --TA4 drop: why it is no longer needed   (any task that needs TA4 must be edited in the same plan)
+  module B widen: src/orders/              (more folders for an existing module)
+- The owner asks for features with board plan request "TEXT"; the planner (or the next agent) gets it and
+  submits an addition for it.
 - Then: board plan submit PATH (a file inside the project)."""
 
 def decision(ver):
@@ -476,7 +691,20 @@ def pending(con):
 
 def _agents(con):
     names = [x for x in v3.setting(con, "agents", "").split(",") if x.strip()]
-    return len(names) or 2
+    if names:
+        return len(names)
+    try:  # the agents set up for this board (bench run 1: only the planner had joined yet, so "2" was a guess)
+        n = con.execute("SELECT COUNT(*) FROM identities WHERE name != 'owner'").fetchone()[0]
+    except Exception:
+        n = 0
+    return n or 2
+
+
+def _duration(hours):
+    """About how long, in words that fit the size: minutes below an hour (a small plan is not "0.0 h")."""
+    if hours < 1:
+        return "%d min" % max(1, round(hours * 60))
+    return ("%.1f h" % hours) if hours < 10 else ("%.0f h" % hours)
 
 
 def _changes(old, new):
@@ -513,9 +741,11 @@ def summary(con, row):
     hours = units * plan_module().secs_per_unit(con) / agents / 3600.0
     lines = ['PLAN v%d from %s: "%s", %d modules, %d tasks, %d draft checks%s' % (
         row["ver"], row["by_agent"], plan["project"], len(plan["modules"]), len(tasks), len(checks),
-        " (an addition to the running board)" if row["kind"] == "addition" else "")]
-    lines.append("  planner's estimate: %s | board's estimate: about %s h for %d agents" % (
-        plan["estimate"] or "(none)", ("%.1f" % hours) if hours < 10 else ("%.0f" % hours), agents))
+        (" (an addition to the running board%s)" % (", for request R%d" % row["request"] if row["request"] else ""))
+        if row["kind"] == "addition" else "")]
+    lines.append("  planner's estimate: %s | board's estimate: about %s for %d agents" % (
+        plan["estimate"] or "(none)", _duration(hours), agents))
+    lines.append(spec_line(con))
     prev = con.execute("SELECT * FROM plans WHERE id < ? AND by_agent=? ORDER BY id DESC LIMIT 1",
                        (row["id"], row["by_agent"])).fetchone()
     if prev is not None and prev["status"] == "rejected":
@@ -530,6 +760,13 @@ def summary(con, row):
             "%s (existing) +" % m["letters"]
         lines.append("  %s %d tasks, needs %s" % (label, len(m["tasks"]),
                                                   ", ".join(outside) if outside else "nothing outside " + m["letters"]))
+    for ch in plan.get("edits", []):
+        what = [k for k in ("title", "files", "needs", "size", "about") if (ch.get(k) if k == "title" else k in ch)]
+        lines.append("  edits %s: %s" % (ch["id"], ", ".join(what)))
+    for d in plan.get("drops", []):
+        lines.append("  drops %s: %s" % (d["id"], d["reason"]))
+    for w in plan.get("widen", []):
+        lines.append("  widens %s: + %s" % (w["letters"], ", ".join(w["folders"])))
     cmds = []
     for c in checks:
         if c["cmd"] and c["cmd"] not in cmds:
@@ -550,6 +787,12 @@ def cmd_plan(con, a, me):
         print(FORMAT)
     elif act == "submit":
         submit(con, a, me)
+    elif act == "spec":
+        cmd_spec(con, a, me)
+    elif act == "request":
+        file_request(con, a, me)
+    elif act == "requests":
+        list_requests(con)
     elif act == "show":
         v3.require_owner(me, "board plan show")
         row = pending(con)
@@ -595,11 +838,14 @@ def submit(con, a, me):
         for e in errs:
             print(e)
         return
+    req = con.execute("SELECT id FROM plan_requests WHERE status='open' AND assigned=? ORDER BY id LIMIT 1",
+                      (me,)).fetchone() if addition else None
     with core.tx(con):
         ver = con.execute("SELECT COALESCE(MAX(ver),0) FROM plans").fetchone()[0] + 1
         con.execute("UPDATE plans SET status='superseded', decided=? WHERE status='pending'", (time.time(),))
-        con.execute("INSERT INTO plans(ver,kind,by_agent,path,text,status,created) VALUES(?,?,?,?,?,?,?)",
-                    (ver, "addition" if addition else "initial", me, a.path, text, "pending", time.time()))
+        con.execute("INSERT INTO plans(ver,kind,by_agent,path,text,status,created,request) VALUES(?,?,?,?,?,?,?,?)",
+                    (ver, "addition" if addition else "initial", me, a.path, text, "pending", time.time(),
+                     req["id"] if req else None))
         core.add_event(con, me, "plan_submitted", "", ver=ver)
     for line in summary(con, pending(con)):
         print(line)
@@ -635,15 +881,52 @@ def approve(con, a):
                     con.execute("INSERT INTO checks(task,n,text,cmd,approved,drafted_by,approved_by) VALUES(?,?,?,?,?,?,?)",
                                 (t["id"], i, c["text"], c["cmd"], 1 if with_checks else 0, row["by_agent"],
                                  "owner" if with_checks else None))
+        also = apply_changes(con, plan)
         if con.execute("UPDATE plans SET status='approved', decided=? WHERE id=? AND status='pending'",
                        (now, row["id"])).rowcount != 1:
             raise core.Refuse("the plan changed while you decided: board plan show --as owner")
+        if row["request"]:
+            con.execute("UPDATE plan_requests SET status='done', done=?, plan_ver=? WHERE id=?",
+                        (now, row["ver"], row["request"]))
         con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('phase', 'work')")
         core.add_event(con, "owner", "plan_approved", "", ver=row["ver"], tasks=count)
     v3.plan.auto_balance(con)
     print("PLAN v%d APPROVED: %d modules and %d tasks created, %d checks %s. The board is in the work phase." % (
         row["ver"], sum(1 for m in plan["modules"] if not m["existing"]), count, nchecks,
         "approved" if with_checks else "left as drafts"))
+    if also:
+        print("Also: %s." % ", ".join(also))
+
+
+def apply_changes(con, plan):
+    """Edits, drops and wider folders of an approved addition, inside the approval's transaction. A task that was
+    started since the plan was checked stops the whole approval. -> what was done, for the owner."""
+    done = []
+    for w in plan.get("widen", []):
+        row = con.execute("SELECT paths FROM modules WHERE name=?", (w["letters"],)).fetchone()
+        paths = core.jl(row["paths"]) + [core.norm_path(f) for f in w["folders"]]
+        con.execute("UPDATE modules SET paths=? WHERE name=?", (json.dumps(paths), w["letters"]))
+    for ch in plan.get("edits", []):
+        sets, vals = [], []
+        for key, col in (("files", "files"), ("needs", "needs"), ("size", "size"), ("about", "brief")):
+            if key in ch:
+                sets.append(col + "=?")
+                vals.append(json.dumps([core.norm_path(f) for f in ch["files"]]) if key == "files" else
+                            json.dumps(ch["needs"]) if key == "needs" else ch[key])
+        if ch["title"]:
+            sets.append("title=?")
+            vals.append(ch["title"])
+        if con.execute("UPDATE tasks SET %s WHERE id=? AND status IN ('todo','proposed')" % ", ".join(sets),
+                       vals + [ch["id"]]).rowcount != 1:
+            raise core.Refuse("%s was started while you decided; nothing was created" % ch["id"])
+        done.append("edited " + ch["id"])
+    for d in plan.get("drops", []):
+        if con.execute("DELETE FROM tasks WHERE id=? AND status IN ('todo','proposed')", (d["id"],)).rowcount != 1:
+            raise core.Refuse("%s was started while you decided; nothing was created" % d["id"])
+        core.add_event(con, "owner", "remove", d["id"])
+        done.append("dropped " + d["id"])
+    done += ["widened " + w["letters"] for w in plan.get("widen", [])]
+    return done
 
 
 def wait_planning(con, a, me):
@@ -670,9 +953,11 @@ def wait_planning(con, a, me):
 def register(sub, cmd):
     core.AGENT_CMDS.update({"plan"})
     sp = cmd("plan", cmd_plan, "planning: format, submit, show, approve, reject, release")
-    sp.add_argument("action", choices=["format", "submit", "show", "approve", "reject", "release"])
+    sp.add_argument("action", choices=["format", "submit", "show", "approve", "reject", "release", "spec", "request",
+                                       "requests"])
     sp.add_argument("path", nargs="?", default="")
     sp.add_argument("--reason", default="")
+    sp.add_argument("--file", default="", help="owner: board plan spec --file PATH (a file inside the project)")
     sp.add_argument("--with-checks", dest="with_checks", action="store_true")
     sp.add_argument("--version", type=int, default=None, help="owner: the plan version you read (approve, reject)")
     orig = core.event_core
@@ -683,6 +968,10 @@ def register(sub, cmd):
             return "%s submitted plan v%s: the owner reviews it (board plan show --as owner)" % (ev["actor"], d.get("ver"))
         if ev["kind"] == "plan_approved":
             return "the owner approved plan v%s: %s tasks are on the board" % (d.get("ver"), d.get("tasks"))
+        if ev["kind"] == "spec_set":
+            return "the owner set the spec (%s characters): board plan spec" % d.get("chars")
+        if ev["kind"] == "plan_request":
+            return "the owner filed request R%s: %s" % (d.get("req"), d.get("text", "board plan requests"))
         return orig(ev, tasks)
     core.event_core = event_core
 

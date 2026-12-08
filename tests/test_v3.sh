@@ -242,6 +242,7 @@ printf 'z = 3\n' > $T/proj/lib/m2/g1.py
 out=$($B submit T3 --how "python3 lib/m2/g1.py" --result "g1" --as A2)
 ok "the complete module goes to review in one piece" "$out" "REVIEWING module M1: T1, T2"
 ok "the review shows every task's diff" "$out" "+y = 2"
+ok "with git off the reviewer is told the merge test did not run" "$out" "^  No merge test: git is not set up"
 ok "the reviewer is told how to finish" "$out" "CONTINUE: you are reviewing M1"
 out=$($B wait --timeout 5 --as A1)
 ok "board wait hands over the review that became ready" "$out" "REVIEWING module M2: T3"
@@ -528,14 +529,14 @@ hist 10 10 10 10 10 10 10 10 25 30
 ok "estimate shows how far tasks run over their estimate" "$($B estimate | head -1)" "9 in 10 took at most 2.5x"
 $B add "Big" --files lib/big.py --brief "$(br 8000)" --as owner >/dev/null
 $B claim T11 --as A1 >/dev/null
-e=$($B estimate T11 | sed -n 's/.*~ *\([0-9]*\) s.*/\1/p')
+e=$($B estimate T11 | sed -n 's/.*9 in 10 within *\([0-9]*\) s.*/\1/p')  # 2026-12-08: the hint fires past it
 back() { python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set claimed_at=? where id='T11'\", (time.time()-$1*$e,)); c.commit()"; }
 $B status --as A2 >/dev/null
-back 2.2
-no "no split suggestion while a task is within what this board's tasks usually take" "$($B heartbeat --as A1 2>&1)" "SPLIT?"
+back 0.9
+no "no split suggestion while a task is within its 9-in-10 time" "$($B heartbeat --as A1 2>&1)" "SPLIT?"
 $B status --as A2 >/dev/null
-back 2.7
-ok "a split suggestion once it runs past that" "$($B heartbeat --as A1 2>&1)" "SPLIT? T11 has run"
+back 1.1
+ok "a split suggestion once it runs past its 9-in-10 time" "$($B heartbeat --as A1 2>&1)" "SPLIT? T11 has run"
 
 echo "== better estimates: a size from whoever writes the task, and weights fitted to this board when they predict better"
 fresh
@@ -840,7 +841,7 @@ JS
 news=$($B submit NW --how x --result "parser and helper" --as A1 >/dev/null 2>&1; $B status --as A2 2>&1)
 ok "news groups a module's tasks into one line" "$news" "A1 SUBMITTED module NW: TNW1, TNW2"
 ok "... only one SUBMITTED line" "$(printf '%s\n' "$news" | grep -c 'SUBMITTED')" "^1$"
-out=$($B test NW --as A2 2>&1)
+out=$(BOARD_REVIEW_FULL_LINES=3 $B test NW --as A2 2>&1)  # a low limit: these small files get outlines
 ok "a new file shows its outline: classes" "$out" "L5 *class Parser: *Parses one line at a time."
 ok "... methods with their arguments" "$out" "L8 *def feed(self, line, strict=False)"
 ok "... functions with their docstring" "$out" "L13 *def parse(text): *Parse all of text."
@@ -853,6 +854,54 @@ news=$($B status --as A1 2>&1)
 ok "the reviewer's TESTING news is one line per module" "$(printf '%s\n' "$news" | grep -c 'is TESTING')" "^1$"
 ok "... naming the module and its tasks" "$news" "A2 is TESTING module NW: TNW1, TNW2"
 export BOARD_OUT=$T/out
+
+
+echo "== review sheet: a new file of up to 150 lines is shown whole (2026-12-08, bench run 1)"
+fresh
+mkdir -p $T/proj/lib/nw
+$B module add NW --paths lib/nw/ --as owner >/dev/null
+$B add "parser" --module NW --files lib/nw/parse.py --as owner >/dev/null
+$B claim NW --as A1 >/dev/null
+printf '"""Small."""\n\ndef parse(text):\n    body_marker_small = text.split()\n    return body_marker_small\n' > $T/proj/lib/nw/parse.py
+$B submit NW --how x --result "parser" --as A1 >/dev/null 2>&1
+out=$($B test NW --as A2 2>&1)
+ok "a small new file is shown whole" "$out" "body_marker_small = text.split()"
+no "... not as an outline" "$out" "full code: board diff"
+no "the reviewer is not told to judge from outlines" "$out" "judge from them"
+echo "== the three-point estimate: median and 9-in-10 time from the board's own finished tasks (2026-12-08)"
+fresh
+hist 4 6 8 10 14 18 24
+$B add "Seven only" --files lib/n0.py --size S --as owner >/dev/null
+no "with 7 finished tasks there is no 9-in-10 time yet" "$($B brief T8)" "9 in 10 within"
+fresh
+hist 4 6 8 10 14 18 24 30
+$B add "Next small" --files lib/n1.py --size S --as owner >/dev/null
+$B add "Next large" --files lib/n2.py,lib/n3.py --size L --as owner >/dev/null
+$B add "Next huge" --files lib/n4.py,lib/n5.py --size XL --as owner >/dev/null
+ok "with 8 finished tasks a small task gets a median and a 9-in-10 time" "$($B brief T9)" "^effort: about [0-9]* s, 9 in 10 within [0-9]* s (easy)$"
+ok "a large task whose 9-in-10 time passes 2 minutes is hard even with a median under it" "$($B brief T10)" "^effort: about [0-9][0-9] s, 9 in 10 within [0-9]* s (hard)$"
+ok "an XL task is hard though the board never saw one (the measured size scale is the prior)" "$($B brief T11)" "^effort: about [1-9][0-9][0-9] s, 9 in 10 within [0-9]* s (hard)$"
+ok "board estimate shows the same median and 9-in-10 time as the brief" "$($B estimate T11)" "~ *$($B brief T11 | sed -n 's/^effort: about \([0-9]*\) s,.*/\1/p') s (9 in 10 within $($B brief T11 | sed -n 's/.*9 in 10 within \([0-9]*\) s.*/\1/p') s)"
+$B add "Long spec" --files lib/n6.py --brief "$(br 8000)" --as owner >/dev/null
+ok "a long spec still counts when no finished task had one (the formula is the prior)" "$($B brief T12)" "(hard)$"
+units_of() { $B estimate | sed -n "s/^  $1 .* \([0-9.]*\) units.*/\1/p"; }
+ok "dealing sees the XL task as more work than the S one" "$(python3 -c "print('yes' if float('$(units_of T11)') > 5 * float('$(units_of T9)') else 'no')")" "^yes$"
+
+echo "== the module correction: a module's run of slow tasks moves its estimates; one lucky task barely does (2026-12-08)"
+fresh
+hist 3 9 10 11 12 9 10 11 40 42 44 46
+$B add "Neither" --files lib/c.py --as owner >/dev/null
+$B module add A --paths lib/a/ --as owner >/dev/null
+$B module add B --paths lib/b/ --as owner >/dev/null
+sql() { python3 -c "import sqlite3, sys; c = sqlite3.connect('$T/db/b.db'); c.execute(sys.argv[1]); c.commit()" "$1"; }
+sql "UPDATE tasks SET module='A' WHERE title IN ('Hist 9','Hist 10','Hist 11','Hist 12')"
+sql "UPDATE tasks SET module='B' WHERE title='Hist 1'"
+$B add "In A" --files lib/a/x.py --module A --as owner >/dev/null
+$B add "In B" --files lib/b/x.py --module B --as owner >/dev/null
+med() { $B brief "$1" | sed -n 's/^effort: about \([0-9]*\) s,.*/\1/p'; }
+a=$(med TA1); b=$(med TB1); n=$(med T13)
+ok "four slow tasks in module A raise A's estimate well above the rest ($a s vs $n s)" "$(python3 -c "print('yes' if $a > 1.4 * $n else 'no')")" "^yes$"
+ok "one task 4x faster than usual in module B moves B's estimate by less than a third ($b s vs $n s)" "$(python3 -c "print('yes' if $b > 0.67 * $n else 'no')")" "^yes$"
 
 echo
 echo "FAILED CHECKS: $FAILS"

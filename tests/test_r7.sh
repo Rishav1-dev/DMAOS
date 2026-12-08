@@ -477,5 +477,40 @@ if want review; then
   ok "the reviewer's edit in its copy was never pushed" "$(git -C $T/remote.git show main:lib/new.py)" "^NEW = 2$"
 fi
 
+
+if want nogit; then
+  echo "== nogit: the merge test and the merge without git (2026-12-08, bench run 1)"
+  # bfresh, then take git away: no settings (git not set up) and no board copy
+  bfresh; rm -f $T/gitconf/settings; rm -rf $T/copy
+  $B module add A --paths lib --as owner >/dev/null
+  $B module add B --paths lib --as owner >/dev/null
+  $B add "Login form" --files lib/new.py --module A --as owner >/dev/null
+  $B add "Other" --files lib/other.py --module B --as owner >/dev/null
+  $B check add TA1 "main's file is there" --cmd "cat lib/a.py" --as owner >/dev/null
+  $B check add TA1 "another module's unmerged file" --cmd "cat lib/other.py" --as owner >/dev/null
+  $B check approve TA1 1 --as owner >/dev/null; $B check approve TA1 2 --as owner >/dev/null
+  $B claim TB1 --as A2 >/dev/null; printf 'other\n' > $T/proj/lib/other.py
+  $B claim TA1 --as A1 >/dev/null; printf 'NEW = 2\n' > $T/proj/lib/new.py
+  OUT=$($B submit TA1 --how x --result y --as A1 2>&1)
+  ok "without git the checks still run on main plus the task's files: another task's unmerged file is not there" "$OUT" "check 2 FAIL"
+  ok "... the project's own files are in main" "$OUT" "check 1 PASS"
+  $B check remove TA1 2 --as owner >/dev/null
+  ok "submit passes" "$($B submit TA1 --how x --result y --as A1 2>&1)" "passed (run by the board)"
+  $B test A --as A3 >/dev/null 2>&1
+  OUT=$($B pass A --close --as A3 2>&1)
+  ok "pass merges the module into the board's main copy" "$OUT" "MERGED module A into the board's main copy"
+  ok "... the task is done" "$($B show TA1 --as owner 2>&1)" "merged into the board's main copy"
+  no "... no manual push steps" "$OUT" "Push now"
+  no "the news does not say the merge waits for the owner" "$($B status --as A1 2>&1)" "waits for the owner"
+  $B check add TB1 "module A's merged file" --cmd "cat lib/new.py" --as owner >/dev/null
+  $B check approve TB1 1 --as owner >/dev/null
+  ok "the next module's checks see what was merged" "$($B submit TB1 --how x --result y --as A2 2>&1)" "1 of 1 passed (run by the board)"
+  ok "every board command says git is not set up" "$(BOARD_GIT_NOTICE=1 $B status --as A1 2>&1)" "^Git is not set up: board git setup --owner"
+  ok "... for the owner too" "$(BOARD_GIT_NOTICE=1 $B status --as owner 2>&1)" "^Git is not set up: board git setup --owner"
+  no "... once" "$(BOARD_GIT_NOTICE=1 $B status --as owner 2>&1 | grep -c 'Git is not set up')" "^[2-9]"
+  no "... but not on the MCP server's own calls" "$(BOARD_GIT_NOTICE=1 $B review-status --as A1 2>&1)" "Git is not set up"
+  bfresh
+  no "with git set up there is no such line" "$(BOARD_GIT_NOTICE=1 $B status --as A1 2>&1)" "Git is not set up"
+fi
 echo "$FAILS failed"
 [ $FAILS = 0 ]

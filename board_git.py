@@ -164,8 +164,63 @@ def close_as(con, me, ids, result):
         v3.chain(con, me)
 
 
+_READY = []
+
+
+def pushes():
+    """Git is set up, so a pass commits and pushes. False: the board merges into its own main copy instead."""
+    if not enabled():
+        return False
+    if not _READY:
+        _READY.append(bool(call("ready")["ready"]))
+    return _READY[0]
+
+
+_MAIN = []
+
+
+def ensure_main(con):
+    """Without git: make the board's main copy once, from the shared folder minus every file of work not done yet."""
+    if _MAIN or not enabled() or pushes():
+        return
+    out = set()
+    for t in core.all_tasks(con).values():
+        if t["status"] != "done":
+            out.update(core.jl(t["files"]) + core.jl(t["changed"]))
+    call("main-init", exclude=sorted(out))
+    _MAIN.append(True)
+
+
+def notice(argv_cmd):
+    """The line every board command starts with while git is not set up (not the MCP server's own calls)."""
+    if argv_cmd in ("prompt", "review-status", "git"):
+        return None
+    if os.environ.get("BOARD_HARDENED") != "1" and os.environ.get("BOARD_GIT_NOTICE") != "1":
+        return None
+    try:
+        if pushes():
+            return None
+    except core.Refuse:
+        return None
+    return "Git is not set up: board git setup --owner (until then the board merges reviewed work into its own main copy; nothing reaches GitHub)"
+
+
+def merge_local(con, me, ids, mod, close=None):
+    """Without git: the held bytes go into the board's main copy; then the tasks are finished."""
+    key = key_for(ids, mod)
+    ensure_held(con, key, ids)
+    res = call("merge-local", key=key)
+    (close or (lambda r: close_as(con, me, ids, r)))("merged into the board's main copy (%s)" % res["hash"])
+    print("MERGED %s into the board's main copy (git is not set up: nothing is pushed)." % label(ids, mod))
+    record(con, key, mod, ids, "merged", hash_=res.get("hash", ""))
+    call("drop", key=key)
+    return True
+
+
 def ship(con, me, ids, mod, approved=False, close=None):
     """Gate, commit and push the held bytes; finish the tasks only after the push. -> True when finished."""
+    if not pushes():
+        return merge_local(con, me, ids, mod, close)
     key = key_for(ids, mod)
     man = ensure_held(con, key, ids)
     files = sorted(man["files"])
@@ -273,6 +328,8 @@ def footer(con):
               ("board push retry %s --owner" % r["key"])
         out += ["Push waits (%s): %s" % (r["key"], r["reason"]),
                 "  %s   or   board push reject %s --owner --reason \"...\"" % (cmd, r["key"])]
+    if not pushes():  # no git: nothing is pushed, so nothing is "not pushed"
+        return out
     try:
         loose = call("outside")["files"]
     except core.Refuse:
@@ -298,6 +355,9 @@ def register(sub, cmd):
         state = ev["kind"][5:]
         if state == "pushed":
             return "the board pushed %s (%s)" % (d.get("key"), d.get("hash"))
+        if state == "merged":
+            return "the board merged %s into its main copy (%s); git is not set up, so nothing was pushed" % (
+                d.get("key"), d.get("hash"))
         if state == "empty":
             return "%s had nothing to push (its files equal main)" % d.get("key")
         return "the push of %s waits for the owner: %s" % (d.get("key"), d.get("reason"))

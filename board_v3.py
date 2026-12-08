@@ -567,6 +567,9 @@ def next_step(con, me, show_none=True, best=True):
             hint = alone_hint(con, me)
             if hint:
                 print(hint)
+        elif show_none and project.owner_pending(con):  # more work is coming: stopping now loses the agent
+            print("NOTHING LEFT FOR YOU right now; %s. Wait for it without polling: board wait"
+                  % project.owner_pending(con))
         elif show_none:
             print("NOTHING LEFT FOR YOU. Tell the owner one line only (for example: 'T1 done, nothing else is free') and stop.")
         return
@@ -871,9 +874,15 @@ def cmd_brief(con, a, me):
             raise core.Refuse("you have no task: board brief T3")
     out = ['BRIEF %s "%s"%s' % (t["id"], t["title"], ("  module %s" % t["module"]) if t["module"] else "")]
     if t["status"] != "done":
-        est = plan.estimate(con, t)
-        hard = est >= plan.SPLIT_MIN
-        out.append("effort: about %d s (%s)" % (round(est), "hard" if hard else "medium" if est >= 60 else "easy"))
+        est, tp = plan.estimate(con, t), plan.three_point(con, t)
+        if tp:  # enough of this board's own tasks: the median, and split on the 9-in-10 time
+            est = tp[0]
+            hard = tp[2] >= plan.SPLIT_MIN
+            out.append("effort: about %d s, 9 in 10 within %d s (%s)" % (
+                round(est), round(tp[2]), "hard" if hard else "medium" if est >= 60 else "easy"))
+        else:
+            hard = est >= plan.SPLIT_MIN
+            out.append("effort: about %d s (%s)" % (round(est), "hard" if hard else "medium" if est >= 60 else "easy"))
         offer = split_offer(con, t, me, est) if hard else None
         if offer:
             out.append(offer)
@@ -1066,6 +1075,7 @@ def run_checks(con, tid, me, timeout=0, source=None, files=None):
         return 0, 0, []
     run_id = None
     if gitmod.enabled():
+        gitmod.ensure_main(con)  # no git: the board's main copy stands in for main
         run_id = gitmod.call("prepare-test", files=check_files(con, tid) if files is None else files,
                              source=source or "shared")["run"]
     try:
@@ -1227,7 +1237,8 @@ def wrap_fail(orig, modules=True):
 
 # ============================ cheaper flow: fewer turns per task, review once per module (2026-11-24)
 
-DIFF_CAP = int(os.environ.get("BOARD_REVIEW_DIFF_CHARS", "8000"))
+DIFF_CAP = int(os.environ.get("BOARD_REVIEW_DIFF_CHARS", "30000"))  # 8000 until bench run 1: full code, capped
+FULL_LINES = int(os.environ.get("BOARD_REVIEW_FULL_LINES", "150"))  # a new file up to this many lines is shown whole
 WAIT_SECONDS = float(os.environ.get("BOARD_WAIT_SECONDS", "540"))
 
 
@@ -1556,11 +1567,16 @@ def review_sheet(con, me, ids, mod):
             print("  " + line)
         manual = [str(r["n"]) for r in rows if r["approved"] and not r["cmd"]]
         attest += ["%s:%s" % (tid, m) for m in manual] if mod else manual
+    if not gitmod.enabled():  # bench run 1: nothing said the checks ran on the shared folder, not on main + the files
+        print("  No merge test: git is not set up, so the checks ran on the shared folder, not on main plus these "
+              "files (the owner: board git setup --owner).")
     print("  Changes:")
     entries = [(tid, r) for tid in ids for r in con.execute(
         "SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,))]
-    outlines = [outline(r["path"], added_text(r["diff"] or "")) if r["kind"] == "added" and r["diff"] else None
-                for _, r in entries]
+    # A new file up to FULL_LINES lines is shown whole (bench run 1: outlines let reviews pass without reading code);
+    # only longer new files get the outline.
+    outlines = [outline(r["path"], added_text(r["diff"] or "")) if r["kind"] == "added" and r["diff"]
+                and added_text(r["diff"]).count("\n") + 1 > FULL_LINES else None for _, r in entries]
     shares = diff_shares([len(r["diff"] or "") if r["kind"] in ("added", "modified", "deleted") and not o else 0
                           for (_, r), o in zip(entries, outlines)], DIFF_CAP)
     cut = False
@@ -1581,9 +1597,8 @@ def review_sheet(con, me, ids, mod):
             cut = True
             print("  ... %d more lines: board diff %s %s" % (text[len(shown):].strip("\n").count("\n") + 1, tid, r["path"]))
     if cut:
-        print("  (new files are shown as outlines and long diffs are shortened. The checks above ran on the full "
-              "code: judge from them, these outlines and diffs; to see more of a file, board diff ID PATH; do not "
-              "print whole files.)")
+        print("  (new files over %d lines are shown as outlines and long diffs are shortened. The checks above ran on "
+              "the full code; read the rest before you pass: board diff ID PATH; do not print whole files.)" % FULL_LINES)
     what = mod or ids[0]
     print("Then: board pass %s --close%s --wait   or   board fail %s%s --reason \"what is wrong\" --wait" % (
         what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
@@ -1687,6 +1702,7 @@ def cmd_review_shell(con, a, me):
         hold_ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("testing", "passed")] \
             if mod else ids
         man = gitmod.ensure_held(con, name, hold_ids)["files"]
+        gitmod.ensure_main(con)
         run_id = gitmod.call("prepare-test", files=sorted(man), source="held:" + name)["run"]
     try:
         if os.environ.get("BOARD_RUNNER"):
@@ -1878,6 +1894,8 @@ def cmd_wait(con, a, me):
         raise core.Refuse("board wait is for agents: board wait --as A1")
     if project.phase(con) == "planning" and not project.wait_planning(con, a, me):
         return
+    if not core.active_task(core.all_tasks(con), me) and project.request_for(con, me):
+        return  # the gate printed the owner's request: plan it now instead of waiting
     plan.auto_balance(con)
     if not core.active_task(core.all_tasks(con), me) and not offers(con, me)[0]:
         hint = alone_hint(con, me)
@@ -1894,6 +1912,10 @@ def cmd_wait(con, a, me):
         tasks = core.all_tasks(con)
         if core.active_task(tasks, me):
             break
+        req = project.request_for(con, me)
+        if req:
+            print(project.request_banner(req))
+            return
         items, _, _ = offers(con, me)
         if items or not any(t["status"] not in ("done", "proposed") for t in tasks.values()):
             break

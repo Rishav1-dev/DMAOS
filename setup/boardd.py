@@ -224,8 +224,8 @@ def handle_board(conn, uid):
            "BOARD_HARDENED": "1", "BOARD_PEER_USER": user, "BOARD_PRESENTED_ID": presented,
            "BOARD_RUNNER": os.path.join(C["RUNNER_DIR"], "runner.sock")}
     env.update(git_safe_env(a))
-    if git_ready(a):
-        env["BOARD_GIT"] = os.path.join(C["RUNNER_DIR"], "git.sock")
+    # always (2026-12-08): without git set up the board tests on and merges into its own main copy (gitops.main_dir)
+    env["BOARD_GIT"] = os.path.join(C["RUNNER_DIR"], "git.sock")
     if a.get("SWITCH_NOTICE") and os.path.isfile(a["SWITCH_NOTICE"]):
         env["BOARD_SWITCH_NOTICE"] = a["SWITCH_NOTICE"]
     if a.get("PROJECT_NAME"):
@@ -357,7 +357,7 @@ def handle_runner(conn, uid):
                 return
             # with git set up the copy comes only from the test copy of the held bytes, never the shared folder
             cwd = gitops.review_dir(git_conf(a), review, str(req.get("run") or "") or None,
-                                    None if git_ready(a) else a["PROJECT"])
+                                    None if (git_ready(a) or req.get("run")) else a["PROJECT"])
         argv = req["argv"]
         timeout = clamp_timeout(req.get("timeout"))
         if not argv:

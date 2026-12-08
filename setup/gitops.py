@@ -239,7 +239,8 @@ def expand(c, paths):
     """Project-relative files: a folder becomes every file under it (in the shared folder and on main)."""
     out = set()
     proj = c["PROJECT"]
-    t = tip(c)
+    t = tip(c) if is_ready(c) else ""
+    main = None if is_ready(c) else main_dir(c)  # no git: main's files are the board's main copy
     for raw in paths:
         if not raw or not raw.strip():
             continue
@@ -257,6 +258,10 @@ def expand(c, paths):
             if t:
                 p = git(c, "ls-tree", "-r", "--name-only", t, "--", r, check=False)
                 out.update(x for x in p.stdout.decode().split("\n") if x)
+            mfull = os.path.join(main, r) if main else ""
+            if mfull and os.path.isdir(mfull) and not os.path.islink(mfull):
+                for root, dirs, files in os.walk(mfull, followlinks=False):
+                    out.update(os.path.relpath(os.path.join(root, n), main).replace(os.sep, "/") for n in files)
         else:
             out.add(r)
     return sorted(out)
@@ -292,7 +297,91 @@ def held_bytes(c, key, rel):
         return f.read()
 
 
+def is_ready(c):
+    """Git is set up (the owner ran board git setup). Without it the board keeps its own main copy (below)."""
+    return os.path.isfile(os.path.join(c["GIT_CONF_DIR"], "settings"))
+
+
+# ------------------------------------------------------------------ the board's main copy, when git is not set up
+# (2026-12-08, bench run 1) Without git the checks ran on the shared folder, where other agents' unreviewed work
+# lives. Now the board keeps "main" itself: a root-only folder with the project as it was when work started, plus
+# every reviewed and passed change. Test copies are built from it exactly as from git's main; a pass merges into it.
+
+MAIN_SKIP = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+MAIN_FILE_MAX = 5 * 1024 * 1024
+
+
+def main_dir(c):
+    return c.get("MAIN_DIR") or os.path.join(os.path.dirname(c["HELD_DIR"].rstrip("/")), "main")
+
+
+def main_init(c, exclude=()):
+    """Make the main copy once: the shared folder's files, minus `exclude` (files and folders of work not done yet:
+    the board names them). Links, secrets and odd files are never copied. -> {"state": "exists"|"made", "files"}"""
+    top = main_dir(c)
+    if os.path.isdir(top):
+        return {"state": "exists"}
+    skip = {clean(x).rstrip("/") for x in exclude if x}
+    tmp = top + ".new-%s" % secrets.token_hex(4)
+    os.makedirs(tmp, 0o700)
+    n = 0
+    try:
+        for root, dirs, files in os.walk(c["PROJECT"], followlinks=False):
+            rel_root = os.path.relpath(root, c["PROJECT"]).replace(os.sep, "/")
+            rel_root = "" if rel_root == "." else rel_root
+            dirs[:] = [d for d in dirs if d not in MAIN_SKIP and not os.path.islink(os.path.join(root, d))
+                       and (rel_root + "/" + d).lstrip("/") not in skip]
+            for name in files:
+                rel = (rel_root + "/" + name).lstrip("/")
+                if rel in skip or any(rel.startswith(s + "/") for s in skip):
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    if os.path.islink(path) or os.path.getsize(path) > MAIN_FILE_MAX:
+                        continue
+                    data = safe_read(c, rel)
+                except (GitopsError, OSError, ValueError):
+                    continue
+                if data is not None:
+                    write_into(tmp, rel, data, 0o600)
+                    n += 1
+        os.rename(tmp, top)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return {"state": "made", "files": n}
+
+
+def merge_local(c, key):
+    """A passed review without git: the held bytes (absent = deleted) go into the main copy. -> state "merged"."""
+    man = manifest(c, key)
+    top = main_dir(c)
+    if not os.path.isdir(top):
+        main_init(c)
+    for f, h in sorted(man["files"].items()):
+        write_into(top, f, held_bytes(c, key, f) if h else None, 0o600)
+    return {"state": "merged", "hash": sha(json.dumps(man["files"], sort_keys=True).encode())[:7]}
+
+
+def copy_main_into(c, dest):
+    top = main_dir(c)
+    if not os.path.isdir(top):
+        main_init(c)
+    for root, dirs, files in os.walk(top, followlinks=False):
+        rel_root = os.path.relpath(root, top).replace(os.sep, "/")
+        for name in files:
+            rel = name if rel_root == "." else rel_root + "/" + name
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                continue
+            with open(path, "rb") as f:
+                write_into(dest, rel, f.read())
+
+
 def extract_main(c, dest):
+    if not is_ready(c):
+        copy_main_into(c, dest)
+        return
     t = tip(c)
     if not t:
         return
@@ -402,7 +491,7 @@ def hold(c, key, files):
     shutil.rmtree(top, ignore_errors=True)
     os.makedirs(os.path.join(top, "files"), 0o700)
     os.chmod(top, 0o700)
-    man = {"base": tip(c), "files": {}}
+    man = {"base": tip(c) if is_ready(c) else "", "files": {}}
     try:
         for f in files:
             r = clean(f)
@@ -653,6 +742,12 @@ def dispatch(c, req):
         return {}
     if op == "commit-push":
         return commit_push(c, key, str(req.get("message") or ""))
+    if op == "merge-local":
+        return merge_local(c, key)
+    if op == "main-init":
+        return main_init(c, [str(x) for x in (req.get("exclude") or [])])
+    if op == "ready":
+        return {"ready": is_ready(c)}
     if op == "sync":
         return {"result": sync_shared(c, str(req.get("commit") or ""))}
     if op == "outside":

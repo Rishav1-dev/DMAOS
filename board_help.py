@@ -17,6 +17,11 @@ def wrong_command(prog, message):
     m = re.match(r"argument (\S+): invalid choice: '?([^'\s,]*)", message)
     if m:
         line = "%s: invalid %s: %s" % (prog, "command" if m.group(1) == "cmd" else "choice", m.group(2))
+        import difflib
+        choices = re.findall(r"'([^']+)'", message.split("choose from", 1)[1]) if "choose from" in message else []
+        near = difflib.get_close_matches(m.group(2), choices, n=1, cutoff=0.6)
+        if near:
+            line += "\ndid you mean: %s %s?" % (prog, near[0])
     else:
         line = "%s: error: %s" % (prog, message)
     return line + "\n" + HINT + "\n"
@@ -52,6 +57,9 @@ OWNER_HELP = [
     ("board project add NAME --owner", "a new project: its repository and token (asked once), its own folder and board"),
     ("board project switch NAME --owner", "pause the active project (its clock stops) and continue NAME where it was"),
     ("board plan show|approve|reject|release --owner", "the plan waiting for you (reject needs --reason)"),
+    ("board plan request \"TEXT\" --owner", "ask for a feature mid-project: an agent plans it as an addition for you"),
+    ("board plan requests", "your requests: open (who has it) or done (which plan)"),
+    ("board plan spec \"TEXT\" --owner", "the project spec the planner plans from (or --file PATH); agents read it with board plan spec"),
     ("board approve ID --owner", "approve a task an agent proposed"),
     ("board remove ID --owner", "remove a task nobody started"),
     ("board check approve|remove TASK N --owner", "approve or drop a drafted check"),
