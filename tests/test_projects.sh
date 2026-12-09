@@ -248,6 +248,7 @@ EOC
     ok "the active file follows" "$(cat $T/etc/active)" "^scrap$"
     ok "the old folder is read-only for the group" "$(stat -c %A $T/ws/myapp)" "^dr.xr-"
     ok "the new folder is writable for the group" "$(stat -c %A $T/ws/scrap)" "^drwxrw"
+    ok "the new folder is closed to other users (sandbox runs checks)" "$(stat -c %A $T/ws/scrap)" "^drwxrw[sS-]---$"
     ok "the notice names A1's held task" "$(cat $T/lib/switch-notice.json)" '"A1": \["T1"\]'
     ok "the old board is paused" "$(SQL $T/lib/board.db "select count(*) from settings where key='paused_at'")" "(1,)"
     no "no switch mark is left behind (checked)" "$(ls $T/run)" "switching"

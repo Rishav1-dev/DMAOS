@@ -155,7 +155,8 @@ no "blocked work is not offered" "$out" "start T8 "
 no "proposed work is not offered" "$out" "start T9 "
 $B claim T1 --as A1 >/dev/null
 out=$($B submit T1 --how "x" --result "y" --as A1)
-ok "after submit the board takes the rest of the module itself" "$out" "CONTINUE: you have T3, T4, T5, T6, T7, T8 of module M1"
+ok "after submit the board takes the rest of the module itself" "$out" "CONTINUE: you have T3, T4, T5, T6, T7 of module M1"
+no "... but not the task that needs T1 while T1 is only submitted (2026-12-09)" "$out" "T7, T8"
 
 echo "== step 5: one option is auto-taken, tests first, a failed module goes back to its author"
 fresh
@@ -228,11 +229,11 @@ $B module add M2 --paths lib/m2/ --as owner >/dev/null
 $B module assign A1 M1 --as owner >/dev/null
 $B module assign A2 M2 --as owner >/dev/null
 $B add "M1 part one" --module M1 --files lib/m1/f1.py --as owner >/dev/null
-$B add "M1 part two" --module M1 --needs T1 --files lib/m1/f2.py --as owner >/dev/null
+$B add "M1 part two" --module M1 --files lib/m1/f2.py --as owner >/dev/null
 $B add "M2 only part" --module M2 --files lib/m2/g1.py --as owner >/dev/null
 $B claim T1 --as A1 >/dev/null; printf 'x = 1\n' > $T/proj/lib/m1/f1.py
 out=$($B submit T1 --how "python3 lib/m1/f1.py" --result "f1" --as A1)
-ok "inside a module a submitted task counts for the next one" "$out" "CONTINUE: you are on T2"
+ok "the author goes on to the next task of its module" "$out" "CONTINUE: you are on T2"
 ok "the other agent takes its own module's work" "$($B status --as A2)" "CONTINUE: you are on T3"
 ok "a module is not reviewed while one of its tasks is open" "$($B test M1 --as A3)" "not ready for review yet: still open T2"
 printf 'y = 2\n' > $T/proj/lib/m1/f2.py
@@ -433,7 +434,8 @@ $B wait --timeout 3 --as A1 >/dev/null
 $B wait --timeout 3 --as A2 >/dev/null
 $B add "Job 6" --files lib/r6.py --needs T2 --brief "$(printf 'x%.0s' $(seq 1 4000))" --as owner >/dev/null
 out=$($B submit W-A1 --how "x" --result "y" --as A1)
-ok "the task that needed it follows at once" "$out" "Claimed .*T5.* of module W-A1"
+no "the task that needs it waits until it is merged, not just submitted (2026-12-09)" "$out" "Claimed .*T5"
+ok "... it waits" "$($B status --full --as owner)" "T5.*WAITING"
 no "work that needs another agent's task is not dealt to someone else" "$($B estimate T6)" "W-A1"
 out=$($B submit W-A2 --how "x" --result "y" --as A2)
 ok "it goes to the agent whose task it needs" "$($B estimate T6)" "T6   W-A2"
@@ -903,7 +905,101 @@ a=$(med TA1); b=$(med TB1); n=$(med T13)
 ok "four slow tasks in module A raise A's estimate well above the rest ($a s vs $n s)" "$(python3 -c "print('yes' if $a > 1.4 * $n else 'no')")" "^yes$"
 ok "one task 4x faster than usual in module B moves B's estimate by less than a third ($b s vs $n s)" "$(python3 -c "print('yes' if $b > 0.67 * $n else 'no')")" "^yes$"
 
+
+echo "== a forgotten dependency is spotted at submit (2026-12-09)"
+fresh
+$B add "Combat" --files lib/combat.py --as owner >/dev/null
+$B add "Game" --files lib/game.py --as owner >/dev/null
+$B add "Menu" --files lib/menu.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null; $B claim T2 --as A2 >/dev/null; $B claim T3 --as A3 >/dev/null
+sleep 1
+printf 'from lib import combat\n' > $T/proj/lib/game.py
+out=$($B submit T2 --result "game" --as A2)
+ok "an import of an unfinished task's file is refused" "$out" "lib/game.py imports combat, which T1 makes"
+ok "... it says nothing was submitted and what to do" "$out" "Nothing was submitted.*board wait"
+ok "... the task stays with its agent" "$($B status --as A2)" "T2"
+printf 'from . import combat\n' > $T/proj/lib/game.py
+ok "a relative import is spotted too" "$($B submit T2 --result "game" --as A2)" "imports combat, which T1 makes"
+printf 'import os\nimport json\n' > $T/proj/lib/menu.py
+no "imports of no task's file are fine" "$($B submit T3 --result "menu" --as A3)" "which T[0-9]* makes"
+printf 'from lib import game\n' > $T/proj/lib/combat.py
+printf 'from lib import combat\n' > $T/proj/lib/game.py
+ok "two tasks that import each other: the owner is told to join them" "$($B submit T2 --result "game" --as A2)" "import each other"
+printf 'def hit():\n    return 1\n' > $T/proj/lib/combat.py
+$B submit T1 --result "combat" --as A1 >/dev/null
+$B done T1 --force --as owner >/dev/null
+no "once the file's task is done the import is fine" "$($B submit T2 --result "game" --as A2)" "which T1 makes"
+$B add "Combat rework" --files lib/combat.py --as owner >/dev/null
+$B add "Shop" --files lib/shop.py --as owner >/dev/null
+$B claim T4 --as A1 >/dev/null; $B claim T5 --as A3 >/dev/null
+sleep 1; printf 'from lib import combat\n' > $T/proj/lib/shop.py
+no "a file a done task already made is in main: a rework of it does not block importers" "$($B submit T5 --result "shop" --as A3)" "which T4 makes"
 echo
+
+echo "== needs mean merged: a task waits until what it needs is done, in its own module too (2026-12-09)"
+fresh; export BOARD_AUTO_NEXT=0
+mkdir -p $T/proj/lib/m $T/proj/lib/c
+$B module add M --paths lib/m/ --as owner >/dev/null
+$B module add C --paths lib/c/ --as owner >/dev/null
+$B add "Items" --module M --files lib/m/items.py --as owner >/dev/null
+$B add "Player" --module M --needs TM1 --files lib/m/player.py --as owner >/dev/null
+$B add "Map" --module M --files lib/m/map.py --as owner >/dev/null
+$B add "Loot" --module M --files lib/m/loot.py --as owner >/dev/null
+$B add "Shop" --module M --files lib/m/shop.py --as owner >/dev/null
+$B claim TM1 --as A1 >/dev/null; printf 'ITEMS = 1\n' > $T/proj/lib/m/items.py
+$B submit TM1 --result "items" --as A1 >/dev/null
+ok "a need still in review is not met, even inside its module" "$($B status --full --as owner)" "TM2.*WAITING"
+ok "... so the task cannot be claimed yet" "$($B claim TM2 --as A2)" "REFUSED"
+$B claim TM3 --as A2 >/dev/null; sleep 1; printf 'from lib.m import items\n' > $T/proj/lib/m/map.py
+ok "importing a same-module file still in review is refused at submit" "$($B submit TM3 --result "map" --as A2)" "lib/m/map.py imports items, which TM1 makes (in review"
+$B release TM3 --as A2 >/dev/null
+$B claim TM4 --as A3 >/dev/null; sleep 1; printf 'from lib.m import shop\n' > $T/proj/lib/m/loot.py
+out=$($B submit TM4 --result "loot" --as A3)
+ok "a needed file nobody is making: the agent is told to take that task first" "$out" "nobody has taken TM5.*board release TM4.*board claim TM5"
+$B release TM4 --as A3 >/dev/null
+$B add "Part a" --module C --files lib/c/a.py --as owner >/dev/null
+$B add "Part b" --module C --files lib/c/b.py --as owner >/dev/null
+$B add "Part c" --module C --files lib/c/c.py --as owner >/dev/null
+$B claim TC1 --as A1 >/dev/null; $B claim TC2 --as A2 >/dev/null; $B claim TC3 --as A3 >/dev/null; sleep 1
+printf 'from lib.c import b\n' > $T/proj/lib/c/a.py
+printf 'from lib.c import c\n' > $T/proj/lib/c/b.py
+printf 'from lib.c import a\n' > $T/proj/lib/c/c.py
+out=$($B submit TC1 --result "a" --as A1)
+ok "three tasks importing one another in a circle are spotted" "$out" "in a circle"
+ok "... and the owner is told to join all three" "$out" "join TC1, TC2 and TC3 into one task"
+$B release TC1 --as A1 >/dev/null
+$B done TM1 --force --as owner >/dev/null
+ok "once the need is done (merged) the task can be claimed" "$($B claim TM2 --as A1)" "Claimed TM2"
+unset BOARD_AUTO_NEXT
+
+echo "== a wrong check: the agent disputes it, the owner decides; a stuck task is shown to the owner (2026-12-09)"
+fresh; export BOARD_AUTO_NEXT=0
+$B add "Levels" --files lib/lv.py --as owner >/dev/null
+$B check add T1 "two levels" --cmd "false" --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null; printf 'x = 1\n' > $T/proj/lib/lv.py
+for i in 1 2 3; do $B submit T1 --result r --as A1 >/dev/null 2>&1; done
+out=$($B submit T1 --result r --as A1 2>&1)
+ok "a failed submit says how to dispute a wrong check" "$out" "board check dispute T1 1"
+ok "a check failing again and again shows the owner a stuck task" "$($B status --as owner)" "STUCK: T1 check 1 failed 4 times in a row (A1)"
+ok "a dispute needs a reason" "$($B check dispute T1 1 --as A1)" "REFUSED"
+ok "only the task's agent disputes its checks" "$($B check dispute T1 1 wrong --as A2)" "REFUSED"
+out=$($B check dispute T1 1 "gain_xp(45) gives 1 level by the spec" --as A1)
+ok "a dispute is recorded and the agent is told not to bend its code" "$out" "do not change your code to fit"
+st=$($B status --as owner)
+ok "the owner sees the dispute with its reason" "$st" "DISPUTED: T1 check 1 (A1): gain_xp(45) gives 1 level"
+ok "... and the commands to decide" "$st" "board check keep T1 1 --owner"
+ok "only the owner keeps a check" "$($B check keep T1 1 --as A1)" "owner-only"
+ok "keeping the check closes the dispute" "$($B check keep T1 1 --as owner)" "kept"
+no "... it leaves the owner's status" "$($B status --as owner)" "DISPUTED"
+$B check dispute T1 1 "still wrong" --as A1 >/dev/null
+$B check remove T1 1 --as owner >/dev/null
+st=$($B status --as owner)
+no "removing the check closes its dispute" "$st" "DISPUTED"
+no "... and its stuck line" "$st" "STUCK"
+$B check add T1 "fine" --cmd "true" --as owner >/dev/null
+$B submit T1 --result r --as A1 >/dev/null 2>&1
+ok "the review sheet says to fail code bent to fit a check" "$($B test T1 --as A2)" "fail code that only exists to pass a check"
+unset BOARD_AUTO_NEXT
 echo "FAILED CHECKS: $FAILS"
 rm -rf $T
 [ $FAILS -eq 0 ]

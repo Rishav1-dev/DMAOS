@@ -394,17 +394,24 @@ safe_tree() {  # dir name: the installer runs chgrp/chmod -R on the project and 
 
 project_perms() {
   safe_tree "$PROJECT" PROJECT; safe_tree "$BOARD_OUT" BOARD_OUT
-  say "Project folders: group dmaos, group-writable, new files keep the group (setgid dirs; no world-writable):"
+  say "Project folders: group dmaos, group-writable, new files keep the group (setgid dirs); closed to other users"
+  # (checks run as sandbox, which is not in dmaos: a check must not read or import unreviewed files from the project)
   for d in "$PROJECT" "$BOARD_OUT"; do
     case "$d" in "$PROJECT"/*) continue ;; esac   # already covered by the project
     run chgrp -R dmaos "$d"
-    run chmod -R g+rwX,o-w "$d"
+    run chmod -R g+rwX,o-rwx "$d"
     if [ $YES = 1 ]; then setgid_dirs "$d"; else plan "chmod g+s on every folder in $d"; fi
   done
   if [ $YES = 1 ] && [ "$(stat -c %G "$PROJECT")" != dmaos ]; then
     warn "the group did not stick on $PROJECT: it is probably a Windows bind mount, which ignores Linux owners."
     warn "Recreate the container with the project in a Docker volume first."
   fi
+}
+
+close_project() {  # existing installs: checks run as sandbox (not in dmaos); it must not enter the project folder
+  safe_tree "$PROJECT" PROJECT
+  # as group dmaos: root alone drops setgid. A failure only warns: start runs at boot and must not stop here
+  run setpriv --regid dmaos --clear-groups -- chmod o-rwx "$PROJECT" || warn "could not close $PROJECT to other users (board check-walls shows it)"
 }
 
 install_client() {
@@ -641,6 +648,7 @@ verify() {
   try_as sandbox  no  "cannot read the database"      cat "$DBDIR/board.db"
   try_as sandbox  no  "cannot read the board code"    cat "$CODE/board.py"
   try_as sandbox  no  "cannot write the project"      test -w "$PROJECT"
+  try_as sandbox  no  "cannot read the project"       ls "$PROJECT"
   for a in $AGENTS; do
     try_as "$a" no "cannot read the git token"        cat "$GITCONF/token"
     try_as "$a" no "cannot list the board copy"       ls "$GITDIR"
@@ -694,7 +702,7 @@ case "$CMD" in
       rm -f "$tmpcfg"
       git -C "$PROJECT" remote set-url origin "$url"
       chgrp -R dmaos "$PROJECT"
-      chmod -R g+rwX,o-w "$PROJECT"
+      chmod -R g+rwX,o-rwx "$PROJECT"
       setgid_dirs "$PROJECT"
       say "  $PROJECT is a clone of $url"
     fi
@@ -703,7 +711,7 @@ case "$CMD" in
     need_root
     [ -f "$CONFDIR/board.env" ] && [ -d "$CODE" ] || die "not installed: run setup.sh install first"
     # SRC is the installed copy when run from $CODE/setup; users and dirs may be gone after a restart
-    users; run_dirs; start_service
+    users; run_dirs; close_project; start_service
     ;;
   stop)
     need_root; stop_service ;;
@@ -712,7 +720,7 @@ case "$CMD" in
     [ -f "$CONFDIR/board.env" ] && [ -d "$CODE" ] || die "not installed: run setup.sh install first"
     stop_service
     i=0; while [ $YES = 1 ] && running && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
-    users; run_dirs   # like start: wall changes in a new setup.sh (users, homes, folders) apply on every restart
+    users; run_dirs; close_project   # like start: wall changes in a new setup.sh (users, homes, folders) apply on every restart
     start_service
     ;;
   status)

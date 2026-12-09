@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS check_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task
 CREATE TABLE IF NOT EXISTS review_copies(name TEXT PRIMARY KEY, ids TEXT, reviewer TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, file TEXT, line INTEGER,
     excerpt TEXT, by_agent TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS disputes(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, by_agent TEXT,
+    reason TEXT, ts REAL, closed REAL);
 """)
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
     plan.migrate(con)
@@ -630,7 +632,7 @@ def wrap_status(orig):
         orig(con, a, me)
         next_step(con, me, best=False)
         if me == "owner":
-            for line in project.owner_footer(con) + gitmod.footer(con):
+            for line in check_alerts(con) + project.owner_footer(con) + gitmod.footer(con):
                 print(line)
     return run
 
@@ -967,9 +969,91 @@ def tail_excerpt(text, cap=300):
     return " | ".join(lines[-3:])[-cap:]
 
 
+STUCK_FAILS = int(os.environ.get("BOARD_STUCK_FAILS", "4"))
+
+
+def first_failed(con, tid):
+    """The number of the check that failed in the task's latest run, or None."""
+    r = con.execute("SELECT n FROM check_runs WHERE task=? AND rc != 0 ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    return r["n"] if r else None
+
+
+def open_disputes(con):
+    return con.execute("SELECT d.* FROM disputes d JOIN checks c ON c.task = d.task AND c.n = d.n "
+                       "WHERE d.closed IS NULL ORDER BY d.id").fetchall()
+
+
+def check_alerts(con):
+    """For the owner (2026-12-09, bench run 4): checks an agent disputes, and tasks stuck on one check that keeps
+    failing (an agent that will not bend its code to a wrong check, and says nothing, stops here)."""
+    out, disputed = [], set()
+    for d in open_disputes(con):
+        disputed.add((d["task"], d["n"]))
+        out += ["DISPUTED: %s check %d (%s): %s" % (d["task"], d["n"], d["by_agent"], trunc(d["reason"], 200)),
+                "  To fix the check: board check remove %s %d --as owner, then board check add %s \"...\" --cmd \"...\" "
+                "--as owner" % (d["task"], d["n"], d["task"]),
+                "  To keep it as it is: board check keep %s %d --as owner" % (d["task"], d["n"])]
+    for t in core.sorted_tasks(core.all_tasks(con)):
+        if t["status"] != "claimed":
+            continue
+        for c in con.execute("SELECT n FROM checks WHERE task=? AND approved=1 AND cmd != '' ORDER BY n", (t["id"],)):
+            if (t["id"], c["n"]) in disputed:
+                continue
+            runs = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts >= ? ORDER BY id DESC LIMIT 50",
+                               (t["id"], c["n"], t["claimed_at"] or 0)).fetchall()
+            fails = 0
+            for r in runs:
+                if r["rc"] == 0:
+                    break
+                fails += 1
+            if fails >= STUCK_FAILS:
+                out += ["STUCK: %s check %d failed %d times in a row (%s)" % (t["id"], c["n"], fails, t["owner"]),
+                        "  To look: board check list %s --as owner. If the check is wrong, replace it (board check "
+                        "remove, then board check add)" % t["id"]]
+    return out
+
+
+def dispute_check(con, a, me, tid):
+    tasks = core.all_tasks(con)
+    t = tasks[tid]
+    if not ((t["status"] == "claimed" and t["owner"] == me) or (t["status"] == "testing" and t["reviewer"] == me)):
+        raise core.Refuse("only the agent on %s (or its reviewer) disputes its checks" % tid)
+    if not a.rest or not a.rest[0].isdigit():
+        raise core.Refuse('usage: board check dispute %s N "why the check is wrong"' % tid)
+    n, reason = int(a.rest[0]), " ".join(a.rest[1:]).strip()
+    if not reason:
+        raise core.Refuse('say why check %d is wrong: board check dispute %s %d "why"' % (n, tid, n))
+    if not con.execute("SELECT 1 FROM checks WHERE task=? AND n=? AND approved=1", (tid, n)).fetchone():
+        raise core.Refuse("%s has no approved check %d (board check list %s)" % (tid, n, tid))
+    with core.tx(con):
+        con.execute("UPDATE disputes SET closed=? WHERE task=? AND n=? AND closed IS NULL", (time.time(), tid, n))
+        con.execute("INSERT INTO disputes(task,n,by_agent,reason,ts) VALUES(?,?,?,?,?)",
+                    (tid, n, me, reason[:400], time.time()))
+        core.add_event(con, me, "dispute", tid, n=n, reason=reason[:200])
+    print("DISPUTED %s check %d. The owner sees it at the top of their status and fixes or keeps the check. Keep your "
+          "code to the spec: do not change your code to fit a check you believe is wrong. You hear the decision on "
+          "your next board command." % (tid, n))
+
+
+def keep_check(con, a, me, tid):
+    require_owner(me, "keeping a disputed check")
+    nums = [int(x) for x in a.rest if x.isdigit()]
+    if not nums:
+        raise core.Refuse("usage: board check keep %s N --as owner" % tid)
+    with core.tx(con):
+        for n in nums:
+            con.execute("UPDATE disputes SET closed=? WHERE task=? AND n=? AND closed IS NULL", (time.time(), tid, n))
+            core.add_event(con, me, "dispute_kept", tid, n=n)
+    print("kept checks %s of %s as they are; the dispute is closed and the agent hears it" % (",".join(map(str, nums)), tid))
+
+
 def cmd_check(con, a, me):
     tid = core.norm_id(a.task)
     core.need_task(core.all_tasks(con), tid)
+    if a.action == "dispute":
+        return dispute_check(con, a, me, tid)
+    if a.action == "keep":
+        return keep_check(con, a, me, tid)
     if a.action == "list":
         rows = con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (tid,)).fetchall()
         if not rows:
@@ -1009,6 +1093,7 @@ def cmd_check(con, a, me):
                 if r and me != "owner" and (r["approved"] or r["drafted_by"] != me):
                     raise core.Refuse("only the owner removes an approved check or someone else's")
                 con.execute("DELETE FROM checks WHERE task=? AND n=?", (tid, n))
+                con.execute("UPDATE disputes SET closed=? WHERE task=? AND n=? AND closed IS NULL", (time.time(), tid, n))
         print("removed checks %s of %s" % (",".join(map(str, nums)), tid))
 
 
@@ -1018,7 +1103,13 @@ def cmd_verify(con, a, me):
     t = core.need_task(core.all_tasks(con), tid)
     if not (me == "owner" or (t["status"] in ("testing", "passed") and t["reviewer"] == me)):
         raise core.Refuse("only the tester of %s (or the owner) runs its checks" % tid)
-    failed, total, lines = run_checks(con, tid, me, a.timeout)
+    source = files = None
+    if gitmod.enabled() and t["status"] in ("testing", "passed"):  # rerun the review's own copy, never another one
+        key = gitmod.key_for([tid], t["module"])
+        man = gitmod.call("held", key=key)["manifest"]
+        if man is not None:
+            source, files = "held:%s" % key, sorted(man)
+    failed, total, lines = run_checks(con, tid, me, a.timeout, source=source, files=files)
     if not total:
         print("No approved automatic checks for %s." % tid)
         return
@@ -1058,11 +1149,10 @@ def sandbox_run(argv, timeout, run=None):
 
 
 def check_files(con, tid):
-    """R7: what goes into a task's test copy: its files and those of its module's tasks already submitted."""
+    """R7: what goes into a task's test copy: main plus its own files (and those of its split parts already
+    submitted). No other unmerged work: what a check sees is what is reviewed and merged with it (2026-12-09)."""
     tasks = core.all_tasks(con)
-    t = tasks[tid]
-    ids = [tid] + [x["id"] for x in core.sorted_tasks(tasks) if t["module"] and x["module"] == t["module"]
-                   and x["id"] != tid and x["status"] in ("review", "testing", "passed")]
+    ids = [tid] + [c for c in plan.children(con, tid) if c in tasks and tasks[c]["status"] in ("review", "testing", "passed")]
     return gitmod.files_for(con, ids)
 
 
@@ -1349,18 +1439,9 @@ def patch_flow():
                 out.append(t)
         return out
 
-    def unmet(t, tasks):
-        """Needs not done yet. Inside one module a submitted task already counts: the module is reviewed as one."""
-        out = []
-        for d in core.jl(t["needs"]):
-            x = tasks.get(d)
-            if not x or x["status"] == "done":
-                continue
-            if t["module"] and x["module"] == t["module"] and x["status"] in ("review", "testing", "passed"):
-                continue
-            out.append(d)
-        return out
-    core.waiting_reviews, core.unmet = waiting_reviews, unmet
+    core.waiting_reviews = waiting_reviews
+    # A need is met only once it is done (merged into main), inside a module too (2026-12-09). The old shortcut let a
+    # task build on a sibling still in review, and module rounds then merged it first (bench run 3: main broken).
 
 
 def attest_for(text, ids):
@@ -1600,6 +1681,8 @@ def review_sheet(con, me, ids, mod):
         print("  (new files over %d lines are shown as outlines and long diffs are shortened. The checks above ran on "
               "the full code; read the rest before you pass: board diff ID PATH; do not print whole files.)" % FULL_LINES)
     what = mod or ids[0]
+    print("  Judge the code against the spec, not only the checks: fail code that only exists to pass a check (a "
+          "special case the spec does not ask for). A wrong check is the owner's to fix (board check dispute).")
     print("Then: board pass %s --close%s --wait   or   board fail %s%s --reason \"what is wrong\" --wait" % (
         what, (" --attest " + ",".join(attest)) if attest else "", what, " --tasks T.." if mod else ""))
     if failed_any:
@@ -1870,6 +1953,7 @@ def wrap_submit(orig):
             return batch_submit(con, a, me, resolve_module(con, a.id))
         if t and t["status"] == "claimed" and t["owner"] == me and not (me == "owner" and getattr(a, "force", False)):
             prob = plan.independence_problem(con, t)
+            prob = prob or plan.dependency_problem(con, t)
             if prob:
                 raise core.Refuse(prob)
             if plan.children(con, tid) and not plan.parts_ready(con, tid):
@@ -1880,7 +1964,9 @@ def wrap_submit(orig):
                 for line in lines:
                     print(line)
                 plan.split_hint(con, me)
-                raise core.Refuse("%d of %d checks of %s failed. Fix it and submit again." % (failed, total, tid))
+                raise core.Refuse("%d of %d checks of %s failed. Fix it and submit again. If a check contradicts the "
+                                  "spec, do not bend your code to it: board check dispute %s %s \"why\""
+                                  % (failed, total, tid, tid, first_failed(con, tid) or "N"))
             if total:
                 print("checks: %d of %d passed (run by the board)" % (total, total))
         orig(con, a, me)
@@ -1994,6 +2080,7 @@ def batch_submit(con, a, me, mod):
         extra.auto_takeover(con, tasks[tid], me)
         extra.require_takeover(core.all_tasks(con)[tid], me)
         prob = plan.independence_problem(con, core.all_tasks(con)[tid])
+        prob = prob or plan.dependency_problem(con, core.all_tasks(con)[tid], batch=ids)
         if prob:
             raise core.Refuse(prob + "; nothing was submitted")
         if plan.children(con, tid) and not plan.parts_ready(con, tid):
@@ -2085,6 +2172,13 @@ def patch_events():
                 d.get("count"), d.get("os_user"), d.get("window_min"))
         if ev["kind"] == "alone_hint":
             return "%s was told it is the only agent here (the others are away)" % ev["actor"]
+        if ev["kind"] == "dispute":
+            d = json.loads(ev["detail"] or "{}")
+            return "%s DISPUTES %s check %s: %s (the owner decides: board status --as owner)" % (
+                ev["actor"], ev["task"], d.get("n"), d.get("reason"))
+        if ev["kind"] == "dispute_kept":
+            d = json.loads(ev["detail"] or "{}")
+            return "the owner KEPT %s check %s as it is: make your code pass it" % (ev["task"], d.get("n"))
         if ev["kind"] == "author_review":
             d = json.loads(ev["detail"] or "{}")
             return "%s reviews module %s including its own work (%s), because %s" % (
@@ -2172,8 +2266,9 @@ def register(sub, cmd):
     sp = cmd("setting", cmd_setting, "board settings (cross_module on|off)")
     sp.add_argument("key")
     sp.add_argument("value", nargs="?", default="")
-    sp = cmd("check", cmd_check, "acceptance checks of a task: add, approve, remove, list")
-    sp.add_argument("action", choices=["add", "approve", "remove", "list"])
+    sp = cmd("check", cmd_check, "acceptance checks of a task: add, approve, remove, list; dispute (the agent says a "
+                                 "check is wrong), keep (the owner keeps a disputed check)")
+    sp.add_argument("action", choices=["add", "approve", "remove", "list", "dispute", "keep"])
     sp.add_argument("task")
     sp.add_argument("rest", nargs="*")
     sp.add_argument("--cmd", dest="check_cmd", default="", help="command to run (only runs once the owner approves it)")

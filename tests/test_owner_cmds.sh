@@ -263,6 +263,11 @@ ok "dashboard-restart without --yes plans the restart" "$(SS dashboard-restart)"
 ok "the dashboard is started with the project's name" "$(sed -n '/^start_dashboard()/,/^}/p' $SRC/setup/setup.sh)" "BOARD_PROJECT_NAME="
 ok "check-walls: agents cannot read the token" "$(cat $SRC/setup/setup.sh)" "cannot read the git token"
 ok "check-walls: sandbox cannot write the project" "$(cat $SRC/setup/setup.sh)" 'try_as sandbox  no  "cannot write the project"'
+ok "check-walls: sandbox cannot read the project" "$(cat $SRC/setup/setup.sh)" 'try_as sandbox  no  "cannot read the project"'
+ok "install closes the project to other users (sandbox runs checks)" "$(sed -n '/^project_perms()/,/^}/p' $SRC/setup/setup.sh)" "chmod -R g+rwX,o-rwx"
+ok "start and restart close the project (existing installs; they load the saved project path)" "$(sed -n '/^  start)/,/^  uninstall)/p' $SRC/setup/setup.sh | grep -c "users; run_dirs; close_project")" "^2$"
+no "update never closes the project (its PROJECT is a guess from SRC: / on LIVE)" "$(sed -n '/^  update)/,/^    ;;/p' $SRC/setup/setup.sh)" "close_project"
+ok "... the top folder: other users cannot enter it, as group dmaos (root alone would drop setgid: no CAP_FSETID)" "$(sed -n '/^close_project()/,/^}/p' $SRC/setup/setup.sh)" 'run setpriv --regid dmaos --clear-groups -- chmod o-rwx "$PROJECT"'
 
 echo "== wrong-command hint"
 fresh

@@ -14,7 +14,7 @@ Started by the owner as root (setup.sh start). Standard library only. Two Unix s
   runner socket (root:boardsvc 0660; only boardsvc may use it)
       Runs one owner-approved check command as the `sandbox` user, with a clean environment and a timeout, so agent
       code never runs with the board's rights. With a run id (R7) it runs in a fresh copy of that test copy (main +
-      the module's files), otherwise in the project folder. The sandbox user never gets the project group.
+      the task's own files), otherwise in the project folder. The sandbox user never gets the project group.
 
   git socket (R7; root:boardsvc 0660; only boardsvc may use it)
       The board's file and git work (setup/gitops.py): test copies, held bytes, commit and push as gitsvc with the

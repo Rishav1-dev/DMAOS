@@ -315,7 +315,7 @@ def add_steps(c, name, np, cur, url, token, gname, gmail, gitops):
     subprocess.run(["git", "-C", np["PROJECT"], "remote", "set-url", "origin", url], check=True)
     pg = c.get("PROJECT_GROUP", "dmaos")
     subprocess.run(["chgrp", "-R", pg, np["PROJECT"]], check=True)
-    subprocess.run(["chmod", "-R", "g+rX,o-w", np["PROJECT"]], check=True)
+    subprocess.run(["chmod", "-R", "g+rX,o-rwx", np["PROJECT"]], check=True)  # sandbox (checks) must not read it
     subprocess.run(["find", np["PROJECT"], "-type", "d", "-exec", "chmod", "g+s", "{}", "+"], check=True)
     set_group_write(np["PROJECT"], False)  # frozen until switched to
     # its board: fresh tables, then the agents' identities (and the owner credential) copied from the active one

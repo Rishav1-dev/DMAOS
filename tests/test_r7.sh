@@ -437,6 +437,20 @@ if want flow; then
   ok "GitHub has the reviewed bytes, not the check's write" "$(git -C $T/remote.git show main:lib/new.py)" "^NEW = 2$"
 fi
 
+if want flow; then
+  echo "== flow: a test copy is main plus the task's own files; a module sibling still in review is not in it (2026-12-09)"
+  bfresh
+  $B module add A --paths lib --as owner >/dev/null
+  $B add "Items" --files lib/items.py --module A --as owner >/dev/null
+  $B add "Player" --files lib/player.py --module A --as owner >/dev/null
+  $B check add TA2 "items is there" --cmd "cat lib/items.py" --as owner >/dev/null
+  $B check approve TA2 1 --as owner >/dev/null
+  $B claim TA1 --as A1 >/dev/null; printf 'ITEMS = 1\n' > $T/proj/lib/items.py
+  $B submit TA1 --how x --result y --as A1 >/dev/null 2>&1
+  $B claim TA2 --as A2 >/dev/null; printf 'P = 1\n' > $T/proj/lib/player.py
+  ok "a module sibling still in review is not in the test copy" "$($B try TA2 --as A2 2>&1)" "check 1 FAIL"
+fi
+
 if want review; then
   echo "== review: the reviewer's shell runs in its own copy of the code under review, never in the project"
   bfresh

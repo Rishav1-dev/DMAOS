@@ -595,8 +595,8 @@ def _files(t):
 
 
 def _groups(con, ts):
-    """Pool tasks that share a file or need one another stay together (one agent, one module: a submitted task
-    already counts for the next one in its module); largest first."""
+    """Pool tasks that share a file or need one another stay together (one agent, one module, done in order: a need
+    is met once it is merged); largest first."""
     groups = []
     for t in ts:
         files = _files(t)
@@ -871,8 +871,10 @@ def _imports(path):
             for n in ast.walk(ast.parse(text)):
                 if isinstance(n, ast.Import):
                     names |= {x.name.split(".")[-1] for x in n.names}
-                elif isinstance(n, ast.ImportFrom) and n.module:
-                    names.add(n.module.split(".")[-1])
+                elif isinstance(n, ast.ImportFrom):
+                    if n.module:
+                        names.add(n.module.split(".")[-1])
+                    names |= {x.name for x in n.names}  # from pkg import mod, from . import mod
         except (SyntaxError, RecursionError, MemoryError, ValueError):  # agent-written file: never crash the check
             pass
     else:
@@ -895,6 +897,76 @@ def independence_problem(con, t):
         if hit:
             return "%s imports %s, which belongs to %s: parts of a split must stay independent" % (f, hit[0], others[hit[0]])
     return None
+
+
+def _stem(path):
+    """The name code imports a file by: combat.py -> combat, pkg/__init__.py -> pkg."""
+    base = os.path.splitext(os.path.basename(path))[0]
+    return os.path.basename(os.path.dirname(path)) if base == "__init__" else base
+
+
+def dependency_problem(con, t, batch=()):
+    """A dependency nobody wrote down: t imports a file that another, unfinished task makes. t's code would be tested
+    and merged without that file (the test copy holds main and t's own files only), so the board refuses at submit.
+    A file a done task already made is in main, so a rework of it (a request) blocks no importer.
+    Not counted: done tasks, the batch submitted with t, and split siblings (independence_problem). A task of t's own
+    module still in review counts too (2026-12-09): it is not in main until it passes."""
+    tasks = core.all_tasks(con)
+    root = t["split_of"] or t["id"]
+    skip = {t["id"], root} | set(children(con, root)) | set(batch)
+    mine = core.jl(t["files"])
+    own = {_stem(f) for f in mine}
+    in_main = {_stem(f) for x in tasks.values() if x["status"] == "done" for f in core.jl(x["files"])}
+    makers = {}
+    for x in core.sorted_tasks(tasks):
+        if x["id"] in skip or x["status"] == "done":
+            continue
+        for f in core.jl(x["files"]):
+            if _stem(f) not in own and _stem(f) not in in_main:  # a rework of a file main has already blocks no one
+                makers.setdefault(_stem(f), x)
+    for f in mine:
+        hit = sorted(_imports(f) & set(makers))
+        if not hit:
+            continue
+        x = makers[hit[0]]
+        loop = _import_circle(t["id"], x, own, makers)
+        if len(loop) == 2:
+            back = sorted(set().union(*[_imports(g) for g in core.jl(x["files"])]) & own)
+            return ("%s imports %s, which %s makes, and %s imports %s back: the two tasks import each other, so neither "
+                    "can go first. Nothing was submitted. Tell the owner to join %s and %s into one task."
+                    % (f, hit[0], x["id"], x["id"], back[0], t["id"], x["id"]))
+        if loop:
+            return ("%s import one another in a circle (%s), so none of them can go first. Nothing was submitted. "
+                    "Tell the owner to join %s and %s into one task."
+                    % (", ".join(loop), " -> ".join(loop + [loop[0]]), ", ".join(loop[:-1]), loop[-1]))
+        if x["status"] == "todo" and not core.unmet(x, tasks):
+            return ("%s imports %s, which %s makes, and nobody has taken %s yet. Nothing was submitted: your code would "
+                    "be tested and merged without it. Take it first: board release %s, then board claim %s."
+                    % (f, hit[0], x["id"], x["id"], t["id"], x["id"]))
+        return ("%s imports %s, which %s makes (%s, not merged yet). Nothing was submitted: your code would be tested "
+                "and merged without it. Wait for %s to be done (board wait), then submit again."
+                % (f, hit[0], x["id"], core.state_of(x, tasks).lower(), x["id"]))
+    return None
+
+
+def _import_circle(tid, x, own, makers):
+    """[tid, x, ...] when x's files lead back to tid's through unfinished tasks' imports (a circle of any length:
+    none of them can be merged first), else []. Shortest circle first."""
+    prev, queue = {x["id"]: None}, [x]
+    by_id = {m["id"]: m for m in makers.values()}
+    while queue:
+        y = queue.pop(0)
+        imports = set().union(*[_imports(g) for g in core.jl(y["files"])])
+        if imports & own:
+            path, cur = [], y["id"]
+            while cur:
+                path.append(cur)
+                cur = prev[cur]
+            return [tid] + path[::-1]
+        for z in sorted({makers[s]["id"] for s in imports & set(makers)} - set(prev)):
+            prev[z] = y["id"]
+            queue.append(by_id[z])
+    return []
 
 
 # ------------------------------------------------------------------------------------------- board try

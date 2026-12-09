@@ -88,6 +88,9 @@ def _fields(rest, kind, ln, errs):
     """'Title | key: value | ...' -> (title, {key: value}); errors appended."""
     parts = rest.split("|")
     title, out = parts[0].strip(), {}
+    m = FIELD_RE.match(title)
+    if m and m.group(1).lower() in FIELDS[kind]:  # '--TC1 edit: needs: ...' gave the title "needs: ..." (bench run 4)
+        title, parts = "", [""] + parts
     for part in parts[1:]:
         m = FIELD_RE.match(part)
         if not m:

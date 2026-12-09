@@ -398,6 +398,10 @@ out=$($B plan submit e4.txt --as A2)
 ok "an edit of a missing task is refused" "$out" "^line 2: TZ9 does not exist$"
 ok "an edit that changes nothing is refused" "$out" "^line 3: an edit line changes nothing$"
 ok "a widened folder cannot overlap another module" "$out" "^line 4: folder src/auth/x/ overlaps module A's folder src/auth"
+printf 'project: x\n--TB1 edit: needs: TA1 | about: z\n' > $T/proj/e5.txt
+out=$($B plan submit e5.txt --as A2)
+ok "an edit line that starts with a field: a field, not a new title (2026-12-09)" "$out" "^  edits TB1: needs, about$"
+$B plan reject --version $(PV) --as owner --reason no >/dev/null
 ok "edit lines only change a running board" "$(checkp $T/proj/e3.txt)" "only change a running board"
 sql "UPDATE tasks SET status='claimed', owner='A1'"
 sql "UPDATE agents SET last_seen=0 WHERE name='A1'"
