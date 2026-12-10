@@ -58,14 +58,14 @@ if want registry; then
   ok "after a switch the service env follows" "$(P 'print(p.service_env(c)["BOARD_DB"])')" "^$T/lib/projects/scrap/board.db$"
   ok "an unknown active name is an error, not a guess" "$(printf 'nope\n' > $T/etc/active; P 'print(p.service_env(c))')" "unknown project nope"
   printf 'myapp\n' > $T/etc/active
-  # the live board.env (written before R7) names no SANDBOX_USER/SERVICE_USER: the service's defaults must survive
-  # the active-project lookup (found in the live R7 trial: the test copy stayed root-owned)
+  # a board.env written before these keys existed names no SANDBOX_USER/SERVICE_USER: the service's defaults must survive
+  # the active-project lookup (otherwise the test copy stays root-owned)
   AC="import sys, os; os.environ['DMAOS_CONF'] = '$T/board.env'; sys.path.insert(0, '$SRC/setup'); import boardd
 boardd.CONF = '$T/board.env'; boardd.C.update(boardd.load_conf('$T/board.env')); a = boardd.active_conf()
 print(a['SANDBOX_USER'], a['SERVICE_USER'], a['PROJECT_GROUP'], a['BOARD_DB'])"
   ok "the service's defaults survive the active-project lookup" "$(python3 -c "$AC" 2>&1)" "^sandbox boardsvc dmaos $T/lib/board.db$"
   # the same for the owner's project tool: an old board.env names no GIT_USER, so `project add` cloned as root
-  # (found in the live R7 trial: git then refused the board's copy for gitsvc, "dubious ownership")
+  # (otherwise git refuses the board's copy for gitsvc, "dubious ownership")
   ok "the project tool has the same user defaults" "$(P 'print(c["GIT_USER"], c["SYNC_USER"], c["SANDBOX_USER"], c["SERVICE_USER"], c["PROJECT_GROUP"])')" "^gitsvc gitsync sandbox boardsvc dmaos$"
   ok "an explicit empty user (tests: run as the current user) is kept" "$(printf 'GIT_USER=\n' >> $T/board.env; P 'print(repr(c["GIT_USER"]))')" "^''$"
 fi

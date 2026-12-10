@@ -158,7 +158,7 @@ def via_helper(command, timeout):
 
 def t_shell(a):
     timeout = min(max(int(a.get("timeout") or 120), 1), 3600)
-    if reviewing():  # R9: the reviewer's commands run only in its review copy, as the sandbox user
+    if reviewing():  # the reviewer's commands run only in its review copy, as the sandbox user
         out = run([BOARD, "review-shell", "--timeout", str(timeout), "--", a["command"]], timeout=timeout + 120)
         if "REFUSED: you are not reviewing" not in out:
             return out

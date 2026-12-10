@@ -1,5 +1,5 @@
 #!/bin/sh
-# setup.sh - enforced identity for the board (R6).  MIT License (see LICENSE).
+# setup.sh - enforced identity for the board.  MIT License (see LICENSE).
 #
 # The OWNER runs this as root, from the Docker Desktop Exec tab. Agents never run it.
 # Without --yes every command only PRINTS what it would do. Nothing destructive; safe to re-run.
@@ -13,8 +13,8 @@
 #   sh setup.sh add-agent agentN [--yes]   one more agent (N = the next number, 1 to 9)
 #   sh setup.sh regen NAME [--yes]     new ID for A1, A2 ... or owner (the old one stops working at once)
 #   sh setup.sh update [--yes]         show the diff between the installed code and the source folder, then install
-#   sh setup.sh git-setup [--yes]      R7: the repository, your git name and email, the push token (asked once)
-#   sh setup.sh git-status             R7: the git settings (never the token) and the board copy's last commit
+#   sh setup.sh git-setup [--yes]      the repository, your git name and email, the push token (asked once)
+#   sh setup.sh git-status             the git settings (never the token) and the board copy's last commit
 #   sh setup.sh project-clone [--yes]  compose: make the empty project folder a clone of the repository
 #   sh setup.sh uninstall [--yes]      undo: stop the service, give the database back to root, restore the old link
 #
@@ -41,7 +41,7 @@ AGENTS=${AGENTS:-"agent1 agent2"}
 CODE=${CODE:-/opt/dmaos}
 DBDIR=/var/lib/board
 CONFDIR=${DMAOS_CONFDIR:-/etc/dmaos}
-GITCONF=$CONFDIR/git                  # R7: settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
+GITCONF=$CONFDIR/git                  # settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
 GITTOP=/var/lib/dmaos
 GITDIR=$GITTOP/git/repo               # the board's own copy of the repository (gitsvc 0700)
 IDDIR=$CONFDIR/ids
@@ -177,10 +177,10 @@ users() {
   ensure_group dmaos $GID_DMAOS
   ensure_group boardusers $GID_USERS
   ensure_user boardsvc $UID_BOARDSVC none /usr/sbin/nologin dmaos
-  # R7: checks run in test copies, so the sandbox user needs no access to the shared project any more
+  # checks run in test copies, so the sandbox user needs no access to the shared project any more
   ensure_user sandbox $UID_SANDBOX /home/sandbox /usr/sbin/nologin -
   if id -nG sandbox 2>/dev/null | tr ' ' '\n' | grep -qx dmaos; then run gpasswd -d sandbox dmaos; fi
-  # R7: gitsvc alone reads the push token and pushes; gitsync moves the shared folder's git pointer with an
+  # gitsvc alone reads the push token and pushes; gitsync moves the shared folder's git pointer with an
   # agent's rights only (group dmaos), so a hook an agent planted there gains nothing
   ensure_user gitsvc $UID_GITSVC none /usr/sbin/nologin -
   ensure_user gitsync $UID_GITSYNC none /usr/sbin/nologin dmaos
@@ -293,7 +293,7 @@ run_dirs() {
   git_dirs
 }
 
-# ------------------------------------------------------------------ R7: git (the board commits and pushes)
+# ------------------------------------------------------------------ git (the board commits and pushes)
 
 git_dirs() {
   say "Git folders (R7): board copy $GITDIR (gitsvc 0700), test copies $GITTOP/runs, held bytes $GITTOP/held (root):"
@@ -684,7 +684,7 @@ case "$CMD" in
     ;;
   project-clone)
     # compose: the agents' shared project folder becomes a clone of the repository, made from the board's own copy
-    # (so no token is needed here); its origin is the repository, as the R7 safety guard requires
+    # (so no token is needed here); its origin is the repository, as the safety guard requires
     need_root
     url=$(git_val URL)
     [ -n "$url" ] || die "git is not set up: board git setup --owner"

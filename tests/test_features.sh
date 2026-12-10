@@ -122,6 +122,11 @@ ok "path traversal is refused" "$out" "traversal 404 404"
 ok "the server is read-only" "$out" "post 501"
 ok "static data file written for file:// mode" "$(ls $T/out/dashboard/data 2>&1)" "state.js"
 
+echo "== time zone: UTC unless set"
+out=$(env -u BOARD_TZ_NAME -u BOARD_TZ_MINUTES BOARD_DB=$T/tz.db BOARD_OUT=$T/tzout $B status 2>&1 | grep -m1 "^BOARD  ")
+ok "the board's clock is UTC by default" "$out" "^BOARD  [0-9][0-9]:[0-9][0-9] UTC"
+ok "... and can be set" "$(BOARD_DB=$T/tz2.db BOARD_OUT=$T/tzout2 BOARD_TZ_NAME=XYZ BOARD_TZ_MINUTES=60 $B status 2>&1 | grep -m1 "^BOARD  ")" "^BOARD  [0-9][0-9]:[0-9][0-9] XYZ"
+
 echo
 echo "FAILED CHECKS: $FAILS"
 [ "$FAILS" -eq 0 ]

@@ -228,7 +228,7 @@ EOC
     ok "round $i: both agents are in use, once each" "$(ls $C/run/sessions | grep agent | tr '\n' ' ')" "^agent1 agent2 $"
     wait
   done
-  # The live failure (2026-12-04): Linux frees the slot lock in the middle of the first session's exec, before its
+  # A known failure: Linux frees the slot lock in the middle of the first session's exec, before its
   # command line is filled in; the second session read an empty command line and took agent1 as well. A root
   # process whose command line is not (yet) the MCP server stands in for that instant.
   rm -f $C/run/sessions/agent*

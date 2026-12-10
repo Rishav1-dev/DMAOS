@@ -89,7 +89,7 @@ def _fields(rest, kind, ln, errs):
     parts = rest.split("|")
     title, out = parts[0].strip(), {}
     m = FIELD_RE.match(title)
-    if m and m.group(1).lower() in FIELDS[kind]:  # '--TC1 edit: needs: ...' gave the title "needs: ..." (bench run 4)
+    if m and m.group(1).lower() in FIELDS[kind]:  # a '--TC1 edit: needs:' line must not set the title
         title, parts = "", [""] + parts
     for part in parts[1:]:
         m = FIELD_RE.match(part)
@@ -493,7 +493,7 @@ def file_request(con, a, me):
           "with board plan show." % rid)
 
 
-# ------------------------------------------------------------------ the owner's spec (2026-12-08)
+# ------------------------------------------------------------------ the spec
 
 MAX_SPEC = 128 * 1024
 
@@ -696,7 +696,7 @@ def _agents(con):
     names = [x for x in v3.setting(con, "agents", "").split(",") if x.strip()]
     if names:
         return len(names)
-    try:  # the agents set up for this board (bench run 1: only the planner had joined yet, so "2" was a guess)
+    try:  # the agents set up for this board (if only the planner has joined yet, "2" is a guess)
         n = con.execute("SELECT COUNT(*) FROM identities WHERE name != 'owner'").fetchone()[0]
     except Exception:
         n = 0

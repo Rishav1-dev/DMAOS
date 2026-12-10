@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regression tests for the security audit fixes: the commit guard's git call, owner-only flags, owner-only remove/needs,
+# Regression tests for the security fixes: the commit guard's git call, owner-only flags, owner-only remove/needs,
 # symlinked declared paths, the temp file of write_atomic, the dashboard's Host check, newlines in news.
 # Throwaway folders under /tmp only.
 #   sh tests/test_audit_fixes.sh

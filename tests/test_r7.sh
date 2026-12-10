@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for R7: board-made commits and pushes (setup/gitops.py, the git socket, board_git.py and the flow).
+# Tests for board-made commits and pushes (setup/gitops.py, the git socket, board_git.py and the flow).
 # Throwaway folders under /tmp only; a local bare repository stands in for GitHub (no network, no real token).
 #   sh tests/test_r7.sh [copies|push|service|board|flow]
 set -u

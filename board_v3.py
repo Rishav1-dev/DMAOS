@@ -805,7 +805,7 @@ def cmd_setting(con, a, me):
 
 # ============================================================== step 3: task briefs
 
-def extract(spec, cap=2600):  # (brief limit raised 2026-11-24)
+def extract(spec, cap=2600):
     """Part of a project file named by 'path', 'path#Heading' or 'path:10-40'. Secret-looking files are never shown."""
     spec = spec.strip()
     m = re.match(r"^(.+?):(\d+)-(\d+)$", spec)
@@ -1285,7 +1285,7 @@ def wrap_fail(orig, modules=True):
             return fail_module(con, a, me, resolve_module(con, a.id))
         testing = bool(t) and t["status"] == "testing" and t["reviewer"] == me
         if testing:
-            gitmod.forget(con, t["module"] or tid)  # R7: never push bytes that failed
+            gitmod.forget(con, t["module"] or tid)  # never push bytes that failed
         n = int(getattr(a, "check", 0) or 0)
         file = line = None
         excerpt = (getattr(a, "excerpt", "") or "")[:300]
@@ -1325,9 +1325,9 @@ def wrap_fail(orig, modules=True):
     return run
 
 
-# ============================ cheaper flow: fewer turns per task, review once per module (2026-11-24)
+# ============================ cheaper flow: fewer turns per task, review once per module
 
-DIFF_CAP = int(os.environ.get("BOARD_REVIEW_DIFF_CHARS", "30000"))  # 8000 until bench run 1: full code, capped
+DIFF_CAP = int(os.environ.get("BOARD_REVIEW_DIFF_CHARS", "30000"))  # 8000 before reviews saw full code; capped here
 FULL_LINES = int(os.environ.get("BOARD_REVIEW_FULL_LINES", "150"))  # a new file up to this many lines is shown whole
 WAIT_SECONDS = float(os.environ.get("BOARD_WAIT_SECONDS", "540"))
 
@@ -1440,8 +1440,8 @@ def patch_flow():
         return out
 
     core.waiting_reviews = waiting_reviews
-    # A need is met only once it is done (merged into main), inside a module too (2026-12-09). The old shortcut let a
-    # task build on a sibling still in review, and module rounds then merged it first (bench run 3: main broken).
+    # A need is met only once it is done (merged into main), inside a module too. The old shortcut let a
+    # task build on a sibling still in review, and module rounds then merged it first (main was left broken).
 
 
 def attest_for(text, ids):
@@ -1616,7 +1616,7 @@ def review_sheet(con, me, ids, mod):
     tasks = core.all_tasks(con)
     failed_any, attest = 0, []
     held = None
-    if gitmod.enabled():  # R7: what is reviewed and tested is held, byte for byte, until it is pushed or failed
+    if gitmod.enabled():  # what is reviewed and tested is held, byte for byte, until it is pushed or failed
         key = gitmod.key_for(ids, mod)
         hold_ids = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("testing", "passed")] \
             if mod else ids
@@ -1648,13 +1648,13 @@ def review_sheet(con, me, ids, mod):
             print("  " + line)
         manual = [str(r["n"]) for r in rows if r["approved"] and not r["cmd"]]
         attest += ["%s:%s" % (tid, m) for m in manual] if mod else manual
-    if not gitmod.enabled():  # bench run 1: nothing said the checks ran on the shared folder, not on main + the files
+    if not gitmod.enabled():  # without git, nothing said the checks ran on the shared folder, not on main + the files
         print("  No merge test: git is not set up, so the checks ran on the shared folder, not on main plus these "
               "files (the owner: board git setup --owner).")
     print("  Changes:")
     entries = [(tid, r) for tid in ids for r in con.execute(
         "SELECT path, kind, added, removed, diff FROM diffs WHERE task=? AND path != '' ORDER BY path", (tid,))]
-    # A new file up to FULL_LINES lines is shown whole (bench run 1: outlines let reviews pass without reading code);
+    # A new file up to FULL_LINES lines is shown whole (outlines let reviews pass without reading the code);
     # only longer new files get the outline.
     outlines = [outline(r["path"], added_text(r["diff"] or "")) if r["kind"] == "added" and r["diff"]
                 and added_text(r["diff"]).count("\n") + 1 > FULL_LINES else None for _, r in entries]
@@ -1689,7 +1689,7 @@ def review_sheet(con, me, ids, mod):
         print("  %d check%s failed above: fail %s." % (failed_any, "" if failed_any == 1 else "s", "those tasks" if mod else "it"))
 
 
-# ------------------------------------------------------------------ R9: the reviewer's own copy
+# ------------------------------------------------------------------ the reviewer's own copy
 
 def review_target(con, me):
     """-> (name, ids) of what `me` reviews now, or (None, []). name: the held key of the module (or the task)."""
@@ -2022,7 +2022,7 @@ def cmd_wait(con, a, me):
     next_step(con, me)
 
 
-# ============================ batch work per module: fewer turns, the same rules per task (2026-11-24)
+# ============================ batch work per module: fewer turns, the same rules per task
 
 def mine_claimed(con, me):
     return [t["id"] for t in core.sorted_tasks(core.all_tasks(con)) if t["status"] == "claimed" and t["owner"] == me]
@@ -2221,7 +2221,7 @@ def register(sub, cmd):
     patch_state()
     orig_export = extra.export_dashboard
 
-    def export_dashboard(con):  # after every command: a pass or fail also ends the review copy (R9)
+    def export_dashboard(con):  # after every command: a pass or fail also ends the review copy
         end_stale_reviews(con)
         orig_export(con)
         export_backup(con)

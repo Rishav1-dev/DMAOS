@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for the security-audit fixes in setup/ (boardd limits and sandbox home, lease liveness, literal pathspecs,
+# Tests for the security fixes in setup/ (boardd limits and sandbox home, lease liveness, literal pathspecs,
 # restaged update, port squat, fail-closed switch, guard claim command). Unit-level: nothing real is installed.
 #   sh tests/test_audit_setup.sh
 set -u

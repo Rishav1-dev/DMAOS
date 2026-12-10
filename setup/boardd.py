@@ -139,7 +139,7 @@ def active_conf():
     if not os.path.isfile(p["ACTIVE_FILE"]):
         return dict(p, **C)
     # the active project's paths over the service config WITH its defaults (SANDBOX_USER, SERVICE_USER ...): an
-    # install older than R7 does not name them in board.env (found in the live trial: test copies stayed root's)
+    # an older install does not name them in board.env, and test copies would then stay root's
     out = dict(C)
     out.update(projects.service_env(p))
     for k, v in C.items():
@@ -160,7 +160,7 @@ def git_conf(a=None):
     g = {k: a.get(k, "") for k in ("PROJECT", "SANDBOX_USER")}
     g.update({"GIT_DIR": a.get("GIT_DIR", "/var/lib/dmaos/git/repo"), "GIT_CONF_DIR": a.get("GIT_CONF_DIR", "/etc/dmaos/git"),
               "RUNS_DIR": a.get("RUNS_DIR", "/var/lib/dmaos/runs"), "HELD_DIR": a.get("HELD_DIR", "/var/lib/dmaos/held"),
-              # an install older than R7 has no such keys: never default to root
+              # an older install has no such keys: never default to root
               "GIT_USER": a.get("GIT_USER", "gitsvc"), "SYNC_USER": a.get("SYNC_USER", "gitsync"),
               "BOARD_CONFIG": os.path.join(a["CODE"], "board.config.json")})
     return g
@@ -224,7 +224,7 @@ def handle_board(conn, uid):
            "BOARD_HARDENED": "1", "BOARD_PEER_USER": user, "BOARD_PRESENTED_ID": presented,
            "BOARD_RUNNER": os.path.join(C["RUNNER_DIR"], "runner.sock")}
     env.update(git_safe_env(a))
-    # always (2026-12-08): without git set up the board tests on and merges into its own main copy (gitops.main_dir)
+    # always: without git set up the board tests on and merges into its own main copy (gitops.main_dir)
     env["BOARD_GIT"] = os.path.join(C["RUNNER_DIR"], "git.sock")
     if a.get("SWITCH_NOTICE") and os.path.isfile(a["SWITCH_NOTICE"]):
         env["BOARD_SWITCH_NOTICE"] = a["SWITCH_NOTICE"]
@@ -350,7 +350,7 @@ def handle_runner(conn, uid):
         req = read_request(conn)
         a = active_conf()
         review = str(req.get("review") or "")
-        if review:  # R9: a reviewer's command, in its own copy kept for the whole review (never the project)
+        if review:  # a reviewer's command, in its own copy kept for the whole review (never the project)
             if req.get("end"):
                 gitops.review_end(git_conf(a), review, str(req.get("run") or "") or None)
                 conn.sendall(json.dumps({"rc": 0, "out": ""}).encode())

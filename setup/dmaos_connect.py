@@ -119,7 +119,7 @@ def live_sessions(folder):
                 # the same process (pid and start time) is the session: the lease was written by that very process
                 # just before it became the MCP server. Its command line is NOT checked: Linux frees the slot lock in
                 # the middle of that exec, before the new command line is filled in, so a session waiting on the
-                # lock could read it empty and take this agent too (seen live 2026-12-04). It is still root for a
+                # lock could read it empty and take this agent too. It is still root for a
                 # moment (the exec into setpriv, before it drops to the agent): that window counts as the session too
                 if parts[1] == start and uid in (agent_uid, 0):
                     out.add(name)

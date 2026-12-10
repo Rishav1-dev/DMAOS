@@ -39,7 +39,7 @@ def load(conf_path):
     c.setdefault("PROJECTS_GIT", "/var/lib/dmaos/projects")
     c.setdefault("SWITCH_MARK", os.path.join(c.get("RUN_DIR", "/run/dmaos"), "switching"))
     c.setdefault("SWITCH_NOTICE", "/var/lib/board/switch-notice.json")
-    # the same users as the service (boardd), so a board.env older than R7 never means "run as root"; an explicit
+    # the same users as the service (boardd), so a board.env from an older install never means "run as root"; an explicit
     # empty value (tests) is kept
     for k, v in (("GIT_USER", "gitsvc"), ("SYNC_USER", "gitsync"), ("SANDBOX_USER", "sandbox"),
                  ("SERVICE_USER", "boardsvc"), ("PROJECT_GROUP", "dmaos")):

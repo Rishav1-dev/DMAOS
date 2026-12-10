@@ -531,7 +531,7 @@ hist 10 10 10 10 10 10 10 10 25 30
 ok "estimate shows how far tasks run over their estimate" "$($B estimate | head -1)" "9 in 10 took at most 2.5x"
 $B add "Big" --files lib/big.py --brief "$(br 8000)" --as owner >/dev/null
 $B claim T11 --as A1 >/dev/null
-e=$($B estimate T11 | sed -n 's/.*9 in 10 within *\([0-9]*\) s.*/\1/p')  # 2026-12-08: the hint fires past it
+e=$($B estimate T11 | sed -n 's/.*9 in 10 within *\([0-9]*\) s.*/\1/p')  # the hint fires past it
 back() { python3 -c "import sqlite3,time; c=sqlite3.connect('$T/db/b.db'); c.execute(\"update tasks set claimed_at=? where id='T11'\", (time.time()-$1*$e,)); c.commit()"; }
 $B status --as A2 >/dev/null
 back 0.9

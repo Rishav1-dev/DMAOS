@@ -1,5 +1,21 @@
 # Benchmark results
 
+Every run is listed here, including the ones that went badly, in the order they were run. The early runs used
+smaller tasks and older versions of the board; the later sections show what changed and why.
+
+## How these runs were measured
+
+- **Agents:** Claude Code sessions (model Sonnet), one per agent, started fresh for each run unless a section says
+  "warm" (agents that had already done one job).
+- **Arms:** arm A is one agent doing the whole job alone, with no board. Arm C is two agents sharing the job through
+  the board. Both get the same task files and the same checks.
+- **Cost:** from 2026-12-03 on, the cost each session reports from real provider usage; before that, tokens (the
+  context size of each session), which undercounts cache reads. Both are given where known.
+- **Time:** wall-clock, from the first claim to the last task done.
+- **Correctness:** every task has check scripts in `tests/bench_verify/` (each library task is compared with the real
+  library). The real-project runs are scored by hidden acceptance tests the agents never see.
+- **One run per arm** unless a section says otherwise, so small differences are noise.
+
 > **Run 1 below used version 1 of the tasks** (six 10-to-30-line helpers). They were too small: one agent did all six in one command in 20 seconds. `BENCHMARK_TASKS.md` is now version 2, with larger tasks. Do not combine run 1 with later runs; start a new table for version 2.
 
 Token source: context size of each Code-tab session at the end of the run (read with the app's session usage tool). Model: Sonnet 5.5. Advisor: off. Date: 2026-11-24.
@@ -41,7 +57,7 @@ Ratios C / A: **tokens 2.65**, **time 0.99**.
 
 Why no time gain: A1's module had 4 tasks and set the finish time (its last submit at +88 s, then the review of M1 at +95 s). Each board task cost the agent about 3 to 4 turns (task handed over, write, check, submit), about 18 to 22 s per task, while the single agent batched and averaged about 10 s per task.
 
-Why the tokens: each agent pays its own start-up context, and most of each agent's 82k is that fixed part, not the work.
+Why the tokens: each agent pays its own start-up context, and most of each agent's 82k is that fixed part.
 
 ### Same tasks, batch work per module and balanced modules (2026-11-24, later run)
 
@@ -63,7 +79,7 @@ Tokens = growth of each agent's token figure during the second job (start-up was
 | A: 1 warm agent, no board | 20 | 5,703 (90,755 to 96,458) | 3 | 4/4 | wrote all four files in one command |
 | C: 2 warm agents, board | 36 (board: first claim to last done 27) | 15,301 (A1 +7,077, A2 +8,224) | 13 | 4/4 | 2 module reviews, 0 fails |
 
-Ratios C / A: **added tokens 2.68**, **time 1.8**. Start-up really is paid once: a second job cost 5.7k to 15k tokens, against roughly 80k to 90k for a first job. But each turn re-reads the agent's whole conversation (from the cache, which costs less but still counts), so the number of turns (3 against 13) still decides the cost and the time on small jobs.
+Ratios C / A: **added tokens 2.68**, **time 1.8**. Start-up is paid once: a second job cost 5.7k to 15k tokens, against roughly 80k to 90k for a first job. But each turn re-reads the agent's whole conversation (from the cache, which costs less but still counts), so the number of turns (3 against 13) still decides the cost and the time on small jobs.
 
 ## Warm agents, 1 vs 2, a LARGE job (2026-11-24): `BENCHMARK_TASKS_LARGE.md`, 6 reimplementations checked against the real libraries
 
@@ -107,14 +123,14 @@ Tasks: `BENCHMARK_TASKS_G.md` (DEFLATE, regex engine, TOML, struct, SHA-256/HMAC
 Ratios C / A: **tokens 1.05 (goal under 2: met)**, **time 0.75 (goal about 0.5: not met)**.
 
 Why the time is 0.75 and not 0.5:
-- **Uneven split:** A1 submitted at +242 s and A2 at +297 s. The estimate put A2 16% heavier, and it really was: A1 waited about 55 s.
+- **Uneven split:** A1 submitted at +242 s and A2 at +297 s. The estimate put A2 16% heavier, and it was: A1 waited about 55 s.
 - **Board agents spent longer per task than the single agent:** A1 50 to 60 s, A2 about 50 s, against 43 s. A1, for one, fuzz-tested well beyond the checks (3,000 inputs, 400 stdlib files). That is thorough work, but slower.
 - **The review adds about 15 s at the end.**
 - **A perfect split of this work would have ended near 230 s, about 0.54.**
 
 ## Warm agents on the MCP path, 1 vs 2, G1-G10 (2026-12-03)
 
-Same tasks as the 2026-11-26 G run (`BENCHMARK_TASKS_G.md`). Each agent is a headless Claude Code session (`claude -p`, Sonnet 5.5) started in `agent/`. It connects to the live container through `dmaos-connect`, exactly as a developer's session does, and has the five dmaos tools plus Claude Code's default built-ins. Parts 1 and 2 are installed: the shell runs as `agentN-run`, and during a review it runs in the review copy.
+Same tasks as the 2026-11-26 G run (`BENCHMARK_TASKS_G.md`). Each agent is a headless Claude Code session (`claude -p`, Sonnet 5.5) started in `agent/`. It connects to the live container through `dmaos-connect`, in the same way as a developer's session does, and has the five dmaos tools plus Claude Code's default built-ins. Parts 1 and 2 are installed: the shell runs as `agentN-run`, and during a review it runs in the review copy.
 
 Warm: each session first got a warm-up message ("call the shell once, reply READY") in the same running process. The real task was sent when both were warm. Only the real task is counted.
 
@@ -137,10 +153,10 @@ Against the docker-terminal run (2026-11-26):
 - **The plumbing itself is small:**
   - a shell call through the helper costs +0.5 ms;
   - `review-status` takes about 160 ms after state-changing board calls;
-  - a review-shell command took 0.2–0.5 s.
+  - a review-shell command took 0.2 to 0.5 s.
 
 Setup notes (fixed in the benchmark copy only):
-- The check scripts default to `/workspace/project`; the live project is `/workspace/oportunity-finder`, so `bench/verify/*.sh` was rewritten.
+- The check scripts default to `/workspace/project`; this run used a different project folder, so `bench/verify/*.sh` was rewritten.
 - `bench_setup.sh` copies from the now root-only code folder, so its copies are 0600. They were made readable with `chmod` run as group dmaos, which keeps setgid; the container has no CAP_FSETID.
 - A first arm A attempt hit both problems and is void.
 
@@ -251,7 +267,7 @@ Ratios C / A: **time 0.98**, **cost 1.57**, **context growth 1.65**, **billed to
 - **No speed-up this time.** These "long" tasks took Sonnet about 7 s each (14 tasks in 96 s alone), so the job was as short as G1-G10. The board's start-up, rounds and review take a fixed part of a short job.
 - **Dealing (corrected after a closer look):** by task count A1 got 10 and A2 got 4, but by time the two were close. A1 worked from 0 to 82 s; A2 from 0 to 68 s, then about 14 s until A1's module was ready for its review. A2 was not idle. It wrote its 4 files in one shell command, then wrote and ran its own fuzz-test script (with a 110 s time limit) before submitting. The finish-time rule did what it says: each new round went to whoever was free first, and that was always A1 (at 26, 42 and 52 s). The pool was empty at 52 s, before A2 came back at 68 s.
 - **The estimates were 2 to 4 times too high:** 28-45 s a task, 528 s in all. The real time was about 5-17 s a task. `reset-board` had removed the history, so the board started from its 12 s default. After the run, fitted to these 14 tasks, it is 4 s a unit, and `board estimate --accuracy` says the task text predicts the time no better than "every task = the median".
-- **Neither agent saw an estimate or a split prompt.** The claim text shows no effort. The only split rule is the mid-task hint: it fires when a task has run past max(120 s, overrun factor x its estimate) while another agent is idle, and no task ran 120 s. The split-at-claim prompt the owner proposed (show "hard: split it?" when claiming) is not built yet; it was left until the estimates were better.
+- **Neither agent saw an estimate or a split prompt.** The claim text shows no effort. The only split rule is the mid-task hint: it fires when a task has run past max(120 s, overrun factor x its estimate) while another agent is idle, and no task ran 120 s. The split-at-claim prompt that was proposed (show "hard: split it?" when claiming) is not built yet; it was left until the estimates were better.
 - **These were not long tasks for this model.** LARGE and XL are the biggest sets in `tests/`, but Sonnet wrote them in 33-146 lines each (1,209 lines in all), about 7 s a task alone. The G1-G10 job of run 4 took arm A 15 s a task and more output (25.0k against 16.8k tokens). So this "long" job was smaller than G1-G10. A job that takes each agent minutes needs new tasks.
 - **Wasted calls:** A1 once called `board board pass ...` (refused, then repeated correctly). A2 spent one call printing library source and one running its own fuzz script.
 - **To try next:** keep the board's speed history across `reset-board`; show each task's estimate (and a split offer for big ones) at claim; and write tasks that take an agent minutes.
@@ -271,9 +287,33 @@ Ratios C / A: **time 0.98**, **cost 1.57**, **context growth 1.65**, **billed to
 | fitted model + my labels | 1.44x | 72% | 0.64 |
 
 Findings:
-- The live board got worse from training (2.36x) to testing (3.41x). Its `QUICK_SECONDS = 5` rule drops any task submitted within 5 s of its claim as "written before the claim". Here that is wrong: a small task really takes 2-5 s (the board auto-claims the next task inside submit, then one shell call writes it). The rule threw away 26 of the 40 test timings, and the board learned only from the slow ones.
+- The live board got worse from training (2.36x) to testing (3.41x). Its `QUICK_SECONDS = 5` rule drops any task submitted within 5 s of its claim as "written before the claim". Here that is wrong: a small task takes 2-5 s (the board auto-claims the next task inside submit, then one shell call writes it). The rule threw away 26 of the 40 test timings, and the board learned only from the slow ones.
 - Learning works offline: a fitted model beats the formula (1.67x against 2.82x), and adding the owner's labels gives the best ranking (0.64). The median has a low miss only because most tasks take about 3 s; it cannot tell big from small (rank 0.02).
 - Real seconds by my label: S 3 (2-27), M 7 (2-19), L 28 (9-80), XL 64 (40-228). The order is right; the scale was my guess.
 - The oversized tasks: the board estimated 12-23 s for all three (it reads nothing from randomised checks). Z6 took 40 s (Sonnet wrote 511 lines of ipaddress, statistics and JSON that pass 1,700 random comparisons, checked again in isolation), Z4 64 s, Z2 229 s. The board never offered a split. The agent split Z2 by itself into three pieces, which finished in about 10 minutes all told.
 - Two split bugs: (1) the pieces got new numbers (T101, T102) and waited behind every other ready task of their agent for about 7 minutes while the parent waited; (2) the parent was accepted for submit and review before its pieces existed, so its first review failed ("z2_tokenize.py is missing") and cost one review cycle.
 - Next calibration: tasks must be hard for this agent (lots of output, fix cycles, reading an existing codebase), and their size should be measured in a one-agent pilot before they enter the pool.
+
+## Real-project runs: Dungeon Engine (2026-12-08 to 2026-12-10)
+
+The earlier benchmarks were separate small tasks. These runs test the whole flow on one real project: an agent reads
+a written spec (`tests/bench_project/dungeon2/SPEC.md`), plans modules, tasks and checks; the owner approves or
+rejects the plan; three agents build it; about a minute in, the owner files a feature request (achievements), which
+the planner turns into a plan addition. Hidden acceptance tests then score the code.
+
+The hidden tests were validated before any run: a reference implementation passes all of them, and planted bugs
+were caught (6 of 6 for the first spec, 13 of 13 for the second).
+
+| Run | Spec | Tasks done | Hidden tests | Time | Cost | What it showed |
+|---|---|---|---|---|---|---|
+| 1 | first (25 tests) | 13 of 13 | 25 of 25 | about 3 min | $1.55 | Flaws in the board's messages and estimates, all fixed |
+| 2 | first | 13 of 13 | 25 of 25 | 117 s | $0.94 | Reviews passed too fast; reviews now show the full code |
+| 3 | second (52 tests) | 15 of 15 | 51 of 52 | 183 s | $1.63 | Two module tasks merged out of order; a need now counts only once merged |
+| 4 | second | 13 of 13 | 51 of 52 (1 skipped by its own guard) | 750 s | $3.43 | A wrong approved check stalled one task for 8.5 minutes; agents can now dispute a check |
+| 5 | second | 14 of 14 | **52 of 52** | **287 s** | **$1.87** | A planted wrong check was disputed by the agent and replaced in seconds |
+
+- Time is board time, from the approved plan to the last task done. Cost is the sum over every agent session.
+- These runs have no one-agent baseline: they measure whether a team on the board ships a correct project, not
+  whether it is cheaper than one agent.
+- Runs 3 to 5 started from an empty project each time. In each, the owner rejected the planner's first plan (one
+  module holding almost every task) and approved a second plan with three modules.

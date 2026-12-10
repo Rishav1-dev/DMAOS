@@ -303,7 +303,7 @@ def is_ready(c):
 
 
 # ------------------------------------------------------------------ the board's main copy, when git is not set up
-# (2026-12-08, bench run 1) Without git the checks ran on the shared folder, where other agents' unreviewed work
+# Without git the checks ran on the shared folder, where other agents' unreviewed work
 # lives. Now the board keeps "main" itself: a root-only folder with the project as it was when work started, plus
 # every reviewed and passed change. Test copies are built from it exactly as from git's main; a pass merges into it.
 
@@ -440,7 +440,7 @@ def end_test(c, run_id):
     shutil.rmtree(os.path.join(c["RUNS_DIR"], check_run(run_id)), ignore_errors=True)
 
 
-# ------------------------------------------------------------------ review copies (R9)
+# ------------------------------------------------------------------ review copies
 
 REVIEW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 

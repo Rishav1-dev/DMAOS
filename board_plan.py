@@ -30,11 +30,11 @@ SPLIT_MIN = float(os.environ.get("BOARD_SPLIT_MIN_SECONDS", "120"))      # ... a
 PRIOR_TASKS = 3     # the default seconds per unit counts as this many finished tasks
 SPREAD_TASKS = 5    # finished tasks needed before the board trusts its own spread (how far tasks run over)
 QUICK_SECONDS = 1   # a task submitted sooner than this after its claim is left out of the history (fast agents
-#                     finish small tasks in 2-5 s; the 2026-12-05 calibration run lost most real timings at 5)
+#                     finish small tasks in 2-5 s; a cut-off of 5 s would drop most real timings)
 IDLE_SECONDS = 30                                                        # an agent seen this recently, with no task
 KEEP_TASKS = 40     # reset-board keeps finished tasks' speed; the next board starts from the last this many
 KEPT_WEIGHT = 1     # ... and that kept speed counts as this many of the new board's own finished tasks
-# (2026-12-04 replay of 46 batches on 11 old boards: starting each board from the 12 s default missed by 3.25x
+# (replay of 46 batches on 11 old boards: starting each board from the 12 s default missed by 3.25x
 # typically, 9 in 10 within 8.1x; starting from the kept speed missed by 1.41x, 9 in 10 within 2.5x)
 
 
@@ -165,7 +165,7 @@ def units(con, t):
     """Effort in units of secs_per_unit. The formula, unless weights fitted to this board predict better (model)."""
     w, spu = model(con)[:2]
     tp = three_point(con, t)
-    if tp:  # 2026-12-08: once fitted, dealing works in the three-point mean (expected seconds), in units of spu
+    if tp:  # once fitted, dealing works in the three-point mean (expected seconds), in units of spu
         return round(tp[1] / spu, 2)
     if not w:
         return formula_units(con, t)
@@ -370,11 +370,11 @@ def model(con):
     return out
 
 
-# ---------------------------------------------- three-point estimate (2026-12-08, from the 2026-12-05 calibration run)
+# ---------------------------------------------- three-point estimate
 # Task times are a fixed per-task floor plus a long-tailed (log-normal) part. Fitted on log(time - floor) with the
-# task's size as one input, the offline replay of the calibration run gave typical misses of 1.28x and 9-in-10 times
-# that held for 88% of tasks (today's units x median: 3.4x live). Sizes it has not seen yet scale by SIZE_SCALE, the
-# time ratios measured in that run, until the board's own tasks say otherwise.
+# task's size as one input, an offline replay gave typical misses of 1.28x and 9-in-10 times
+# that held for 88% of tasks (today's units x median: 3.4x the real times). Sizes it has not seen yet scale by
+# SIZE_SCALE, the time ratios measured on past tasks, until the board's own tasks say otherwise.
 FLOOR_SECONDS = 2.0
 SIZE_SCALE = {"S": 1.0, "M": 2.4, "L": 9.5, "XL": 22.0}
 Z90 = 1.2816
@@ -392,7 +392,7 @@ def _lx(con, t):
 # Pulled towards: time grows with the spec as the formula has it (1 + spec/400) and with the measured size scale;
 # the rest towards nothing. A board whose finished tasks never varied in an input keeps exactly this weight for it.
 PRIOR_W = [0, 1.0, 0, 0, 0, 1.0]
-MODULE_CAUTION = 3  # a module's correction counts as this many tasks with no correction (replay 2: 3 was best)
+MODULE_CAUTION = 3  # a module's correction counts as this many tasks with no correction (3 was best in a replay)
 MODULE_CAP = 1.0    # ... and no one task pulls it by more than e^1 = 2.7x, so one lucky task barely moves it
 
 
@@ -418,7 +418,7 @@ def three_point(con, t):
                 res = [y - sum(p * q for p, q in zip(w, x)) for x, y in rows]
                 mean = sum(res) / len(res)
                 by_mod = {}
-                for (d, _), r in zip(done, res):  # the module correction (replay 2, 2026-12-08)
+                for (d, _), r in zip(done, res):  # the module correction
                     if d["module"] and d["module"] != POOL:
                         by_mod.setdefault(d["module"], []).append(max(min(r, MODULE_CAP), -MODULE_CAP))
                 fit = (w, (sum((r - mean) ** 2 for r in res) / len(res)) ** .5,
