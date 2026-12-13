@@ -294,7 +294,7 @@ Findings:
 - Two split bugs: (1) the pieces got new numbers (T101, T102) and waited behind every other ready task of their agent for about 7 minutes while the parent waited; (2) the parent was accepted for submit and review before its pieces existed, so its first review failed ("z2_tokenize.py is missing") and cost one review cycle.
 - Next calibration: tasks must be hard for this agent (lots of output, fix cycles, reading an existing codebase), and their size should be measured in a one-agent pilot before they enter the pool.
 
-## Real-project runs: Dungeon Engine (2026-12-08 to 2026-12-10)
+## Real-project runs: Dungeon Engine (2026-12-08 to 2026-12-13)
 
 The earlier benchmarks were separate small tasks. These runs test the whole flow on one real project: an agent reads
 a written spec (`tests/bench_project/dungeon2/SPEC.md`), plans modules, tasks and checks; the owner approves or
@@ -311,9 +311,11 @@ were caught (6 of 6 for the first spec, 13 of 13 for the second).
 | 3 | second (52 tests) | 15 of 15 | 51 of 52 | 183 s | $1.63 | Two module tasks merged out of order; a need now counts only once merged |
 | 4 | second | 13 of 13 | 51 of 52 (1 skipped by its own guard) | 750 s | $3.43 | A wrong approved check stalled one task for 8.5 minutes; agents can now dispute a check |
 | 5 | second | 14 of 14 | **52 of 52** | **287 s** | **$1.87** | A planted wrong check was disputed by the agent and replaced in seconds |
+| 6 | second | 15 of 15 | 51 of 52 | 201 s | $1.77 | The board code moved to named hooks with no change in behaviour; a race between two reviews of one module was found and fixed |
 
 - Time is board time, from the approved plan to the last task done. Cost is the sum over every agent session.
 - These runs have no one-agent baseline: they measure whether a team on the board ships a correct project, not
   whether it is cheaper than one agent.
-- Runs 3 to 5 started from an empty project each time. In each, the owner rejected the planner's first plan (one
-  module holding almost every task) and approved a second plan with three modules.
+- Runs 3 to 6 started from an empty project each time. In runs 3 to 5 the owner rejected the planner's first plan (one
+  module holding almost every task) and approved a second plan with three modules. In run 6 the first plan had the
+  opposite problem (ten small modules in a long chain); the second plan again had three modules.

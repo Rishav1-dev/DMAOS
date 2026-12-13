@@ -41,7 +41,6 @@ FULL_STATUS = [False]
 WAITING = [False]   # a --wait command is running: it waits by itself afterwards
 NO_PINGS = {"review-status", "review-shell"}  # the MCP server's own calls: news waits for the agent's next board call
 CMD = [""]          # the command running now (set by who())
-ORIG = {}             # functions of the core that this module wraps
 
 
 def migrate(con):
@@ -474,7 +473,7 @@ def render_status_compact(con):
 
 def render_status_full(con):
     """The full status, with each agent tagged active, idle or away."""
-    out = ORIG["render_status"](con)
+    out = core.render_status(con, plain=True)
     tags = agent_tags(con)
     line = "AGENTS: " + (", ".join("%s (%s, seen %s)" % (n, s, core.ago(ts) if ts else "never") for n, s, ts in tags)
                          or "none yet")
@@ -678,15 +677,12 @@ def wrap_claim(orig):
 
 
 def patch_after_claim():
-    orig = extra.after_claim
-
     def after_claim(con, me):
-        orig(con, me)
         mine = core.active_task(core.all_tasks(con), me)
         if mine and mine["fix_by"]:
             with core.tx(con):
                 con.execute("UPDATE tasks SET fix_by=NULL WHERE id=?", (mine["id"],))
-    extra.after_claim = after_claim
+    core.add_hook("after_claim", after_claim)
 
 
 def parse_ctx(spec):
@@ -1439,7 +1435,7 @@ def patch_flow():
                 out.append(t)
         return out
 
-    core.waiting_reviews = waiting_reviews
+    core.set_hook("waiting_reviews", waiting_reviews)
     # A need is met only once it is done (merged into main), inside a module too. The old shortcut let a
     # task build on a sibling still in review, and module rounds then merged it first (main was left broken).
 
@@ -2109,29 +2105,27 @@ def batch_submit(con, a, me, mod):
 # ------------------------------------------------------------ patches and registration
 
 def patch_pings():
-    orig = core.collect_pings
+    def no_pings(con, me):
+        return CMD[0] in NO_PINGS  # not marked seen either
 
-    def collect_pings(con, me):
-        if CMD[0] in NO_PINGS:  # not marked seen either
-            return []
-        evs = [e for e in orig(con, me) if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
+    def collect_pings(evs, con, me):
+        evs = [e for e in evs if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
         evs = sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
         return group_news(evs, core.all_tasks(con))
-    core.collect_pings = collect_pings
-    orig_text = core.ping_text
+    core.add_hook("skip_pings", no_pings)
+    core.add_hook("pings", collect_pings)
 
-    def ping_text(ev, tasks, me):
+    def ping_text(s, ev, tasks, me):
         """A grouped event reads as one line for the module: 'A2 is TESTING module M1: T1, T3'."""
         d = json.loads(ev["detail"] or "{}")
         ids, mod = d.get("group"), d.get("module")
-        s = orig_text(ev, tasks, me)
         if not ids:
             return s
         t = tasks.get(ev["task"])
         one = '%s "%s"' % (ev["task"], t["title"]) if t else ev["task"]
         s = s.replace(one, "module %s: %s" % (mod, ", ".join(ids)), 1)
         return re.sub(r"\b(board (?:test|claim) )%s\b" % re.escape(ev["task"]), r"\g<1>" + mod, s)
-    core.ping_text = ping_text
+    core.add_hook("ping_line", ping_text)
 
 
 GROUPED = ("claim", "submit", "test", "pass", "done")
@@ -2159,8 +2153,6 @@ def group_news(evs, tasks):
 
 
 def patch_events():
-    orig = core.event_core
-
     def event_core(ev, tasks):
         if ev["kind"] == "auto_balance":
             d = json.loads(ev["detail"] or "{}")
@@ -2187,25 +2179,21 @@ def patch_events():
             d = json.loads(ev["detail"] or "{}")
             return "%s reviews %s by %s, its own family (only one family exists)" % (
                 ev["actor"], d.get("target"), d.get("author"))
-        return orig(ev, tasks)
-    core.event_core = event_core
+        return None
+    core.add_hook("event_text", event_core)
 
 
 def patch_state():
-    orig = core.dump_state
-
-    def dump_state(con):
-        d = orig(con)
+    def dump_state(d):
         d.pop("sig", None)
         d["sig"] = _sign(d)
         return d
-    core.dump_state = dump_state
+    core.add_hook("saved_state", dump_state)
 
 
 def register(sub, cmd):
-    ORIG["render_status"] = core.render_status
     if COMPACT:
-        core.render_status = render_status_compact
+        core.set_hook("render_status", render_status_compact)
     core.AGENT_CMDS.update({"verify", "edit", "wait", "review-shell", "review-status"})
     plan.core, plan.v3 = core, sys.modules[__name__]
     plan.register(sub, cmd)
@@ -2214,18 +2202,13 @@ def register(sub, cmd):
     gitmod.core, gitmod.v3 = core, sys.modules[__name__]
     gitmod.register(sub, cmd)
     patch_flow()
-    extra.chain = chain
+    core.set_hook("chain", chain)
     patch_after_claim()
     patch_pings()
     patch_events()
     patch_state()
-    orig_export = extra.export_dashboard
-
-    def export_dashboard(con):  # after every command: a pass or fail also ends the review copy
-        end_stale_reviews(con)
-        orig_export(con)
-        export_backup(con)
-    extra.export_dashboard = export_dashboard
+    core.add_hook("before_export", end_stale_reviews)  # after every command: a pass or fail also ends the review copy
+    core.add_hook("after_export", export_backup)
 
     cmd("whoami", identity.cmd_whoami, "who the board thinks you are")
     switch.core = core

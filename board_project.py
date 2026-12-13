@@ -963,7 +963,6 @@ def register(sub, cmd):
     sp.add_argument("--file", default="", help="owner: board plan spec --file PATH (a file inside the project)")
     sp.add_argument("--with-checks", dest="with_checks", action="store_true")
     sp.add_argument("--version", type=int, default=None, help="owner: the plan version you read (approve, reject)")
-    orig = core.event_core
 
     def event_core(ev, tasks):
         d = json.loads(ev["detail"] or "{}")
@@ -975,8 +974,8 @@ def register(sub, cmd):
             return "the owner set the spec (%s characters): board plan spec" % d.get("chars")
         if ev["kind"] == "plan_request":
             return "the owner filed request R%s: %s" % (d.get("req"), d.get("text", "board plan requests"))
-        return orig(ev, tasks)
-    core.event_core = event_core
+        return None
+    core.add_hook("event_text", event_core)
 
 
 def next_task_id(con, letters):

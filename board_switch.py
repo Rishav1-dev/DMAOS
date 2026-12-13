@@ -91,15 +91,11 @@ def notice(con, me):
 def install(extra):
     """Hook into every command: a paused board never sweeps (its clock stops), and the agent's notice is printed
     first, before the news, in the output of whatever command the agent runs (no extra turn)."""
-    orig_sweep, orig_pings = extra.sweep, core.collect_pings
+    def paused(con, me):
+        return setting(con, "paused_at") is not None
 
-    def sweep(con, me):
-        if setting(con, "paused_at") is not None:
-            return []
-        return orig_sweep(con, me)
-
-    def collect_pings(con, me):
+    def print_notice(con, me):
         for line in notice(con, me):
             print(line)
-        return orig_pings(con, me)
-    extra.sweep, core.collect_pings = sweep, collect_pings
+    core.add_hook("skip_sweep", paused)
+    core.add_hook("before_pings", print_notice)

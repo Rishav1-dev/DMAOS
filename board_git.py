@@ -210,10 +210,10 @@ def merge_local(con, me, ids, mod, close=None):
     key = key_for(ids, mod)
     ensure_held(con, key, ids)
     res = call("merge-local", key=key)
+    call("drop", key=key)  # before the tasks finish: the module's next review must never pick up this round's copy
     (close or (lambda r: close_as(con, me, ids, r)))("merged into the board's main copy (%s)" % res["hash"])
     print("MERGED %s into the board's main copy (git is not set up: nothing is pushed)." % label(ids, mod))
     record(con, key, mod, ids, "merged", hash_=res.get("hash", ""))
-    call("drop", key=key)
     return True
 
 
@@ -244,6 +244,7 @@ def ship(con, me, ids, mod, approved=False, close=None):
         return False
     pushed = res.get("state") == "pushed"
     result = "pushed %s" % res["hash"] if pushed else "nothing to push"
+    call("drop", key=key)  # before the tasks finish: the module's next review must never pick up this round's copy
     (close or (lambda r: close_as(con, me, ids, r)))(result)
     if pushed:
         print("PUSHED %s: %s \"%s\"" % (label(ids, mod), res["hash"], message_for(con, ids, mod)))
@@ -253,7 +254,6 @@ def ship(con, me, ids, mod, approved=False, close=None):
     else:
         print("Nothing to push for %s: its files already equal main." % label(ids, mod))
     record(con, key, mod, ids, "pushed" if pushed else "empty", hash_=res.get("hash", ""))
-    call("drop", key=key)
     return True
 
 
@@ -346,11 +346,9 @@ def footer(con):
 
 
 def register(sub, cmd):
-    orig = core.event_core
-
     def event_core(ev, tasks):
         if not ev["kind"].startswith("push_"):
-            return orig(ev, tasks)
+            return None
         d = json.loads(ev["detail"] or "{}")
         state = ev["kind"][5:]
         if state == "pushed":
@@ -361,7 +359,7 @@ def register(sub, cmd):
         if state == "empty":
             return "%s had nothing to push (its files equal main)" % d.get("key")
         return "the push of %s waits for the owner: %s" % (d.get("key"), d.get("reason"))
-    core.event_core = event_core
+    core.add_hook("event_text", event_core)
     sp = cmd("push", cmd_push, "pushes waiting for the owner: list, approve, reject, retry")
     sp.add_argument("action", choices=["list", "approve", "reject", "retry"])
     sp.add_argument("key", nargs="?", default="")

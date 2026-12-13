@@ -49,6 +49,48 @@ def ext():
         _EXT.append(board_extra)
     return _EXT[0]
 
+
+# ------------------------------------------------------------------- hooks
+# The extension files (board_extra, board_v3, board_project, board_git, board_switch) change what the board does
+# only through these named hooks, added once when they load. No file replaces a function of this one.
+HOOKS = {
+    "event_text": [],     # fn(ev, tasks) -> text or None: the text of an event kind the core does not know. Asked
+                          # newest first, so a file loaded later can take over a kind; the first text wins.
+    "ping_line": [],      # fn(text, ev, tasks, me) -> text: changes the news line an agent reads, in the order added.
+    "before_pings": [],   # fn(con, me): runs before the news is collected (the project-switch notice).
+    "skip_pings": [],     # fn(con, me) -> True: no news for this command, and none marked seen.
+    "pings": [],          # fn(evs, con, me) -> evs: filters, sorts or groups the news, in the order added.
+    "state": [],          # fn(t, tasks) -> state or None: a status the core does not know (INCOMPLETE).
+    "who": [],            # fn(t, seen) -> label or None: the "who" text for such a status.
+    "saved_state": [],    # fn(d) -> d: changes the board state before it is saved (the signature).
+    "after_claim": [],    # fn(con, me): runs at the end of board_extra.after_claim.
+    "skip_sweep": [],     # fn(con, me) -> True: skip the inactivity sweep (a paused board).
+    "before_export": [],  # fn(con): runs before the dashboard files are written, after every command.
+    "after_export": [],   # fn(con): runs after they are written.
+}
+REPLACE = {               # one whole replacement each; None means this file's (or board_extra's) own
+    "waiting_reviews": None,  # fn(tasks, me): the reviews an agent may take
+    "render_status": None,    # fn(con): the status screen (board_v3's compact one)
+    "chain": None,            # fn(con, me): what an agent gets after finishing work (board_extra.chain)
+}
+
+
+def add_hook(name, fn):
+    HOOKS[name].append(fn)
+
+
+def set_hook(name, fn):
+    if name not in REPLACE:
+        raise KeyError(name)
+    REPLACE[name] = fn
+
+
+def add_held(status):
+    """A status that keeps a task's files reserved (board_extra adds 'incomplete')."""
+    global HELD
+    if status not in HELD:
+        HELD = tuple(HELD) + (status,)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks(
   id TEXT PRIMARY KEY, n INTEGER, title TEXT NOT NULL, note TEXT DEFAULT '',
@@ -218,6 +260,10 @@ def dependants(tid, tasks):
 
 
 def state_of(t, tasks):
+    for fn in HOOKS["state"]:
+        s = fn(t, tasks)
+        if s:
+            return s
     s = t["status"]
     if s == "done":
         return "DONE"
@@ -245,7 +291,9 @@ def active_task(tasks, name):
 
 def waiting_reviews(tasks, me):
     # Modules another agent finished that wait for a tester, oldest first.
-    out = [t for t in tasks.values() if t['status'] == 'review' and t['owner'] != me]
+    if REPLACE["waiting_reviews"]:
+        return REPLACE["waiting_reviews"](tasks, me)
+    out =[t for t in tasks.values() if t['status'] == 'review' and t['owner'] != me]
     return sorted(out, key=lambda t: t['stage_at'] or 0)
 
 
@@ -327,6 +375,10 @@ def dep_label(t, tasks):
 
 
 def who_label(t, seen):
+    for fn in HOOKS["who"]:
+        s = fn(t, seen)
+        if s:
+            return s
     if t["status"] == "claimed":
         s = "%s, %s" % (t["owner"], ago(t["claimed_at"]))
         last = seen.get(t["owner"])
@@ -364,6 +416,14 @@ def add_event(con, actor, kind, task="", **detail):
 
 
 def event_core(ev, tasks):
+    for fn in reversed(HOOKS["event_text"]):
+        s = fn(ev, tasks)
+        if s:
+            return s
+    return _event_core(ev, tasks)
+
+
+def _event_core(ev, tasks):
     a, k, tid = ev["actor"], ev["kind"], ev["task"]
     d = json.loads(ev["detail"] or "{}")
     t = tasks.get(tid)
@@ -406,7 +466,10 @@ def indented(text, pad="    "):
 
 def ping_text(ev, tasks, me):
     """What another agent's move means for the agent reading it."""
-    return indented(_ping_text(ev, tasks, me))
+    s = indented(_ping_text(ev, tasks, me))
+    for fn in HOOKS["ping_line"]:
+        s = fn(s, ev, tasks, me)
+    return s
 
 
 def _ping_text(ev, tasks, me):
@@ -466,6 +529,17 @@ def _ping_text(ev, tasks, me):
 
 
 def collect_pings(con, me):
+    for fn in HOOKS["before_pings"]:
+        fn(con, me)
+    if any(fn(con, me) for fn in HOOKS["skip_pings"]):
+        return []
+    evs = _collect_pings(con, me)
+    for fn in HOOKS["pings"]:
+        evs = fn(evs, con, me)
+    return evs
+
+
+def _collect_pings(con, me):
     row = con.execute("SELECT last_event FROM agents WHERE name=?", (me,)).fetchone()
     last = row["last_event"] if row else 0
     top = con.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
@@ -488,7 +562,10 @@ def table(headers, rows):
     return "\n".join(line.rstrip() for line in out)
 
 
-def render_status(con):
+def render_status(con, plain=False):
+    """The status screen; plain=True: this file's own table, even when another one replaces it."""
+    if REPLACE["render_status"] and not plain:
+        return REPLACE["render_status"](con)
     tasks = all_tasks(con)
     seen = seen_map(con)
     head = "BOARD  %s %s" % (clock(time.time()), TZ_NAME)
@@ -1149,12 +1226,15 @@ def build_html(con):
 
 
 def dump_state(con):
-    return {
+    d = {
         "saved_at": time.time(),
         "tasks": [dict(r) for r in con.execute("SELECT * FROM tasks ORDER BY n")],
         "agents": [dict(r) for r in con.execute("SELECT * FROM agents")],
         "events": [dict(r) for r in con.execute("SELECT * FROM events ORDER BY id DESC LIMIT 300")][::-1],
     }
+    for fn in HOOKS["saved_state"]:
+        d = fn(d)
+    return d
 
 
 def export_all(con):

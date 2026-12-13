@@ -166,6 +166,8 @@ def task_activity(t, seen):
 
 def sweep(con, me):
     """Open tasks whose agent went quiet. Runs at the start of every board command and every 30 s in `board serve`."""
+    if any(fn(con, me) for fn in core.HOOKS["skip_sweep"]):
+        return []
     limit = INACTIVE_MINUTES * 60
     now = time.time()
     tasks = core.all_tasks(con)
@@ -449,6 +451,8 @@ def after_claim(con, me):
     if mine and mine["status"] == "claimed":
         snapshot_task(con, mine)
         print_takeover(mine, me)
+    for fn in core.HOOKS["after_claim"]:
+        fn(con, me)
 
 
 def auto_pick(con, me, waiting_rev, incomplete, ready):
@@ -474,6 +478,8 @@ def auto_pick(con, me, waiting_rev, incomplete, ready):
 
 def chain(con, me):
     """After a task is finished the agent gets the free tasks and, by default, the next one already claimed."""
+    if core.REPLACE["chain"]:
+        return core.REPLACE["chain"](con, me)
     if not me or me == "owner":
         return
     tasks = core.all_tasks(con)
@@ -700,10 +706,14 @@ def cmd_serve(con, a, me):
 
 
 def export_dashboard(con):
+    for fn in core.HOOKS["before_export"]:
+        fn(con)
     import board_web
     board_web.core = core
     board_web.extra = sys.modules[__name__]
     board_web.write_static(con)
+    for fn in core.HOOKS["after_export"]:
+        fn(con)
 
 
 # ------------------------------------------------------------------ usage log
@@ -805,29 +815,28 @@ def cmd_usage(con, a, me):
 # ------------------------------------------------------------ hooks into board.py
 
 def patch_core():
-    """Teach the core about the INCOMPLETE state without editing the other agent's functions."""
+    """Teach the core about the INCOMPLETE state through its hooks."""
     core.RANK.setdefault("INCOMPLETE", -1)
-    if "incomplete" not in core.HELD:
-        core.HELD = tuple(core.HELD) + ("incomplete",)
-    orig_state, orig_who = core.state_of, core.who_label
-    orig_event, orig_ping = core.event_core, core.ping_text
+    core.add_held("incomplete")
 
     def state_of(t, tasks):
-        return "INCOMPLETE" if t["status"] == "incomplete" else orig_state(t, tasks)
+        return "INCOMPLETE" if t["status"] == "incomplete" else None
 
     def who_label(t, seen):
         if t["status"] == "incomplete":
             return "left by %s %s - open for takeover" % (t["prev_owner"] or "?", core.ago(t["incomplete_at"]))
-        return orig_who(t, seen)
+        return None
 
     def event_core(ev, tasks):
-        return event_text(ev, tasks, json.loads(ev["detail"] or "{}")) or orig_event(ev, tasks)
+        return event_text(ev, tasks, json.loads(ev["detail"] or "{}"))
 
-    def ping_text(ev, tasks, me):
-        s = orig_ping(ev, tasks, me)
+    def ping_text(s, ev, tasks, me):
         return s if me == "owner" else core.indented(s + ping_hint(ev, tasks, me, core.active_task(tasks, me)))
 
-    core.state_of, core.who_label, core.event_core, core.ping_text = state_of, who_label, event_core, ping_text
+    core.add_hook("state", state_of)
+    core.add_hook("who", who_label)
+    core.add_hook("event_text", event_core)
+    core.add_hook("ping_line", ping_text)
 
 
 def register(sub, cmd):

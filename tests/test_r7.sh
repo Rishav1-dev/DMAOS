@@ -526,5 +526,30 @@ if want nogit; then
   bfresh
   no "with git set up there is no such line" "$(BOARD_GIT_NOTICE=1 $B status --as A1 2>&1)" "Git is not set up"
 fi
+if want order; then
+  echo "== a finished round drops its held copy before the tasks are done (the next review never reuses it)"
+  OUT=$(cd "$SRC" && python3 -I - <<'PY' 2>&1
+import sys
+sys.path.insert(0, ".")
+import board_git as g
+steps = []
+g.enabled = lambda: True
+g.call = lambda op, **kw: steps.append(op) or {"manifest": {"files": {"lib/a.py": "x"}}, "hash": "abc", "state": "pushed",
+                                               "commit": "c", "result": "synced", "files": []}
+g.record = lambda *a, **kw: None
+g.message_for = lambda *a: "m"
+close = lambda result: steps.append("close")
+g.pushes = lambda: False
+g.merge_local(None, "A1", ["TA1"], "A", close)
+print("merge:", " ".join(steps))
+steps.clear()
+g.pushes = lambda: True
+g.ship(None, "A1", ["TA1"], "A", approved=True, close=close)
+print("push:", " ".join(s for s in steps if s in ("drop", "close")))
+PY
+)
+  ok "merge without git: drop, then close" "$OUT" "^merge: .*drop close$"
+  ok "push with git: drop, then close" "$OUT" "^push: drop close$"
+fi
 echo "$FAILS failed"
 [ $FAILS = 0 ]
