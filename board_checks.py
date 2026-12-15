@@ -35,7 +35,7 @@ def open_disputes(con):
 
 def disputed_tasks(con):
     """The tasks with a check under an open dispute."""
-    return {d["n"] for d in open_disputes(con)}
+    return {d["task"] for d in open_disputes(con)}
 
 
 def check_alerts(con):
