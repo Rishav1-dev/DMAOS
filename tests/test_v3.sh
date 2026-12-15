@@ -1000,6 +1000,26 @@ $B check add T1 "fine" --cmd "true" --as owner >/dev/null
 $B submit T1 --result r --as A1 >/dev/null 2>&1
 ok "the review sheet says to fail code bent to fit a check" "$($B test T1 --as A2)" "fail code that only exists to pass a check"
 unset BOARD_AUTO_NEXT
+
+echo "== a disputed check does not hold back its module's review (run 7, 2026-12-15)"
+# TW2's check needs TW1's code, which only lands once TW1's review merges it, while the module's review waits for
+# TW2: each waits for the other. The dispute says the check cannot pass yet, so the review goes ahead.
+fresh; export BOARD_AUTO_NEXT=0
+mkdir -p $T/proj/lib/w
+$B module add W --paths lib/w/ --as owner >/dev/null
+$B add "Map" --module W --files lib/w/map.py --as owner >/dev/null
+$B add "Path" --module W --files lib/w/path.py --as owner >/dev/null
+$B check add TW2 "path finds the map" --cmd "false" --as owner >/dev/null
+$B claim TW1 --as A1 >/dev/null; printf 'M = 1\n' > $T/proj/lib/w/map.py
+$B submit TW1 --result "map" --as A1 >/dev/null
+$B claim TW2 --as A2 >/dev/null; printf 'P = 1\n' > $T/proj/lib/w/path.py
+$B submit TW2 --result "path" --as A2 >/dev/null 2>&1
+ok "a task still being worked on holds back its module's review" "$($B test W --as A3)" "not ready for review yet: still open TW2"
+$B check dispute TW2 1 "it imports lib/w/map.py, which is TW1's and only lands once TW1 is reviewed" --as A2 >/dev/null
+no "with its check disputed, the module's review is offered to a free agent" "$($B wait --timeout 4 --as A3)" "Still nothing for you"
+no "... and the free agent can take it" "$($B test W --as A3)" "REFUSED"
+no "... the disputed task is not part of that review" "$($B status --full --as owner)" "TW2 .*TESTING"
+unset BOARD_AUTO_NEXT
 echo "FAILED CHECKS: $FAILS"
 rm -rf $T
 [ $FAILS -eq 0 ]

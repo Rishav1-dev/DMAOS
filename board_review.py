@@ -36,14 +36,17 @@ def resolve_module(con, raw):
     return None
 
 
-def review_ready(tasks, mod):
+def review_ready(tasks, mod, disputed=()):
     """A module goes to review once none of its open tasks is in progress or ready to start (blocked ones do not
-    hold it back, so a cross-module dependency cannot deadlock it). One review of a module at a time."""
+    hold it back, so a cross-module dependency cannot deadlock it). One review of a module at a time.
+    A task whose check is disputed (disputed: task ids) does not hold it back either: that check may need code
+    that only lands once this review merges it, and the two would wait for each other."""
     group = [t for t in tasks.values() if t["module"] == mod]
     if not any(t["status"] == "review" for t in group) or any(t["status"] == "testing" for t in group):
         return False
     pickable = {t["id"] for t in core.pick_ready(tasks)}
-    return not any(t["status"] in ("claimed", "incomplete") or t["id"] in pickable for t in group)
+    return not any((t["status"] in ("claimed", "incomplete") and t["id"] not in disputed) or t["id"] in pickable
+                   for t in group)
 
 
 REVIEW_GRACE_SECONDS = float(os.environ.get("BOARD_REVIEW_GRACE_SECONDS", "30"))
@@ -98,6 +101,7 @@ def _author_review(tasks, mod, me):
         return author_review(con, tasks, mod, me)
     finally:
         con.close()
+
 
 
 def patch_flow():
@@ -181,8 +185,8 @@ def module_test(con, me, mod):
         mine = core.active_task(tasks, me)
         if mine:
             raise core.Refuse("you are still on %s. Finish it first, then review." % mine["id"])
-        if not review_ready(tasks, mod):
-            open_ = [t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("todo", "claimed", "incomplete")]
+        if not review_ready(tasks, mod, board_checks.disputed_tasks(con)):
+            open_ =[t["id"] for t in core.sorted_tasks(tasks) if t["module"] == mod and t["status"] in ("todo", "claimed", "incomplete")]
             raise core.Refuse("module %s is not ready for review yet%s" % (mod, (": still open " + ", ".join(open_)) if open_ else ""))
         why = None
         if me in split_authors(tasks, mod):

@@ -33,6 +33,11 @@ def open_disputes(con):
                        "WHERE d.closed IS NULL ORDER BY d.id").fetchall()
 
 
+def disputed_tasks(con):
+    """The tasks with a check under an open dispute."""
+    return {d["n"] for d in open_disputes(con)}
+
+
 def check_alerts(con):
     """For the owner (2026-12-09, bench run 4): checks an agent disputes, and tasks stuck on one check that keeps
     failing (an agent that will not bend its code to a wrong check, and says nothing, stops here)."""
