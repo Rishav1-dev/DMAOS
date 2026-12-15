@@ -243,7 +243,7 @@ print(b.decode())"
     OUT=$(gs '{"op": "prepare-test", "files": ["lib/new.py"], "source": "shared"}')
     ok "prepare-test answers with a run id" "$OUT" '"run": "[0-9a-f]\{16\}"'
     RID=$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["run"])')
-    RUN="import sys; sys.path.insert(0, '$SRC'); import board_v3; print(board_v3.sandbox_run(sys.argv[2:], float('5'), run=sys.argv[1] or None))"
+    RUN="import sys; sys.path.insert(0, '$SRC'); import board_checks; print(board_checks.sandbox_run(sys.argv[2:], float('5'), run=sys.argv[1] or None))"
     R() { BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" "$@" 2>&1; }
     ok "a check with a run sees the test copy" "$(R $RID cat lib/new.py)" "(0, 'NEW = 2"
     ok "a check with a run works in its own work dir" "$(R $RID pwd)" "/runs/$RID/work-"
@@ -262,7 +262,7 @@ print(b.decode())"
     no "the service log holds no token" "$(cat $S/boardd.log)" "not-a-real-token-123"
     ok "the service log records git ops" "$(cat $S/boardd.log)" "git op=commit-push"
     echo "== service: a reviewer's copy through the runner (R9)"
-    RV="import sys, json; sys.path.insert(0, '$SRC'); import board_v3; print(board_v3.runner_call(json.loads(sys.argv[1]), 5))"
+    RV="import sys, json; sys.path.insert(0, '$SRC'); import board_rounds; print(board_rounds.runner_call(json.loads(sys.argv[1]), 5))"
     RVC() { BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RV" "$1" 2>&1; }
     RID2=$(gs '{"op": "prepare-test", "files": ["lib/new.py"], "source": "shared"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["run"])')
     OUT=$(RVC "{\"argv\": [\"sh\", \"-c\", \"cat lib/new.py; echo HACK > lib/new.py; id -un; pwd\"], \"timeout\": 5, \"review\": \"A\", \"run\": \"$RID2\"}")

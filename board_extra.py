@@ -50,7 +50,7 @@ def v3():
         import board_identity
         import board_v3
         board_identity.core = core
-        board_v3.core, board_v3.extra, board_v3.identity = core, sys.modules[__name__], board_identity
+        board_v3.connect(core, sys.modules[__name__], board_identity)
         _V3.append(board_v3)
     return _V3[0]
 

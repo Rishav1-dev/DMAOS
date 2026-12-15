@@ -131,7 +131,7 @@ print(s.recv(4096)[5:].decode())")
   ok "an ID an agent puts in the request is ignored (the owner credential does not work from an agent)" "$out" "REFUSED"
   ok "root through the service with the owner credential is the owner" "$(BOARD_OWNER_ID=$SOWN $C whoami --as owner)" "^owner"
   ok "root without --as gets the read-only view" "$($C status)" "."
-  RUN="import sys; sys.path.insert(0, '$SRC'); import board_v3; print(board_v3.sandbox_run(sys.argv[1:], float('3')))"
+  RUN="import sys; sys.path.insert(0, '$SRC'); import board_checks; print(board_checks.sandbox_run(sys.argv[1:], float('3')))"
   ok "checks run as the sandbox user (nobody here)" "$(BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" id -un)" "(0, 'nobody"
   ok "a check that runs too long is stopped" "$(BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" sleep 10)" "(124, 'timed out"
   ok "a check sees a clean environment (no ID)" "$(BOARD_RUNNER=$S/runner/runner.sock BOARD_PRESENTED_ID=x python3 -c "$RUN" env)" "CI=1"

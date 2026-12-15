@@ -207,7 +207,7 @@ users() {
 
 # ------------------------------------------------------------------ code, database, config
 
-CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
+CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_who.py board_backup.py board_status.py board_flow.py board_checks.py board_review.py board_rounds.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
 
 stage_code() {  # dest
   mkdir -p "$1/setup" "$1/dashboard"
