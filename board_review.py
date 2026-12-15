@@ -103,18 +103,27 @@ def _author_review(tasks, mod, me):
         con.close()
 
 
+def _disputed_tasks():
+    con = core.connect()
+    try:
+        return board_checks.disputed_tasks(con)
+    finally:
+        con.close()
+
 
 def patch_flow():
     def waiting_reviews(tasks, me):
         """Reviews me may take, oldest first. A module with split work is reviewed whole: never by one of its authors
         while a third agent could (author_review)."""
-        out, why = [], {}
+        out, why, disputed = [], {}, None
         for t in sorted([t for t in tasks.values() if t["status"] == "review"], key=lambda t: t["stage_at"] or 0):
             if any(x["split_of"] == t["id"] and x["status"] not in ("review", "testing", "passed", "done")
                    for x in tasks.values()):
                 continue  # a split parent is reviewed with its pieces, once every piece is submitted
             mod = t["module"]
-            if mod and not review_ready(tasks, mod):
+            if mod and disputed is None:
+                disputed = _disputed_tasks()
+            if mod and not review_ready(tasks, mod, disputed):
                 continue
             if mod and me and me in split_authors(tasks, mod):
                 if mod not in why:
