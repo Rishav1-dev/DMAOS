@@ -10,3 +10,4 @@ docs/
 vscode/
 agent/
 *.md
+!README.md

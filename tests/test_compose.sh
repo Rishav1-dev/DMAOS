@@ -49,6 +49,7 @@ if want files; then
   for x in "tests/" "docs/" "vscode/" "agent/" "state.json" "board.html" "TASKS.md" "\.git" "__pycache__"; do
     ok "the image leaves out $x" "$I" "^$x"
   done
+  ok "... and every other doc but the README" "$I" "^!README.md$"
   ok "agent/.mcp.json points at the compose container" "$(cat $SRC/agent/.mcp.json)" '"dmaos", "dmaos-connect"'
 fi
 

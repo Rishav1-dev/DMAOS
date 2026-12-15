@@ -1,0 +1,92 @@
+# History
+
+How DMAOS grew from a shared to-do list for two agents into an enforced, self-installing orchestration system. Each stage lists what was built, what was measured, and what went wrong and changed the design.
+
+## Where it started
+
+- Two AI agents shared one project in a Docker container, coordinating by hand through a shared notes file.
+- They took the same task, skipped dependencies, edited the same files and skipped testing.
+- The fix had to be a shared authority that both agents use and neither can talk its way around.
+
+## Stage 1: the core board (Nov 11 to 13, 2026)
+
+- **Built:**
+  - `board.py`, one Python file on SQLite with atomic claims
+  - dependency order and file ownership
+  - locks, pings between agents
+  - generated views (`TASKS.md`, `board.html`, `state.json`)
+- **Review flow:** submit, test by the other agent, pass or fail, push.
+
+## Stage 2: the extension layer (Nov 13 to 14)
+
+- **Takeover:** a task silent for 10 minutes is reopened, and the taking-over agent leaves a takeover comment.
+- **Auto-next:** the next task is handed over after finishing.
+- **Board-recorded diffs:** agents spend no tokens on them and cannot misreport them.
+- **Other additions:** a commit guard, an audit command, and the first dashboard with a Diffs page.
+- **Design lesson:** the commit hook belonged to the project's secret scanning and was changed only with explicit approval.
+
+## Stage 3: identity, modules, checks and measurement (Nov 14 to 25)
+
+- **Isolation spike:** 40 of 40 checks passed. Agents running as separate Linux users can't read the board's database or code. That became the basis of the security model.
+- **Built:**
+  - IDs (`board_identity.py`)
+  - owner-only flags and a signed state backup
+  - task briefs, modules, one-ping offers
+  - owner-approved acceptance checks run by the board
+  - a usage log to measure the board itself
+- **Incident:** a container restart brought back an older `board.py` and silently dropped three hooks. They were re-applied and verified by hash, and the code moved to its own repository.
+- **Benchmarks:**
+  - The first runs were too small to mean anything: 6 small tasks cost 2.14x the tokens of one agent and 5.6x the time.
+  - Larger jobs and a cheaper flow followed: the brief at claim time, checks run at submit, review per module, `board wait` instead of polling, batch claims. Tokens dropped from 2.65x to 1.66x on a 28-task run.
+- **Estimates and balance:** the board estimates each task's effort and shares the work out up front. An overrunning task can be split into independent pieces.
+
+## Benchmark result (Nov 26)
+
+- On a big job (10 library reimplementations, each checked against the real library), **two warm, lean agents used 1.05x the tokens of one agent and took 0.75x the time.**
+- The benchmark phase was then closed. What remained was enforcement, delivery and installation.
+
+## Stage 4: enforced identity (Nov 26)
+
+- Each agent is its own Linux user. A root service learns every caller from the kernel and checks it against a hidden ID the agent never sees.
+- Checks run as a separate `sandbox` user. Sub-agents form families under their parent.
+- The container was recreated with Docker volumes instead of a host folder mount.
+
+## Stage 5: planning phase and owner commands (Nov 27)
+
+- **Planning:** a new board starts in planning. An agent writes the plan, and the owner approves it before any task exists.
+- **Owner commands** under `board … --owner`, with `board help --owner` and `board help --agent`.
+- **Smaller additions:** a VS Code guard for the owner, private home folders, and a forced claim for the owner (whose work still goes to an agent's review).
+
+## Stage 6: the board commits and pushes (Nov 27 to 28)
+
+- **How it works:**
+  - The board runs approved checks on a merged test copy, holds the reviewed bytes, commits them in its own copy of the repository under the owner's name, and pushes with a token only one service user can read.
+  - Sensitive files wait for the owner, and failed pushes are held for a retry.
+- **Live trial on a throwaway repository:** two modules reviewed and pushed, one of them after the owner approved a sensitive file.
+- **Bugs the trial found, all fixed test-first:**
+  - lost default users on an older configuration
+  - a project copy cloned with the wrong owner
+  - tests that read the live project registry
+
+## Stage 7: several projects, notifications and a clearer CLI (Nov 28)
+
+- **Several projects:** one active at a time. A paused project's clock stops and its folder is read-only. Agents hear about a switch on their next command, with no extra turn.
+- **Desktop notifications** from the dashboard page, for events that need or interest the owner.
+- **Mistyped commands** print one plain line and where the help is.
+
+## Stage 8: an MCP server and a one-command install (Nov 28 to 29)
+
+- **Policy:** DMAOS handles no AI credentials. The user signs in to their own AI tool, one account with many sessions. Provider terms were checked on the official pages.
+- **DMAOS became an MCP server:**
+  - One terminal is one agent.
+  - `dmaos-connect` picks the agent by itself, and a dropped agent holding work comes back as itself.
+  - The AI tool's own PC tools are switched off by the agent folder's settings.
+  - Five tools instead of a third-party terminal helper's 25.
+  - A live trial on a real Claude plan passed: two agents, the PC wall held, a review caught a real problem, and a dropped agent came back mid-review.
+- **One-command install:** `docker compose up -d`, hardened like the hand-made container, with four named volumes so nothing is lost when the container is recreated. Tested on Windows from a fresh folder.
+- **Bugs found and fixed on the way:**
+  - two sessions starting at the same moment could get the same agent
+  - shared folders didn't keep their group for new files
+  - agents' files weren't writable by the other agents
+  - a wrong saved token couldn't be fixed by re-running the setup
+  - the project clone couldn't read the board's copy

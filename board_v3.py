@@ -1,7 +1,7 @@
 """board_v3 - the wiring of the board's newer features: it hands the running board to the parts below, adds their
 hooks and registers their commands. MIT License (see LICENSE).
 
-The parts:
+The parts (the step numbers match docs/HISTORY.md):
   board_who.py     who is acting: who() / require_owner(), owner-only flags, sibling and solo agents (step 2)
   board_backup.py  the signed state backup (step 2)
   board_status.py  compact output: one table of rewrite rules, BOARD_VERBOSE=1 switches it off (step 4)

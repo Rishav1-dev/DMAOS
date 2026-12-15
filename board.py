@@ -945,7 +945,7 @@ def cmd_pass(con, a, me):
         add_event(con, me, 'pass', t['id'], note=a.note or '')
     say('%s PASSED %s (%s)' % (me, t['id'], t['title']))
     files = jl(t['changed']) or jl(t['files'])
-    print('PASSED %s (%s). Push it now:' % (t['id'], t['title']))
+    print('PASSED %s (%s). Push it now (rules: the README.md next to board.py):' % (t['id'], t['title']))
     print('  1. board lock git --as %s' % me)
     print('  2. git add ONLY these files: %s' % ' '.join(files))
     print('  3. plain one-line commit message (no Co-authored-by, no tool credit), git pull --rebase, git push')

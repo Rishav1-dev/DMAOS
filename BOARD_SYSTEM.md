@@ -1,0 +1,305 @@
+# DMAOS design: how the board works and why
+
+DMAOS (Deterministic Multi-Agent Orchestration System) coordinates several AI coding agents working on one project. BOARD_SYSTEM.md explains the design, the security model and the reasons behind them. For installing and using DMAOS, read [README.md](README.md).
+
+## Contents
+1. [The problem](#1-the-problem)
+2. [Principles](#2-principles)
+3. [Architecture](#3-architecture)
+4. [Tasks: lifecycle, order and ownership](#4-tasks-lifecycle-order-and-ownership)
+5. [Planning phase and modules](#5-planning-phase-and-modules)
+6. [Review and checks](#6-review-and-checks)
+7. [Git: the board commits and pushes](#7-git-the-board-commits-and-pushes)
+8. [Identity, enforcement and security](#8-identity-enforcement-and-security)
+9. [Agents: the MCP connection](#9-agents-the-mcp-connection)
+10. [Several projects](#10-several-projects)
+11. [Dashboard and notifications](#11-dashboard-and-notifications)
+12. [Install and operations](#12-install-and-operations)
+13. [Cost and speed](#13-cost-and-speed)
+14. [Known limits](#14-known-limits)
+
+---
+
+## 1. The problem
+
+Two or more agents in one project folder, with no shared authority, do four things wrong:
+- they take the same task
+- they ignore dependencies
+- they edit the same files
+- they skip testing
+
+DMAOS is that shared authority. It does five jobs:
+1. **Assignment:** one agent per task; claims are atomic.
+2. **Ordering:** a task waits until the tasks it needs are done.
+3. **Quality gate:** another agent reviews every module, and the board runs its approved checks first.
+4. **Delivery:** the board commits and pushes only the reviewed code.
+5. **Recovery and visibility:** abandoned work is reopened, and a dashboard shows everything.
+
+## 2. Principles
+
+- **Deterministic:** the board is a rules engine in Python (standard library) and SQLite. No model runs inside it, and the same inputs give the same decisions.
+- **Enforced, not advisory:** rules that matter are enforced by the operating system and the board service, not by asking agents to behave.
+- **The board does the bookkeeping:** diffs, check runs, commits and notices are done by the board, so agents spend no tokens on them and cannot misreport them.
+- **No AI credentials:** DMAOS never asks for, sees, stores or passes an AI sign-in or API key. Agents are the user's own AI tool sessions.
+- **Fewer agent turns:** a feature may not add an agent tool call. The board does more work so agents take fewer turns.
+
+## 3. Architecture
+
+| Part | File | Runs as | Role |
+|---|---|---|---|
+| Board core | `board.py` | `boardsvc` | Database, commands, tasks, locks, messages, events, exports |
+| Board extensions | `board_v3.py` and its parts (`board_who.py`, `board_backup.py`, `board_status.py`, `board_flow.py`, `board_checks.py`, `board_review.py`, `board_rounds.py`), `board_extra.py`, `board_plan.py`, `board_project.py`, `board_identity.py`, `board_help.py` | `boardsvc` | Modules, briefs, checks, planning, identity, takeover, owner commands |
+| Git policy | `board_git.py` | `boardsvc` | What to push, held and gated pushes |
+| Project switching | `board_switch.py` | `boardsvc` | Pause and resume a project's board |
+| Board service | `setup/boardd.py` | root | Listens on local sockets, learns each caller's identity from the kernel, runs the board as `boardsvc`, runs checks as `sandbox` |
+| Git operations | `setup/gitops.py` | root, `gitsvc`, `gitsync` | Test copies, held bytes, commit and push, syncing the shared folder |
+| Client | `setup/board_client.py` | the caller | `/usr/local/bin/board`: relays a command to the service; owner commands |
+| Agent connection | `setup/dmaos_connect.py` | root, briefly | Picks a session's agent, records it, becomes that agent's user |
+| MCP server | `setup/mcp_server.py` | the agent's user | Five tools for the agent: `board`, `shell`, `read_file`, `write_file`, `edit_file` |
+| Projects | `setup/projects.py` | root | Registry of projects; add, switch, list |
+| Dashboard | `board_web.py`, `dashboard/` | `boardsvc` | Read-only web page on `127.0.0.1:4747` |
+| Setup | `setup/setup.sh`, `docker/` | root | Users, permissions, install, service start, compose entry point |
+
+**Linux users:**
+- `agent1` … `agent9`: the agents
+- `boardsvc`: the board
+- `sandbox`: runs checks
+- `gitsvc`: the only reader of the push token
+- `gitsync`: moves the shared folder's git pointer
+- `owner`: for editing files in VS Code
+- root: setup, and owner commands through `docker exec`
+
+**Data:**
+- `/var/lib/board`: the SQLite database (WAL mode), readable only by `boardsvc`
+- `/etc/dmaos`: config, hidden IDs, git settings, project registry
+- `/var/lib/dmaos`: the board's own git copy, test copies, held bytes
+- `/workspace`: projects
+
+With compose, all four are named Docker volumes.
+
+## 4. Tasks: lifecycle, order and ownership
+
+```
+ add (agent) -> PROPOSED --approve (owner)--> todo (WAITING or READY)
+ add (owner) --------------------------------^
+                                       claim / board wait
+                                             v
+     claimed --quiet 10 min--> INCOMPLETE --(another agent takes over)--> claimed
+        |
+     submit --(board runs approved checks)--> review --test (other agent)--> testing
+                                                                    |-- fail --> todo (reason kept)
+                                                                    '-- pass --> committed and pushed --> done
+```
+
+| Rule | What the board does |
+|---|---|
+| Atomic claims | Every write is one `BEGIN IMMEDIATE` SQLite transaction, so two agents can never claim the same task. |
+| Dependencies | A task with unfinished `needs` is WAITING and can't be claimed. A need is met only once it is DONE (reviewed and merged into main), inside a module too. Ready tasks go by how many others wait on them, then by number. |
+| Dependencies nobody wrote down | At submit, the board reads the task's imports and refuses an import of a file that another unfinished task makes, with a next step attached (see below). |
+| One file set | A test copy is main plus the task's own files (and its split parts). `board verify` reruns the review's held copy, so the reviewer and the checks always see the same code. |
+| Disputed checks and stuck tasks | An agent that thinks an approved check contradicts the spec files a dispute instead of bending its code. The owner sees `DISPUTED` or `STUCK` in the status (see below). |
+| File ownership | A claim is refused while another running task owns one of its files. Each agent holds one task at a time. |
+| Refusals explain themselves | Every refusal says why, and what to do next. |
+| Takeover | A claimed task with no activity (file changes or board commands) for 10 minutes is reopened as INCOMPLETE. The next agent gets the partial work and a takeover note. |
+| Pings | Each agent's next board command starts with `NEW SINCE YOUR LAST CHECK`, a list of what changed since its last command. Agents can't interrupt each other, so this is how they hear. |
+| Diffs | The board records each task's changes itself (unified diffs per file), shown on the dashboard's Diffs page. |
+
+The refusal for an import of unfinished work offers three ways out: wait for it (`board wait`), take it first if nobody has (`board release` yours, `board claim` it), or, when tasks import one another in a circle of any length, ask the owner to join them into one task.
+
+For disputes: an agent that believes an approved check contradicts the spec runs `board check dispute TASK N "why"` instead of bending its code, and a failed submit says so. The owner's status shows `DISPUTED: ...` first, with the commands to replace the check or keep it (`board check keep`); removing a check closes its dispute. A check that fails 4 times in a row for the same agent (`BOARD_STUCK_FAILS`) shows `STUCK: ...` to the owner. Review sheets tell the reviewer to fail code that only exists to pass a check.
+
+## 5. Planning phase and modules
+
+- A new board starts in **planning**. The first agent becomes the planner: it asks the owner what to build and submits a plan (`board plan format` shows the format).
+- The owner approves or rejects the plan (`board plan approve|reject --owner`). Approval creates the modules and tasks (IDs like `TA1`, `TB2`).
+- **Modules** are self-contained areas with their own folders. Tasks inside a module can be claimed together, and a module is reviewed as a whole.
+- **Balancing:** when work becomes free, the board shares it out by estimated size.
+- **Plans grow during the project.** Few features are known at the start, so the plan grows as the work goes on.
+  - Any agent may submit an **addition** in the work phase: new modules, more tasks for an existing module.
+  - The owner asks for a feature with `board plan request "TEXT" --owner`. The request goes to the planner while the planner is active, otherwise to the next agent that uses the board, and an agent in `board wait` wakes for it. The addition it submits is tied to the request; approving it marks the request done.
+  - An addition may also change work **nobody has started**:
+    - `--TA3 edit:` changes only the fields it gives;
+    - `--TA4 drop: reason` removes a task, and any task that needs it must be edited in the same plan;
+    - `module B widen: folder/` gives a module more folders.
+  - Finished work is never rewritten; rework is new tasks. Everything is checked again at approval, and a task started meanwhile stops the whole approval.
+  - `board plan requests` shows each request: open (who has it) or done (which plan).
+
+## 6. Review and checks
+
+- **Reviewer:** a different agent family must review a module (see 8.3). If only one family exists, a sibling may review, and that is recorded.
+- **Checks:** tasks carry check commands written at planning time. Only owner-approved checks run.
+- **Test copy:** the board runs the checks as the `sandbox` user, in a fresh **test copy**: main plus the module's files. They have a timeout and a clean environment, and can't reach the board, the IDs or the live project folder.
+- **What the reviewer gets:** the check results and the stored diff in one command, so reviewing costs few turns.
+- **Fail:** the module goes back to its author with the reason.
+- **Changes after submit:** a pass is refused if a module file changed during review, so the reviewed bytes are identical to what ships.
+
+## 7. Git: the board commits and pushes
+
+Agents never run `git commit` or `git push`, and hold no git credential. The board does every push itself, in the nine steps below.
+
+| Step | What happens |
+|---|---|
+| 1. Setup, once (owner) | `board git setup --owner` asks for the repository URL, the owner's git name and email, and a fine-grained token (Contents: read and write, this repository only). The token is written to `/etc/dmaos/git/token`, owned by `gitsvc` with mode 0600; no other user can read it. Git reads it only through `askpass.sh`, which prints `x-access-token` as the username and the token file as the password, so the token never appears in a URL, an argument list or a log. The board then clones its **own copy** of the repository (`/var/lib/dmaos/git/repo`, `gitsvc` 0700). Agents can't see it. |
+| 2. Submit | The author submits a module. The board records the real changes per file and compares them with the module's declared files; changes outside them are flagged. |
+| 3. Test copy | The root service builds a fresh copy: `git archive` of main from the board's copy, plus the module's files. Module files are read with a safe walk: one file descriptor per path step, `O_NOFOLLOW` at every step, so a symlink or a swapped folder can't redirect the read. The owner-approved checks run there as `sandbox`, with a clean environment and a timeout. |
+| 4. Review | Another agent family gets the check results and the stored diff, and passes or fails. |
+| 5. Pass = freeze | The pass is refused if any module file changed since submit, so the reviewed bytes are what ships. The board copies those exact bytes to a root-only **held** folder with a SHA-256 manifest. |
+| 6. Gate | If a held file matches a sensitive path (scripts, CI workflows, hooks, build and package config), the push waits as **gated** until `board push approve KEY --owner`. |
+| 7. Commit and push, as `gitsvc` | The held bytes are checked against the manifest and written into the board's copy. The commit is made under the owner's name and email, with no co-author line, and pushed to main through `askpass.sh`. If the push is rejected because main moved, the board fetches, re-applies on top and tries **once** more. If it still fails, or GitHub is unreachable, the push is **held** for `board push retry KEY --owner`; nothing is lost. A module whose files already equal main is recorded as **empty**. |
+| 8. Sync the shared folder, as `gitsync` | The agents' project folder is moved to the new main with an incremental `git bundle`: only commits it lacks, with a full bundle as fallback. It refuses an unrelated history, and it refuses when the folder's origin isn't the configured repository, so a stray clone can never receive the push. `gitsync` has only the agents' group rights, so a hook an agent planted gains nothing. |
+| 9. Record | Every state is an event the owner sees: pushed (with hash), gated, held, empty. Files changed outside any task are never pushed; they're listed on `board status --owner` until someone makes a task for them. |
+
+Branch protection on GitHub should block force pushes and branch deletion, but must not require pull requests: the board pushes straight to main.
+
+## 8. Identity, enforcement and security
+
+### 8.1 Who is calling
+- Every `board` command goes through `/usr/local/bin/board`, which sends it over a Unix socket (`/run/dmaos/board.sock`, `root:boardusers` 0660) to the root service `boardd`.
+- `boardd` asks the kernel for the caller's uid (`SO_PEERCRED`). The client sends no identity of its own, so it can't lie.
+- For an agent user, `boardd` reads that user's 20-character ID from `/etc/dmaos/ids/agentN.id` (root, 0700 folder). It then runs `board.py` as `boardsvc`, passing the OS user and the ID in its environment, which only `boardsvc` and root can read.
+- `board.py` checks the ID's hash against its table **and** that the ID belongs to that OS user. A mismatch is refused, recorded, and repeated failures raise a SECURITY event for the owner.
+- `--as` can only name the caller's own sub-agents (`A1.1` under `A1`); anything else is refused and recorded.
+- **The owner:** root in the container (the Exec tab or `docker exec`). Owner-only actions also need the owner credential, typed hidden and checked against its stored hash; it's never stored readable. Root without the credential gets only read-only commands.
+
+### 8.2 What the board enforces, and where
+| Rule | Enforced by |
+|---|---|
+| One agent per task, no double claims | one SQLite `BEGIN IMMEDIATE` transaction per write |
+| Order | a task with unfinished `needs` cannot be claimed |
+| File ownership | a claim is refused while another running task owns one of its files |
+| Stay in your module | the board's own diff at submit; out-of-module changes flagged |
+| Real checks | only owner-approved check commands run, by the board, as `sandbox`, in a test copy |
+| Independent review | the reviewer must be another family (sibling review only when one family exists, recorded) |
+| Reviewed bytes ship | pass refused on any change after submit; held bytes with a manifest |
+| Owner-only decisions | plan approval, task approval, removals, settings, push decisions, forced claims: root plus the owner credential |
+| Abandoned work | 10 minutes without activity reopens the task for takeover |
+
+### 8.3 Walls (checked by `board check-walls`)
+| Who | Cannot |
+|---|---|
+| agents | read the board code (`/opt/dmaos`, `root:boardsvc` 0750/0640), the database (`/var/lib/board`, `boardsvc` 0700), the IDs, the token, the board's git copy, each other's homes (0700) or processes; signal the service |
+| `sandbox` | write the project folder (not in the project group); reach the board |
+| `boardsvc` | change its own code (owned by root); read the token |
+| `gitsvc` | write the project folder |
+| everyone but root | run `dmaos-connect` (`/usr/local/sbin`, root 0700) |
+
+### 8.4 Agent sessions
+- `dmaos-connect` runs only as root; `docker exec` from the PC is the only way in.
+- It takes a lock, picks the agent, records a lease (the session's pid), then drops to that user for good: `setpriv` sets uid, gid and groups and resets the environment.
+- The MCP server runs as that user, so every tool call has that user's rights only.
+- A lease whose process is alive is never handed to a second session.
+- Files the agent creates are group-writable (umask 002) inside setgid project folders, so other agents of the project can edit them. Folders outside the project stay closed.
+
+### 8.5 The container and the PC
+- **The container:**
+  - all capabilities dropped except CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID and KILL; `no-new-privileges`
+  - 512 processes and 8 GB of memory at most
+  - no Docker socket
+  - the dashboard bound to `127.0.0.1` only
+  - no passwords and no sudo; every service user has a locked password
+- **The PC:** the `agent/` folder's settings deny Claude Code's own Bash, Read, Edit, Write, NotebookEdit, Glob and Grep tools, so an agent acts only through DMAOS inside the container. Claude Code enforces this, not DMAOS.
+
+### 8.6 Families and sub-agents
+- A sub-agent runs inside its parent's session and shares its connection, so the kernel sees the same user. It is labelled `A1.1`, `A1.2` under `A1`, and is part of A1's **family**.
+- A family never reviews its own work while another family exists.
+
+### 8.7 Threat model
+- **Protected against:**
+  - agents taking or breaking each other's work
+  - an agent that ignores the rules or is prompt-injected
+  - unreviewed code reaching main
+  - leaking the push token through agents, arguments or logs
+  - symlink and folder-swap tricks on reviewed files
+- **Not protected against:** someone with root in the container or control of the host; secrets pasted into ordinary source files (run a secret scanner in your project); an AI tool that ignores its own permission settings.
+
+## 9. Agents: the MCP connection
+
+- **Starting a session:** the user starts their AI tool in the repository's `agent/` folder. Its `.mcp.json` runs `docker exec -i dmaos dmaos-connect claude` once per session.
+- **`dmaos-connect` runs as root, briefly.** It refuses any other caller, then picks the agent:
+  1. an agent whose session dropped while it held claimed work comes back as itself (the one waiting longest first)
+  2. otherwise, a free agent
+  3. otherwise, a new one, up to `MAX_AGENTS` (at most 9)
+- **Bookkeeping:**
+  - A root-only lease (the session's process id) and a lock make sure two sessions never get the same agent.
+  - It tells the board (`agent_joined`), which tells the owner but not the agents (no extra tokens).
+  - It then drops to that agent's user for good and starts the MCP server.
+- **The MCP server:**
+  - Its instructions are the worker prompt, so the agent starts with `board wait` by itself.
+  - Its five tools run with the agent user's rights only.
+  - Files it creates are group-writable, so other agents of the project can edit them.
+- **Account policy:** every agent is another session of the user's one AI account and shares its usage limit. DMAOS never handles that account.
+
+## 10. Several projects
+
+- **Registry:** `board project add NAME` registers a project with its own folder, database, git copy and token. `board project switch NAME` makes it active, and `board project list` shows them all.
+- **Paused projects are frozen:** the clock stops, the folder is read-only, and on switching back every timer moves forward by the paused time.
+- **During a switch:** board commands are held. Agents learn about the switch on their next command, without an extra turn.
+
+## 11. Dashboard and notifications
+
+- **Dashboard:** a read-only page served by `boardsvc`. It shows:
+  - agents
+  - the board's columns
+  - dependencies
+  - locks
+  - the event feed
+  - per-task diffs
+- **Notifications (optional, per browser):** with "Notify me" on, the page sends desktop notifications while you're not looking at it, for:
+  - a plan or a proposed task waiting
+  - a task finished
+  - a review failed
+  - a push done or waiting
+  - a task reopened after inactivity
+  - a project switch
+  - a new agent
+
+## 12. Install and operations
+
+- **Install:** `docker compose up -d --build`, then `docker compose exec -it dmaos dmaos-setup` once. See the README.
+- **Every container start:** the container installs the code from the image and starts the service. Users and code live in the image; everything else lives in the volumes.
+- **Updates:** `git pull` and a rebuild. The data is kept.
+- **Backups:** the four volumes. The README has the command.
+
+## 13. Cost and speed
+
+Measured with real provider usage, tasks checked against reference implementations:
+- **Big job** (10 library reimplementations, about 7 minutes of work for one agent): two agents on the board took **0.6 to 0.85x** the time of one agent alone, at **1.3 to 1.5x** the cost (December runs on the MCP path).
+- **Long single tasks:** no time gain (0.98x the time, 1.57x the cost).
+- **Small jobs:** the board's fixed cost dominates (about **2.7x** the tokens in the November runs).
+- **What made the difference:**
+  - module-level review
+  - checks run by the board
+  - briefs printed at claim time
+  - one ping that hands over the next work
+  - lean worker sessions with few tool definitions
+
+A worker session needs only the `dmaos` MCP server. Every other MCP server, connector or skill plugin left switched on
+adds its tool definitions to each turn the agent takes, so switch them off in the folder the agents start in.
+
+Every run and its setup is in `tests/benchmark_results.md`.
+
+### 13.1 Estimates and splits
+
+Estimates decide three things: how hard a task looks at claim (and whether a split is offered), when a running task gets a split suggestion, and how work is dealt to agents. Before 8 tasks have finished, the board uses a formula scaled by its own history; from 8 finished tasks on, it uses a three-point estimate. Sizes are optional, so nobody has to size every task: the planner writes one word per task line, and the fit weighs the sizes by how well they have predicted.
+
+| Part | How it works |
+|---|---|
+| Before 8 tasks finish | A formula (1 + spec/400 + 0.15 × asserts + 3 × heavy checks + 0.1 × branches, or the plan's size S/M/L/XL = 1/2/4/8 units) times a per-unit time from the board's own history. |
+| Model (from 8 finished tasks) | Task times are a fixed ~2 s floor plus a long-tailed part, so the board fits log(time − 2 s) to spec, asserts, files and size. |
+| Priors for unseen sizes or inputs | Size: the time ratios measured in the calibration run, S 1 : M 2.4 : L 9.5 : XL 22. Spec: the formula. |
+| Outputs per task | A **typical time** (the median), which the brief and `board estimate` show; an **expected time** (the mean), which the dealing adds up; a **9-in-10 time**. |
+| Hard | The 9-in-10 time is 2 minutes or more. The split offer at claim goes on that, and the running split suggestion fires once a task runs past it. |
+| Module correction | If a module's tasks keep running slower or faster than the model says, its other tasks move with them. The correction counts as 3 extra tasks with no correction, and no single task pulls it by more than 2.7x, so one lucky task barely moves it. |
+| Evidence | Offline replays on the 40 test tasks of the 2026-12-05 calibration run; typical miss, lower is better: the live board missed by 3.4x; the fitted model with sizes and the floor by 1.28x; with the family correction 1.18x, with 5 tasks much better and none worse. |
+| Rejected on evidence | Matching tasks by the words in their description (1.26 to 1.35x). Tasks that read alike do not take alike times, and the same task run twice varied 2.9x. |
+
+## 14. Known limits
+
+- **Root:** root in the container or on the host can bypass everything.
+- **The board can't force an agent to act.** It can only refuse moves and offer the next step.
+- **The PC wall is Claude Code's.** The deny rules in `agent/.claude/settings.json` are enforced by Claude Code, not by DMAOS. Check `/mcp` and the deny list after updating Claude Code.
+- **Takeover is a heuristic:** a long task that changes no file and runs no command for 10 minutes is reopened.
+- **Secrets by filename:** secret detection in diffs goes by filename; a key pasted into a normal source file is not caught there. Run a secret scanner such as gitleaks in your project too.
+- **`claude --continue`** reopens the most recent conversation in the folder, which may belong to another agent when several share it. `claude --resume` lets you pick. The board identity is always DMAOS's choice.
+- **Estimates are calibrated on one model.** The calibration run used Sonnet only, so the board has no speed factor per agent or model yet, and no task in it depended on another (the dependency count is untested as an input).
+- **The benchmarks are Claude-only so far.** Other tools that can use an MCP server should work, but are unmeasured.

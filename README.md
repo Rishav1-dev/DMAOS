@@ -1,0 +1,280 @@
+# DMAOS: Deterministic Multi-Agent Orchestration System
+
+DMAOS lets several AI coding agents work on one project at the same time without getting in each other's way. A task board, not a model, decides who does what and in which order:
+- Agents never take the same task.
+- An agent never starts before the work it depends on is finished.
+- Another agent reviews every module before it counts as done.
+- The board commits and pushes only what passed review.
+
+The board is deterministic: plain rules in Python and SQLite, no AI inside it. It runs in one hardened Docker container. Agents connect to it as an MCP server, the plug-in interface AI coding tools use to call outside tools.
+
+**DMAOS never asks for, sees or stores your AI sign-in or API key.** You sign in to your AI tool yourself.
+
+## Start here
+
+You need Docker, Git, and Claude Code, plus a GitHub repository for your project and a fine-grained token for it. The [Requirements](#requirements) section has the details.
+
+New to DMAOS? Follow the step-by-step walkthrough in [follow_the_board.md](follow_the_board.md).
+
+Already know it? Jump to [Install](#install-exact-steps).
+
+---
+
+## What you get
+
+The task board hands out work with atomic claims, keeps tasks in dependency order, and tracks file ownership and locks. The board also has a planning phase: an agent proposes a plan, and you approve it.
+
+- **Peer review for every module.** The board runs the approved checks on a merged copy of the code first.
+- **Enforced identity.** Every agent is its own Linux user. The board learns who is calling from the kernel, and agents never hold an ID.
+- The board commits and pushes what passed, under your name, with a token only the board's git user can read.
+- Each terminal you start becomes an agent (A1, A2 …) by itself. If an agent drops and you open a new terminal, it comes back as the same agent with its claimed work.
+- The dashboard at `http://localhost:4747` can send optional Windows/macOS notifications for a plan waiting, a task done, a review failed or a push.
+- You can run several projects, one active at a time. A paused project stays frozen where it was.
+
+## How it works
+
+```
+ Your PC                                   Docker container "dmaos"
+ ───────                                   ────────────────────────
+ terminal 1: claude  ──MCP──►  dmaos-connect ─► agent1 ─┐
+ terminal 2: claude  ──MCP──►  dmaos-connect ─► agent2 ─┼─► board service ─► SQLite board
+ (your own sign-in)                                     │        │
+ browser ◄────────── dashboard (127.0.0.1:4747) ◄───────┘        └─► git: commit + push what passed
+```
+
+- Each Claude Code session starts `docker exec … dmaos-connect`.
+  - `dmaos-connect` picks the session's agent, becomes that Linux user for good, and runs DMAOS's MCP server.
+  - The MCP server has five tools: `board`, `shell`, `read_file`, `write_file`, `edit_file`.
+- The `agent/` folder switches off Claude Code's own PC tools, so agents work only inside the container.
+
+---
+
+## Requirements
+
+- **Docker:**
+  - Windows or macOS: [Docker Desktop](https://www.docker.com/products/docker-desktop/), running.
+  - Linux: Docker Engine with the Compose plugin (`docker compose version` must work).
+- **Git:** to download the code. Without Git, use the ZIP download below.
+- **Claude Code:** installed and signed in with **your own** Claude plan (Pro/Max) or your own API key. See [claude.com/claude-code](https://claude.com/claude-code).
+- **A GitHub repository** for the project the agents will build, and a **fine-grained token** for it:
+  1. GitHub → Settings → Developer settings → Fine-grained tokens → Generate new token.
+  2. Repository access: **Only select repositories** → your project's repository.
+  3. Permissions: **Contents → Read and write**. Nothing else.
+  4. Copy the token. You paste it once during setup, and it's kept where only the board's git user can read it.
+
+## Install (exact steps)
+
+### 1. Download
+
+**Windows (PowerShell):**
+```powershell
+cd $env:USERPROFILE
+git clone https://github.com/Rishav1-dev/DMAOS.git
+cd DMAOS
+```
+
+**macOS / Linux (Terminal):**
+```bash
+cd ~
+git clone https://github.com/Rishav1-dev/DMAOS.git
+cd DMAOS
+```
+
+**Without Git:**
+1. Open https://github.com/Rishav1-dev/DMAOS.
+2. Click **Code → Download ZIP**.
+3. Extract the ZIP, for example to `C:\Users\<you>\DMAOS` or `~/DMAOS`.
+4. Open a terminal in that folder.
+
+### 2. Build and start the container
+
+Run this in the `DMAOS` folder:
+```
+docker compose up -d --build
+```
+The first build takes a few minutes. To check it started:
+```
+docker compose logs
+```
+It should say: `dmaos: not set up yet. Run once:  docker compose exec -it dmaos dmaos-setup`.
+
+### 3. Set it up (once)
+
+```
+docker compose exec -it dmaos dmaos-setup
+```
+It asks four things, **git first**:
+1. **Repository URL:** your project's repository, e.g. `https://github.com/you/your-project.git`.
+2. **Your git name:** the commits the board makes are under it.
+3. **Your git email.**
+4. **Push token:** paste the fine-grained token. Nothing shows while you paste; that's normal.
+
+It then:
+- creates the agent users and their hidden IDs
+- starts the board service and the dashboard
+- clones your project into the container
+
+**It shows your owner credential once.** Save it in your password manager. You need it for owner actions, such as approving a plan. It's stored nowhere readable.
+
+Open the dashboard: **http://localhost:4747**
+
+### 4. Start agents
+
+Open a terminal **in the `agent` folder of the DMAOS folder you downloaded** and start Claude Code:
+
+**Windows (PowerShell):**
+```powershell
+cd $env:USERPROFILE\DMAOS\agent
+claude
+```
+**macOS / Linux:**
+```bash
+cd ~/DMAOS/agent
+claude
+```
+
+- The first time, Claude Code asks you to trust the folder and enable the `dmaos` server: say yes. Type `/mcp` to check that `dmaos` is connected.
+- **One terminal is one agent.** Open another terminal and run the same two lines for a second agent, and so on, up to 9.
+- On a new board the first agent is the **planner**. Tell it what you want built. It writes a plan, and you approve it:
+  ```
+  docker exec -it dmaos board plan show --owner
+  docker exec -it dmaos board plan approve --version 1 --with-checks --owner
+  ```
+  Use the version number `plan show` prints (after a rejection the new plan is v2, v3, ...); drop `--with-checks` to look at each check yourself. It asks for your owner credential, hidden. After that the agents claim tasks, build, review each other's modules, and the board pushes what passed.
+- **An agent dropped?** Run `claude` again in the `agent` folder. If that agent still holds claimed work, the new session comes back as the same agent. `claude --resume` lets you pick its conversation too.
+
+## Everyday commands (you, the owner)
+
+Owner commands run inside the container. From any terminal:
+```
+docker exec -it dmaos board status --owner      # the board and every decision waiting for you
+docker exec -it dmaos board help --owner        # all owner commands
+docker exec -it dmaos board help --agent        # all agent commands
+```
+
+Optional, on Windows: make `board` type itself. Add this line to your PowerShell profile (`notepad $PROFILE`):
+```powershell
+function board { docker exec -it dmaos board @args }
+```
+Then `board status --owner` works directly.
+
+Useful ones:
+
+| Command | What it does |
+|---|---|
+| `board plan show\|approve\|reject --owner` | the plan waiting for you |
+| `board approve ID --owner` | approve a task an agent proposed |
+| `board push list\|approve\|retry KEY --owner` | pushes waiting for you, e.g. sensitive files |
+| `board project add NAME --owner` / `board project switch NAME --owner` | several projects, one active |
+| `board agent list` | every agent and when its ID was made |
+| `board agent new-id A3 --owner` | stop an agent's ID at once |
+| `board check-walls` | check that agents cannot read the board, the IDs or each other |
+
+## Optional: edit files yourself in VS Code
+
+The **DMAOS owner guard** extension lets you edit project files from VS Code attached to the container, without
+stepping on the agents. A file the board is still using (claimed by an agent, in review or testing, or waiting on
+another task) opens read-only with a warning, and you can either edit it anyway or copy the command that takes the
+task over. The status bar shows the board's state, for example `Board: you hold TA3`.
+
+The extension only reads the dashboard. It holds no credential and can never change the board. Install it from the
+ready-built `vscode/dmaos-owner-guard-0.1.0.vsix` in your own clone on your PC. A copy inside the container is not safe:
+agents can write there. The steps are in [`vscode/dmaos-owner-guard/README.md`](vscode/dmaos-owner-guard/README.md).
+
+## Using your AI plans: please read
+
+- **DMAOS never handles your AI credentials.** You sign in to Claude Code yourself, with your own plan or API key. DMAOS only starts tools inside its container.
+- **One person, one account.** Every agent is another session of *your* account. Never share an account between people; the providers forbid it.
+- **All agents share your plan's usage limit.** More agents use the limit faster. DMAOS never works around limits or swaps accounts.
+- **At work, check your company's AI policy** before using it on company code. For code that may not leave your machine, use a local model.
+- These rules come from the providers' terms. Check their current terms yourself:
+  - [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
+  - [Anthropic consumer terms](https://www.anthropic.com/legal/consumer-terms)
+  - [OpenAI terms of use](https://openai.com/policies/row-terms-of-use/)
+
+## Security model, in short
+
+Each agent is its own Linux user. The board service asks the kernel who is calling (`SO_PEERCRED`) and checks that user's hidden ID, which the agent can't read.
+
+- **Walls.** Agents can't read the board's code, its database, the IDs or each other's homes. Approved checks run as a separate `sandbox` user, in a throwaway copy of the code.
+- **Git.** Only the board's git user can read the push token. Agents never commit or push, and sensitive files (scripts, workflows) wait for your approval.
+- The container drops all capabilities except six, sets `no-new-privileges`, and has process and memory limits. The dashboard listens on `127.0.0.1` only.
+- On your PC, the `agent/` folder's settings switch off Claude Code's own file and shell tools, so agents act only inside the container.
+
+## Update
+
+In the `DMAOS` folder:
+```
+git pull
+docker compose up -d --build
+```
+The container installs the new code at start-up and keeps your board, IDs, git settings and projects. They live in volumes.
+
+## Backup, stop and uninstall
+
+- **Stop:** `docker compose stop`. **Start again:** `docker compose start`.
+- **Remove the container but keep all data:** `docker compose down`.
+- **Delete everything, including the board and your projects in the container:** `docker compose down -v`. This can't be undone. Push your project to GitHub first.
+- **Back up the volumes:** volumes aren't backups, and a Docker Desktop reset deletes them. Back up with:
+  ```
+  docker run --rm -v dmaos-workspace:/w:ro -v dmaos-board:/b:ro -v dmaos-config:/c:ro -v dmaos-gitdata:/g:ro -v "${PWD}:/out" debian:bookworm-slim tar czf /out/dmaos-backup.tgz /w /b /c /g
+  ```
+  This writes `dmaos-backup.tgz` into the current folder. The four volumes always have these names (`docker volume ls`).
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `port is already allocated` | Another program uses 4747. Start with another port: `DMAOS_PORT=4748 docker compose up -d` (PowerShell: `$env:DMAOS_PORT="4748"; docker compose up -d`). |
+| Setup says the URL or token is wrong | `docker exec -it dmaos board git setup --owner`: Enter keeps the saved answers; paste a new token. Then run `dmaos-setup` again. |
+| `no configuration file provided` | `docker compose` must run in the `DMAOS` folder. `docker exec -it dmaos …` works from anywhere. |
+| `/mcp` shows `dmaos` failed | Is Docker running? Is the container up (`docker ps` shows `dmaos`)? Did you start `claude` inside the `agent` folder? |
+| Claude Code says "API Usage Billing" but you have a plan | That's your Claude Code sign-in, not DMAOS. In Claude Code: `/logout`, then `/login` and choose your Claude subscription. |
+
+## Benchmarks
+
+Every number below comes from a real run: provider cost, wall-clock time, and correctness checked by tests the agents never saw.
+
+| Benchmark | What was measured | Result |
+|---|---|---|
+| **A real project from a written spec** (Dungeon Engine) | An agent plans it, the plan is approved, three agents build it; a feature request arrives mid-run; 52 hidden acceptance tests score the result | **14 of 14 tasks, 52 of 52 hidden tests passed**, in 287 s for $1.87 (best of five runs) |
+| **Ten library reimplementations** | Two agents on the board against one agent alone, each result checked against the real library | **0.6 to 0.85x the time** at **1.3 to 1.5x the cost** |
+| **Long single tasks** (14 tasks) | Same comparison | No time gain (0.98x), 1.57x the cost |
+| **Effort estimates** (100-task calibration run) | How far the board's estimate is from the real time | Typical miss down from **3.4x to 1.18x** |
+
+The board buys speed, review and enforced rules, not savings: every board call is another model turn. The hidden
+tests were checked first against a reference implementation and against planted bugs (every planted bug was caught).
+Every run, with its setup and its failures, is in [`tests/benchmark_results.md`](tests/benchmark_results.md). The
+real-project spec and its hidden tests are in [`tests/bench_project/`](tests/bench_project/), so you can rerun it.
+
+## For developers
+
+**Where to read next:**
+
+| Document | What it covers |
+|---|---|
+| [`README.md`](README.md) | install and daily use |
+| [`follow_the_board.md`](follow_the_board.md) | step-by-step walkthrough for a first project |
+| [`BOARD_SYSTEM.md`](BOARD_SYSTEM.md) | how the board works and why |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | code map for developers |
+| [`docs/HISTORY.md`](docs/HISTORY.md) | what was built, stage by stage |
+| [`docs/JOURNEY.md`](docs/JOURNEY.md) | how the project got here |
+| [`tests/benchmark_results.md`](tests/benchmark_results.md) | every benchmark run |
+
+- **Tests:** the suites in `tests/` run as root inside an installed container. They use throwaway folders under `/tmp` and never touch a live board:
+  ```
+  docker cp tests dmaos:/opt/dmaos-src/
+  docker exec dmaos sh /opt/dmaos-src/tests/test_mcp.sh
+  ```
+- **Without Docker,** for a quick look only: `python3 board.py --help`, the cooperative mode, with no identity enforcement.
+
+## How it was built
+
+DMAOS was built and accelerated with the use of AI coding agents, but all the design and architecture decisions were
+made by me. I directed and tested every change; the test suites in `tests/` and the benchmarks above check the result.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
+DMAOS is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI or Docker. Claude and Claude Code are trademarks of Anthropic; other names belong to their owners and are used only to describe compatibility.
