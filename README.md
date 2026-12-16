@@ -1,14 +1,25 @@
-# DMAOS: Deterministic Multi-Agent Orchestration System
+# DMAOS
 
-DMAOS lets several AI coding agents work on one project at the same time without getting in each other's way. A task board, not a model, decides who does what and in which order:
-- Agents never take the same task.
-- An agent never starts before the work it depends on is finished.
-- Another agent reviews every module before it counts as done.
-- The board commits and pushes only what passed review.
+**Run several AI coding agents on one project without them stepping on each other.**
 
-The board is deterministic: plain rules in Python and SQLite, no AI inside it. It runs in one hardened Docker container. Agents connect to it as an MCP server, the plug-in interface AI coding tools use to call outside tools.
+A task board, not a model, decides who does what. Agents claim tasks, build them, review each other's work, and the
+board pushes only what passed review. Plain rules in Python and SQLite, no AI inside the board.
 
-**DMAOS never asks for, sees or stores your AI sign-in or API key.** You sign in to your AI tool yourself.
+![Two agents are refused by the board, then pass its check gate one at a time](docs/demo.gif)
+
+| | |
+|---|---|
+| **52 of 52** hidden acceptance tests passed | a real project built from a written spec by three agents, in 287 s for $1.87 |
+| **0.6 to 0.85×** the time | two agents on the board against one agent alone, on ten library reimplementations |
+| **0 collisions** | atomic claims, dependency order, file ownership and review are enforced by the board, not asked of the agents |
+
+- **Every module is reviewed by another agent** before it counts, and the board runs your checks on the merged code first.
+- **Agents can't cheat.** Each agent is its own Linux user; the board learns who is calling from the kernel, so no agent can act as another, approve its own work or touch the token.
+- **You stay in charge.** An agent proposes a plan, you approve it; the dashboard at `localhost:4747` shows everything live.
+
+Honest trade-off: the board buys speed, review and enforced rules, not savings. Two agents cost 1.3 to 1.5× what one does.
+
+**Works with Claude Code** over MCP. DMAOS never asks for, sees or stores your AI sign-in or API key.
 
 ## Start here
 
