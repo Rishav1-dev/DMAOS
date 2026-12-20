@@ -15,6 +15,7 @@ import re
 import string
 import time
 import board_fresh
+import board_who
 
 core = None  # the running board module (board.py)
 v3 = None    # board_v3
@@ -508,12 +509,12 @@ def test_count_problem(con, plan):
 
 # ------------------------------------------------------------------ module claims (2026-12-17, bench run 10)
 # Run 10 planned one module of 24 small tasks; the board dealt them in rounds of 1-4 and the two agents reviewed
-# each other about 12 times (146 turns against one agent's 10). With `board setting claim_unit module` each module
+# each other about 12 times (146 turns against one agent's 10). With module claims (the default since 2026-12-20) each module
 # of a plan becomes ONE task on approval: one claim, one submit (every check of its tasks), one review. A need on
 # any task of another module becomes a need on that whole module, so a module waits until the modules it needs pass.
 
 def module_mode(con):
-    return v3.setting(con, "claim_unit", "task") == "module"
+    return board_who.claim_unit(con) == "module"
 
 
 def read_plan(con, text, first_module=1, task_base=None):

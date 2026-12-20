@@ -20,6 +20,7 @@ import time
 import board_checks
 import board_review
 import board_rounds
+import board_who
 from board_who import (CAP, FULL_STATUS, WAITING, agent_module, alive, alone_hint, others_here, quiet, require_owner,
     setting, trunc)
 
@@ -330,10 +331,10 @@ def cmd_setting(con, a, me):
         project.set_setting(con, "phase", a.value)
         print("phase = %s" % a.value)
         return
-    defaults = {"cross_module": "off", "auto_balance": "on", "agents": "", "claim_unit": "task",
+    defaults = {"cross_module": "off", "auto_balance": "on", "agents": "", "claim_unit": board_who.claim_unit(con),
                 "early_start": board_early.default(con), "run_test": "on", "fresh_review": "on" if board_fresh.on(con) else "off",
                 "review_again": board_again.default(con),
-                "review_example": "on" if setting(con, "claim_unit", "task") == "module" else "off"}
+                "review_example": "on" if board_who.claim_unit(con) == "module" else "off"}
     if not a.value:
         print("%s = %s" % (a.key, setting(con, a.key, defaults.get(a.key, "off")) or "(not set)"))
         return

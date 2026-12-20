@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+import board_who
 from board_who import setting
 
 core = None      # the running board module (board.py), set by board_v3.connect
@@ -253,7 +254,7 @@ TOOLS = ("python3", "python", "node", "sh", "bash", "ruby", "php")
 
 
 def examples_on(con):
-    return setting(con, "review_example", "on" if setting(con, "claim_unit", "task") == "module" else "off") == "on"
+    return setting(con, "review_example", "on" if board_who.claim_unit(con) == "module" else "off") == "on"
 
 
 def wanted(con, ids):

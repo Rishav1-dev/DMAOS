@@ -3,6 +3,7 @@
 # Throwaway folders under /tmp only; a local bare repository stands in for GitHub (no network, no real token).
 #   sh tests/test_r7.sh [copies|push|service|board|flow]
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 T=/tmp/board-r7-tests

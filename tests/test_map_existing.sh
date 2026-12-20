@@ -2,6 +2,7 @@
 # Tests for the code map of a project that had code before the board (board_map.py): code no task made.
 # Throwaway boards under /tmp only.   sh tests/test_map_existing.sh
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 B="python3 $SRC/board.py"

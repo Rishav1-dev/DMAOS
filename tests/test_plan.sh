@@ -3,6 +3,7 @@
 # board plan submit/show/reject/approve, additions, owner footers. Throwaway boards under /tmp only.
 #   sh tests/test_plan.sh
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 B="python3 $SRC/board.py"
@@ -521,7 +522,16 @@ ok "a plan of many small tasks gets a note" "$($B plan show --as owner)" "NOTE: 
 no "... no spec-line note when no spec is set" "$($B plan show --as owner)" "no ----spec lines"
 echo "== module claims: a module is claimed, built and reviewed as one piece (2026-12-17, bench run 10)"
 fresh; mkdir -p $T/proj/src/pay
-ok "claim_unit is task unless the owner sets it" "$($B setting claim_unit --as owner)" "^claim_unit = task$"
+unset BOARD_CLAIM_UNIT
+ok "claim_unit is module unless the owner sets it" "$($B setting claim_unit --as owner)" "^claim_unit = module$"
+$B add "old work" --files src/pay/old.py --as owner >/dev/null; sql "DELETE FROM settings"
+ok "a board that had tasks before the update keeps task claims" "$($B setting claim_unit --as owner)" "^claim_unit = task$"
+ok "... and the owner can still switch" "$($B setting claim_unit module --as owner; $B setting claim_unit --as owner)" "^claim_unit = module$"
+fresh; $B add "new work" --files src/pay/new.py --as owner >/dev/null
+ok "a new board stays with modules after its first task" "$($B setting claim_unit --as owner)" "^claim_unit = module$"
+ok "... and what goes with them is on" "$(for k in early_start review_example fresh_review review_again; do $B setting $k --as owner; done | grep -c ' = on$')" "^4$"
+export BOARD_CLAIM_UNIT=task
+fresh; mkdir -p $T/proj/src/pay
 ok "an agent cannot set it" "$($B setting claim_unit module --as A1 2>&1)" "REFUSED"
 ok "the owner sets claim_unit module" "$($B setting claim_unit module --as owner)" "^claim_unit = module$"
 $B setting review_example off --as owner >/dev/null; $B setting fresh_review off --as owner >/dev/null

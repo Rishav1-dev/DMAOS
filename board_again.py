@@ -17,6 +17,7 @@ import board_checks
 import board_early
 import board_git as gitmod
 import board_runtest
+import board_who
 from board_who import setting, trunc
 
 core = None  # set by board_v3.connect
@@ -43,7 +44,7 @@ def register():
 
 
 def default(con):
-    return "on" if setting(con, "claim_unit", "task") == "module" else "off"
+    return "on" if board_who.claim_unit(con) == "module" else "off"
 
 
 def on(con):

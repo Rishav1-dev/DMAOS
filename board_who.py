@@ -28,6 +28,21 @@ NO_PINGS = {"review-status", "review-shell"}  # the MCP server's own calls: news
 CMD = [""]          # the command running now (set by who())
 
 
+def claim_unit(con):
+    """module | task: what one claim takes. module unless the owner says otherwise (2026-12-20; before: task)."""
+    return setting(con, "claim_unit", os.environ.get("BOARD_CLAIM_UNIT", "module"))
+
+
+def keep_claims(con):
+    """Once per board: one that already has tasks keeps the task claims it was started with, so an update never changes
+    how a running project works."""
+    if setting(con, "claim_default", ""):
+        return
+    if con.execute("SELECT 1 FROM tasks LIMIT 1").fetchone() and "BOARD_CLAIM_UNIT" not in os.environ:
+        con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('claim_unit', 'task')")
+    con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('claim_default', 'module')")
+
+
 def migrate(con):
     identity.migrate(con)
     con.executescript("""
@@ -44,6 +59,7 @@ CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY AUTOINCREMENT, task T
 CREATE TABLE IF NOT EXISTS disputes(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, n INTEGER, by_agent TEXT,
     reason TEXT, ts REAL, closed REAL);
 """)
+    keep_claims(con)
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
     plan.migrate(con)
     project.migrate(con)

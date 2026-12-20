@@ -2,6 +2,7 @@
 # Tests for the code map (board_map.py): board map, and the map in a task's brief. Throwaway boards under /tmp only.
 #   sh tests/test_map.sh
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 B="python3 $SRC/board.py"

@@ -13,7 +13,7 @@ The board gives out the label itself, so it knows which review each one is for: 
 no other news, and is spent once the review ends. A label the board did not give out has the stake of its parent. What
 the board cannot see is who types a label: the agent could still use its subagent's itself. The log shows who reviewed
 what.
-`board setting fresh_review on|off` (owner). Without a setting: on with module claims, off with task claims.
+`board setting fresh_review on|off` (owner). Without a setting: on with module claims (the default), off with task claims.
 """
 import json
 import time
@@ -36,7 +36,7 @@ def register():
 
 
 def on(con):
-    return board_who.setting(con, "fresh_review", "on" if board_who.setting(con, "claim_unit", "task") == "module" else "off") == "on"
+    return board_who.setting(con, "fresh_review", "on" if board_who.claim_unit(con) == "module" else "off") == "on"
 
 
 def given(con, me):

@@ -3,6 +3,7 @@
 # acceptance checks and failure routing). Every section uses a throwaway database and project; nothing real is touched.
 #   sh tests/test_v3.sh
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"
 T=/tmp/board-v3-tests

@@ -18,6 +18,7 @@ import time
 import board_checks
 import board_git as gitmod
 import board_plan as plan
+import board_who
 from board_who import quiet, setting, trunc
 
 core = None      # the running board module (board.py), set by board_v3.connect
@@ -50,7 +51,7 @@ def register():
 
 
 def default(con):
-    return "on" if setting(con, "claim_unit", "task") == "module" else "off"
+    return "on" if board_who.claim_unit(con) == "module" else "off"
 
 
 def on(con):

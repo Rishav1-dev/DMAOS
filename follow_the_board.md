@@ -30,7 +30,7 @@ ask the board for jobs by themselves.
 | **planner** | The first agent. It turns your spec into a plan. |
 | **plan** | The list of jobs, grouped into modules, with what each job needs first. You approve it. |
 | **task** | One job, for example "write the map generator". Named like TA1, TB2 (module letter + number). |
-| **module** | A group of tasks that belong together, for example "World" or "Game". Reviewed as one piece. |
+| **module** | A group of tasks that belong together, for example "World" or "Game". An agent takes it, writes it and has it reviewed as one piece. |
 | **check** | A command that tests the code, for example `python3 -m unittest ...`. The board runs it, not the agents. |
 | **review** | Another agent reads the finished module and runs its checks, then passes or fails it. |
 | **main copy** | The board's own clean copy of the project: only work that passed review goes in. |
@@ -126,6 +126,27 @@ The board answers `SPEC saved (N characters)`. Anyone can read it back with `boa
 
 > No spec? That works too: the first agent will **interview you** in its chat window about what to build.
 
+**Your repository already has code?** The board sees it too: agents get a map of the existing files and how they
+connect.
+
+### Agents take whole modules
+
+On a new board an agent takes a whole module of the plan at a time, not one small task. With that come:
+
+- **Early start:** an agent may write a module before the modules it needs are finished. It's reviewed once they are.
+- **Stricter reviews:** the reviewer must give an example for every code file, and the board runs it. Nobody reviews a
+  module that their own unfinished work builds on.
+- **Review again:** when a finished module turns out to be bad, everything built on it is checked again.
+
+Prefer one small task at a time? Set this before the agents start:
+
+```powershell
+board setting claim_unit task --owner
+```
+
+A board that already had tasks when you updated DMAOS keeps working with single tasks. Switch it with
+`board setting claim_unit module --owner`, best when no work is in progress.
+
 ## Part 5: start the agents
 
 Each agent is one PowerShell window running Claude Code **in the `agent` folder**:
@@ -142,6 +163,9 @@ claude
 
 Want 3 agents? Open 3 windows and do the same in each. (Up to 9. They all use your one Claude account, so they
 share its usage limit.)
+
+Codex, Gemini CLI and Hermes Agent have settings in the same folder, but they haven't been tested with the real
+tools yet: see [agent/README.md](agent/README.md).
 
 **What happens now:** the board is empty, so it's in the **planning** phase. The first agent becomes the
 **planner**. It reads your spec, writes a plan and sends it to you. The other agents wait until you approve it.
@@ -199,13 +223,14 @@ What a task's state means:
 | **IN REVIEW** | Written and submitted; it waits for another agent to check it. |
 | **TESTING** | Another agent is checking it right now. |
 | **PASSED** | The check said yes. |
+| **WRITTEN, WAITING** | Written early. It waits for the work it needs before its review. |
 | **DONE** | Finished and merged into the main copy (and pushed, once git is set up). |
 
 What happens to every task, without you:
 
-1. An agent takes it and writes the files.
+1. An agent takes it, with the rest of its module, and writes the files.
 2. The agent submits it. **The board runs the checks first.** If one fails, nothing is submitted and the agent
-   fixes it.
+   fixes it. The board also starts the code once, so a program that can't even load never reaches a reviewer.
 3. When its module is complete, a **different** agent reviews it: the board tests the module merged with the main
    copy, and the reviewer reads the code.
 4. Pass: the board merges it into the main copy and commits and pushes it. Fail: it goes back to its author with
@@ -222,6 +247,7 @@ What happens to every task, without you:
 | an agent drafted a check | `board check approve TB4 1 --owner` (task, then check number) |
 | a push waits for you | `board push list --owner`, then `board push approve KEY --owner` |
 | DISPUTED: TB3 check 2 (an agent says the check is wrong) | Read the reason and the spec. Check wrong: `board check remove TB3 2 --owner`, then `board check add TB3 "..." --cmd "..." --owner`. Check right: `board check keep TB3 2 --owner` |
+| Review of A waits for a reviewer | Open one more agent window (Part 5). It gets that review by itself |
 | STUCK: TB3 check 2 failed 4 times in a row | `board check list TB3 --owner` and compare the check with the spec. If the check is wrong, replace it as above; if not, the agent keeps working |
 
 A wrong check is the worst thing that can wait for you: an agent either bends its code to fit it or stops.
@@ -320,6 +346,7 @@ Your board, plans, IDs and project are kept in Docker **volumes**, so stopping a
 | `board check keep TASK N --owner` | Keep a check an agent disputed (it was right). |
 | `board push list --owner` | Pushes waiting for your yes. |
 | `board git setup --owner` / `board git status` | Set up / see git. |
+| `board setting claim_unit task --owner` | Agents take single tasks instead of whole modules. |
 | `board agent list` | Your agents and their labels. |
 | `board check-walls` | Check the safety walls (`0 failed` is good). |
 | `board help --owner` | Every owner command, with one line each. |

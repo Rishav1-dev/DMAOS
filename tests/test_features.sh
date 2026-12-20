@@ -3,6 +3,7 @@
 # dashboard server. Uses throwaway databases and a throwaway project folder; touches nothing real.
 #   sh tests/test_features.sh
 set -u
+export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="python3 $HERE/../board.py"
 T=/tmp/board-feature-tests
