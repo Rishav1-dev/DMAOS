@@ -50,6 +50,12 @@ change what runs.
 | `board_checks.py` | ~380 | Acceptance checks (`run_checks`, `check_files`, disputes and stuck alerts), `board verify`, the check sandbox, test / pass / fail |
 | `board_review.py` | ~370 | What a reviewer reads: the review sheet, outlines of new files, who may review a module, the module test |
 | `board_rounds.py` | ~440 | Submit and done, the reviewer's own copy, passing or failing a module, `board wait`, batch claim and submit |
+| `board_map.py` | ~270 | The code map: each file's names and inputs, its imports and its task (`board map`, and the finished code a task needs in its brief) |
+| `board_early.py` | ~290 | Writing a module before the ones it needs have passed: it waits, then the board checks it |
+| `board_runtest.py` | ~320 | Before review: does the code load and start with main? At a pass: the reviewer's examples, run by the board |
+| `board_fresh.py` | ~200 | Nobody reviews work their own work builds on: a free agent or a fresh subagent does |
+| `board_again.py` | ~240 | A bad module that got through: what builds on it is reviewed again; earlier examples run again after every merge |
+| `board_langs.py` | ~400 | The code map for languages other than Python: Universal Ctags in its sandbox mode, or the board's own rule without it |
 | `board_plan.py` | ~1,000 | Estimates and dealing in rounds, splits, `independence_problem` and `dependency_problem` (imports read at submit, circles of any length) |
 | `board_project.py` | ~1,000 | The planning phase: spec, plan file parser (`_fields`, `CHANGE_RE`), plan approval, owner requests and additions, the owner footer |
 | `board_identity.py` | ~260 | IDs: enroll, hash and check, families (`A1.1` under `A1`), symlink-safe reads |

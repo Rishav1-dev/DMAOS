@@ -1,5 +1,6 @@
 .git
 .githooks
+.superpowers
 __pycache__
 **/__pycache__
 TASKS.md

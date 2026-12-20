@@ -9,7 +9,7 @@ SRC="$(cd "$HERE/.." && pwd)"
 FAILS=0
 ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -20; FAILS=$((FAILS+1)); fi; }
 
-PARTS="board_who board_backup board_status board_flow board_checks board_review board_rounds"
+PARTS="board_who board_backup board_status board_flow board_checks board_review board_rounds board_early board_runtest board_fresh board_again board_map board_langs"
 
 echo "== the part files"
 missing=""

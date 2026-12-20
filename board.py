@@ -72,6 +72,8 @@ REPLACE = {               # one whole replacement each; None means this file's (
     "waiting_reviews": None,  # fn(tasks, me): the reviews an agent may take
     "render_status": None,    # fn(con): the status screen (board_v3's compact one)
     "chain": None,            # fn(con, me): what an agent gets after finishing work (board_extra.chain)
+    "early": None,            # fn(con, t, tasks): may t start although a need is unfinished (board_early)
+    "parked": None,           # fn(t, tasks): a passed task that only waits to ship with its module (2026-12-17)
 }
 
 
@@ -285,6 +287,8 @@ def active_task(tasks, name):
         if t["status"] == "claimed" and t["owner"] == name:
             return t
         if t['status'] in ('testing', 'passed') and t['reviewer'] == name:
+            if t['status'] == 'passed' and REPLACE["parked"] and REPLACE["parked"](t, tasks):
+                continue  # it waits for its module, not for its reviewer
             return t
     return None
 
@@ -350,8 +354,8 @@ def handoff_block(t, tasks, me):
         out.append('    files they wrote: %s' % (', '.join(files) or '(none recorded - ask them with board post)'))
     if out:
         out = (['HANDOFF - skim this before you write any code:'] + out + [
-            '  Read ONLY those files (not the whole repo) so your names, style and structure match theirs.',
-            '  If something is unclear or looks wrong, ask: board post "..." --as %s  (do not silently rewrite their code).' % (me or 'YOU')])
+            '  The code map in your brief has their names and inputs. Open one of those files only for what the map does not show.',
+            '  If something is unclear, ask: board post "..." --as %s  If it is wrong: board bug TASK "..." (do not silently rewrite their code).' % (me or 'YOU')])
     return out
 
 
@@ -359,7 +363,8 @@ def blockers_text(t, tasks):
     parts = []
     for d in unmet(t, tasks):
         x = tasks[d]
-        parts.append("%s (%s)" % (d, "%s is on it" % x["owner"] if x["status"] == "claimed" else "not started"))
+        parts.append("%s (%s)" % (d, "%s is on it" % x["owner"] if x["status"] == "claimed" else
+                                  state_of(x, tasks).lower() if x["status"] in HELD else "not started"))
     return ", ".join(parts)
 
 
@@ -760,7 +765,7 @@ def cmd_next(con, a, me):
         print("Do not invent work outside the board. Tell the owner, or: board post \"...\" --as %s" % me)
 
 
-def check_claimable(t, tasks, ignore_files, me):
+def check_claimable(t, tasks, ignore_files, me, early=False):
     tid = t["id"]
     if t["status"] == "claimed":
         if t["owner"] == me:
@@ -772,8 +777,10 @@ def check_claimable(t, tasks, ignore_files, me):
         raise Refuse('%s is already written and in %s. To test it: board test %s --as %s' % (tid, state_of(t, tasks).lower(), tid, me))
     if t["status"] == "proposed":
         raise Refuse("%s is only PROPOSED; the owner has not approved it yet" % tid)
+    if t["status"] == "written":
+        raise Refuse("%s is already written by %s; it waits for %s" % (tid, t["owner"], ", ".join(unmet(t, tasks))))
     un = unmet(t, tasks)
-    if un:
+    if un and not early:
         raise Refuse("%s has to wait: it needs %s. Pick an independent task: board next --as %s"
                      % (tid, blockers_text(t, tasks), me))
     if not ignore_files:
@@ -800,7 +807,8 @@ def cmd_claim(con, a, me):
             if not cands:
                 raise Refuse("nothing is ready to claim right now. 'board next --as %s' shows what is waiting." % me)
             t = cands[0]
-        check_claimable(t, tasks, a.ignore_files, me)
+        early = bool(REPLACE["early"] and REPLACE["early"](con, t, tasks))
+        check_claimable(t, tasks, a.ignore_files, me, early)
         con.execute("UPDATE tasks SET status='claimed', owner=?, claimed_at=? WHERE id=?",
                     (me, time.time(), t["id"]))
         add_event(con, me, "claim", t["id"])
@@ -869,7 +877,7 @@ def cmd_release(con, a, me):
             add_event(con, me, 'release', t['id'], was=was, forced=(was != me))
             print('RELEASED %s - it waits for a tester again.' % t['id'])
             return
-        if t["status"] != "claimed":
+        if t["status"] not in ("claimed", "written"):
             raise Refuse("%s is not being worked on" % t["id"])
         if t["owner"] != me and not a.force:
             raise Refuse("%s belongs to %s. Only the owner should take it back from them (--force)."

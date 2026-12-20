@@ -10,15 +10,16 @@
     { title: 'Ready', hint: 'free to take', states: ['READY'] },
     { title: 'Incomplete', hint: 'agent went quiet', states: ['INCOMPLETE'], hot: true },
     { title: 'In progress', hint: '', states: ['IN PROGRESS'] },
+    { title: 'Written', hint: 'waits for another task to pass', states: ['WRITTEN, WAITING'] },
     { title: 'Review', hint: 'test, then push', states: ['IN REVIEW', 'TESTING', 'PASSED'] },
     { title: 'Done', hint: 'tested and pushed', states: ['DONE'] }
   ];
   var STATE_COLOR = { 'INCOMPLETE': '#ff6b6b', 'IN PROGRESS': '#6ea8ff', 'TESTING': '#b794f6', 'IN REVIEW': '#f08bd8',
-    'PASSED': '#35d0c5', 'READY': '#3ddc97', 'WAITING': '#ffb454', 'PROPOSED': '#93a0c4', 'DONE': '#5f8f78' };
+    'PASSED': '#35d0c5', 'WRITTEN, WAITING': '#e0c36a', 'READY': '#3ddc97', 'WAITING': '#ffb454', 'PROPOSED': '#93a0c4', 'DONE': '#5f8f78' };
 
   function set(id, html) { if (shown[id] !== html) { shown[id] = html; $(id).innerHTML = html; } }
   function nowSec() { return Date.now() / 1000 + skew; }
-  function cls(st) { return 'st-' + String(st).toLowerCase().replace(/ /g, '-'); }
+  function cls(st) { return 'st-' + String(st).toLowerCase().replace(/[ ,]+/g, '-'); }
   function av(name, size, status) { return L.avatarSVG(name, { size: size, status: status }); }
   function trunc(s, n) { s = String(s); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; }
   function known(st) { return COLS.some(function (c) { return c.states.indexOf(st) >= 0; }); }
@@ -92,7 +93,8 @@
         (t.blocks.length ? '<div><span>unblocks</span> ' + esc(t.blocks.join(', ')) + '</div>' : '') + '</div>';
     }
     return '<div class="task ' + cls(t.state) + '" data-id="' + esc(t.id) + '">' +
-      '<div class="row"><b>' + esc(t.id) + '</b><span class="badge">' + esc(t.state) + '</span></div>' +
+      '<div class="row"><b>' + esc(t.id) + '</b><span class="badge">' + esc(t.state) + '</span>' +
+        (t.again ? '<span class="badge">' + esc(t.again) + '</span>' : '') + '</div>' +
       '<div class="title">' + esc(t.title) + '</div>' + who + '<div>' + dep + '</div>' + files + diff + bar + detail + '</div>';
   }
 

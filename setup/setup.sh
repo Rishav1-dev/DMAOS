@@ -207,7 +207,7 @@ users() {
 
 # ------------------------------------------------------------------ code, database, config
 
-CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_who.py board_backup.py board_status.py board_flow.py board_checks.py board_review.py board_rounds.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
+CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_who.py board_backup.py board_status.py board_flow.py board_checks.py board_review.py board_rounds.py board_early.py board_runtest.py board_fresh.py board_again.py board_map.py board_langs.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
 
 stage_code() {  # dest
   mkdir -p "$1/setup" "$1/dashboard"
@@ -215,6 +215,7 @@ stage_code() {  # dest
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
   cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$SRC/setup/gitops.py" \
      "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$SRC/setup/dmaos_connect.py" "$SRC/setup/mcp_server.py" \
+     "$SRC/setup/netguard.py" \
      "$1/setup/"  # from SRC, never run
 }
 

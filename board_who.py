@@ -49,12 +49,16 @@ CREATE TABLE IF NOT EXISTS disputes(id INTEGER PRIMARY KEY AUTOINCREMENT, task T
     project.migrate(con)
     gitmod.migrate(con)
     for col, ddl in (("module", "TEXT"), ("brief", "TEXT DEFAULT ''"), ("ctx", "TEXT DEFAULT '[]'"), ("fix_by", "TEXT"),
-                     ("size", "TEXT")):
+                     ("size", "TEXT"), ("spec", "TEXT DEFAULT ''")):
         if col not in have:
             try:
                 con.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, ddl))
             except sqlite3.OperationalError:
                 pass  # another process added it a moment ago
+    import board_again
+    import board_early
+    board_early.migrate(con)
+    board_again.migrate(con)
 
 
 def trunc(s, n):

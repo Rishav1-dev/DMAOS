@@ -136,6 +136,9 @@ print(s.recv(4096)[5:].decode())")
   ok "a check that runs too long is stopped" "$(BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" sleep 10)" "(124, 'timed out"
   ok "a check sees a clean environment (no ID)" "$(BOARD_RUNNER=$S/runner/runner.sock BOARD_PRESENTED_ID=x python3 -c "$RUN" env)" "CI=1"
   no "a check sees a clean environment (checked)" "$(BOARD_RUNNER=$S/runner/runner.sock BOARD_PRESENTED_ID=x python3 -c "$RUN" env)" "BOARD_"
+  # 2026-12-17 (prompt-injection gap 1): checks run agent-written code; it cannot send anything out
+  ok "a check cannot open an internet socket" "$(BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" python3 -c 'import socket; socket.socket(socket.AF_INET)')" "PermissionError"
+  ok "... a check can still use local Unix sockets" "$(BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" python3 -c 'import socket; socket.socket(socket.AF_UNIX); print(6*7)')" "(0, '42"
   ok "an agent cannot reach the runner" "$(runuser -u nobody -- env BOARD_RUNNER=$S/runner/runner.sock python3 -c "$RUN" id)" "(126, 'the sandbox runner is not reachable"
   no "the service log holds no ID" "$(cat $S/boardd.log)" "$SID"
   ok "the service log records user and command" "$(cat $S/boardd.log)" "board user=nobody cmd=whoami"

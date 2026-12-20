@@ -13,8 +13,12 @@ import sqlite3
 import subprocess
 import time
 import board_checks
+import board_again
+import board_early
 import board_flow
+import board_fresh
 import board_review
+import board_runtest
 from board_who import alive, alone_hint, quiet
 
 core = None      # the running board module (board.py), set by board_v3.connect
@@ -178,6 +182,7 @@ def pass_many(con, a, me, ids, mod, close):
         probs = board_review.pass_problems(con, t, att[tid], mod is None)
         if probs:
             raise core.Refuse("; ".join(probs))
+    board_runtest.prove(con, me, ids, mod, getattr(a, "example", None))
     for tid in ids:
         quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=getattr(a, "note", "") or ""), me)
     print("PASSED %s%s." % (("module %s: " % mod) if mod else "", ", ".join(ids)))
@@ -231,6 +236,10 @@ def fail_module(con, a, me, mod):
                                 excerpt=getattr(a, "excerpt", "") if len(named) == 1 else "")
         quiet(one, con, ns, me)
     print("FAILED %s: back to %s with your reason." % (", ".join(named), ", ".join(sorted({tasks[x]["owner"] for x in named}))))
+    for tid in named:
+        hit = [x["id"] for x in core.sorted_tasks(tasks) if x["status"] == "written" and tid in core.jl(x["needs"])]
+        if hit:
+            print(board_early.flag_line(hit, tid))
     if rest:
         for tid in rest:
             quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=""), me)
@@ -246,11 +255,28 @@ def fail_module(con, a, me, mod):
     board_flow.chain(con, me)
 
 
+def waits_for(t, tasks):
+    """The open tasks of t's module that a passed t waits for: with git on, a partly failed module ships as one."""
+    if not gitmod.enabled() or not t["module"] or t["status"] != "passed":
+        return []
+    return [x["id"] for x in core.sorted_tasks(tasks)
+            if x["module"] == t["module"] and x["id"] != t["id"] and x["status"] not in ("passed", "done")]
+
+
+def parked(t, tasks):
+    """2026-12-17 (bench run 9): a passed task waiting for its module is not its reviewer's current work. Counting it
+    kept the reviewer from reviewing the module again, and the only way out, board done, closed it unshipped."""
+    return bool(waits_for(t, tasks))
+
+
 def wrap_done(orig):
     def run(con, a, me):
         tasks = core.all_tasks(con)
         mod = None if core.norm_id(a.id) in tasks else board_review.resolve_module(con, a.id)
         tid = core.norm_id(a.id)
+        if not mod and tid in tasks and waits_for(tasks[tid], tasks):
+            raise core.Refuse("%s passed review and goes to the main copy with module %s at the module's next pass: "
+                              "nothing to finish now (board wait)" % (tid, tasks[tid]["module"]))
         if not mod and gitmod.enabled() and getattr(a, "no_review", False) and tid in tasks \
                 and tasks[tid]["status"] == "claimed" and tasks[tid]["owner"] == me:
             if me != "owner":
@@ -282,6 +308,11 @@ def wrap_submit(orig):
         if not t and board_review.resolve_module(con, a.id):
             return batch_submit(con, a, me, board_review.resolve_module(con, a.id))
         if t and t["status"] == "claimed" and t["owner"] == me and not (me == "owner" and getattr(a, "force", False)):
+            need = board_early.must_wait(con, t)
+            if need:
+                board_early.park(con, a, me, tid, need)
+                board_flow.chain(con, me)
+                return
             prob = plan.independence_problem(con, t)
             prob = prob or plan.dependency_problem(con, t)
             if prob:
@@ -294,9 +325,15 @@ def wrap_submit(orig):
                 for line in lines:
                     print(line)
                 plan.split_hint(con, me)
+                if lines[0].startswith("run test FAIL"):
+                    raise core.Refuse("%s does not run, so nothing was submitted. Fix it and submit again. (If only this "
+                                      "machine is the cause, tell the owner: board setting run_test off)" % tid)
                 raise core.Refuse("%d of %d checks of %s failed. Fix it and submit again. If a check contradicts the "
                                   "spec, do not bend your code to it: board check dispute %s %s \"why\""
                                   % (failed, total, tid, tid, board_checks.first_failed(con, tid) or "N"))
+            for line in lines:
+                if not line.startswith("check "):
+                    print(line)
             if total:
                 print("checks: %d of %d passed (run by the board)" % (total, total))
         orig(con, a, me)
@@ -308,6 +345,9 @@ def cmd_wait(con, a, me):
     instead of a polling loop; it keeps the agent marked alive while it waits."""
     if not me or me == "owner":
         raise core.Refuse("board wait is for agents: board wait --as A1")
+    if board_fresh.label_only(con, me) and not core.active_task(core.all_tasks(con), me):
+        print("Your review is done. Answer in one line and stop: you take no other work.")
+        return
     if project.phase(con) == "planning" and not project.wait_planning(con, a, me):
         return
     if not core.active_task(core.all_tasks(con), me) and project.request_for(con, me):
@@ -324,13 +364,32 @@ def cmd_wait(con, a, me):
             return
     limit = a.timeout or board_review.WAIT_SECONDS
     t0 = last_sweep = time.time()
+    held = None  # my task, while a check of it waits for the owner's decision
     while True:
         tasks = core.all_tasks(con)
-        if core.active_task(tasks, me):
+        mine = core.active_task(tasks, me)
+        if mine and mine["id"] in board_checks.disputed_tasks(con):
+            held = mine["id"]
+            if time.time() - t0 >= limit:
+                print("The owner has not decided yet about %s's check. Run board wait again." % held)
+                return
+            time.sleep(2)
+            con.execute("UPDATE agents SET last_seen=? WHERE name=?", (time.time(), me))
+            continue
+        if held and mine and mine["id"] == held:
+            print("The owner decided on your dispute (%s). See the checks: board check list %s. Then submit again: "
+                  "board submit %s --result \"...\" --wait" % (held, held, held))
+            return
+        if mine:
             break
         req = project.request_for(con, me)
         if req:
             print(project.request_banner(req))
+            return
+        board_again.sweep(con)
+        board_early.check_waiting(con, me)
+        if board_fresh.ask(con, me):
+            print("Then run board wait again: it hands you your next work.")
             return
         items, _, _ = board_flow.offers(con, me)
         if items or not any(t["status"] not in ("done", "proposed") for t in tasks.values()):
@@ -349,7 +408,26 @@ def cmd_wait(con, a, me):
         print("== NEW SINCE YOUR LAST CHECK ==")
         for ev in pings:
             print("  " + core.ping_text(ev, tasks, me))
+    mine = core.active_task(tasks, me)
+    if mine:  # 2026-12-17 (bench run 9): this printed nothing, and a fresh session called board wait six times
+        if getattr(a, "chained", False):  # after submit/pass/fail --wait the brief is already printed above
+            print("Next: you are on %s." % mine["id"])
+        else:
+            work_in_hand(con, me, mine)
+        return
     board_flow.next_step(con, me)
+
+
+def work_in_hand(con, me, t):
+    """What an agent already holds, said at once: its own task (with the brief) or the review it is in."""
+    if t["status"] == "claimed":
+        print("YOU ARE ON %s: finish it, then: board submit %s --how \"...\" --result \"...\" --wait" % (t["id"], t["id"]))
+        board_flow.cmd_brief(con, argparse.Namespace(id=t["id"]), me)
+        return
+    key = t["module"] or t["id"]
+    print("YOU ARE REVIEWING %s (%s). Finish it: board pass %s --close%s --wait   or   board fail %s%s --reason \"...\""
+          % (key, t["id"], key, board_runtest.pass_hint(con, [t["id"]]), key, (" --tasks " + t["id"]) if t["module"] else ""))
+    print("  To see it again: board test %s" % key)
 
 
 # ============================ batch work per module: fewer turns, the same rules per task
@@ -405,6 +483,14 @@ def batch_submit(con, a, me, mod):
     ids = [i for i in ids if tasks[i]["module"] == mod]
     if not ids:
         raise core.Refuse("you hold no task of module %s" % mod)
+    for tid in list(ids):
+        need = [d for d in board_early.must_wait(con, tasks[tid]) if d not in ids]
+        if need:
+            board_early.park(con, a, me, tid, need)
+            ids.remove(tid)
+    if not ids:
+        board_flow.chain(con, me)
+        return
     bad = []
     for tid in ids:
         extra.auto_takeover(con, tasks[tid], me)

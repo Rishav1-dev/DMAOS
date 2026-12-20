@@ -9,6 +9,7 @@ The parts (the step numbers match docs/HISTORY.md):
   board_checks.py  acceptance checks, `board verify`, disputes, failure routing (step 6)
   board_review.py  what a reviewer reads: the review sheet, who may review a module, the module test (step 5)
   board_rounds.py  submit and done, the reviewer's own copy, passing or failing a module, `board wait`
+  board_map.py     the code map: each file's names and inputs, its imports and its task (`board map`, briefs)
 """
 import argparse
 import board_git as gitmod
@@ -24,9 +25,14 @@ import board_who
 import board_backup
 import board_status
 import board_flow
+import board_again
+import board_fresh
+import board_map
 import board_checks
+import board_early
 import board_review
 import board_rounds
+import board_runtest
 from board_who import CMD, COMPACT, NO_PINGS, WAITING, guard_owner_flags
 # Names other files reach as v3.X (board_extra, board_plan, board_project, board_git), so they need not know
 # which part holds them.
@@ -41,7 +47,8 @@ core = None      # the running board module (board.py)
 extra = None     # board_extra
 identity = None  # board_identity
 
-PARTS = (board_who, board_backup, board_status, board_flow, board_checks, board_review, board_rounds)
+PARTS = (board_who, board_backup, board_status, board_flow, board_checks, board_review, board_rounds, board_early, board_runtest, board_fresh, board_again,
+         board_map)
 
 
 def connect(core_module, extra_module, identity_module):
@@ -58,6 +65,8 @@ def patch_pings():
         return CMD[0] in NO_PINGS  # not marked seen either
 
     def collect_pings(evs, con, me):
+        if board_fresh.label_only(con, me):
+            return []  # a subagent here for one review sees nothing else
         evs = [e for e in evs if me == "owner" or e["kind"] != "agent_joined"]  # joins: the owner's news only
         evs = sorted(evs, key=lambda e: 0 if e["kind"] == "fail" else 1)  # failures first
         return group_news(evs, core.all_tasks(con))
@@ -151,7 +160,11 @@ def register(sub, cmd):
     gitmod.core, gitmod.v3 = core, sys.modules[__name__]
     gitmod.register(sub, cmd)
     board_review.patch_flow()
+    board_early.register()
+    board_fresh.register()
+    board_again.register()
     core.set_hook("chain", board_flow.chain)
+    core.set_hook("parked", board_rounds.parked)
     board_flow.patch_after_claim()
     patch_pings()
     patch_events()
@@ -187,6 +200,7 @@ def register(sub, cmd):
     sp.add_argument("--yes", action="store_true")
     sp.add_argument("--since", type=float, default=0, help="minutes")
     cmd("brief", board_flow.cmd_brief, "the task on one screen: goal, files, needs, checks, last failure, context").add_argument("id", nargs="?", default="")
+    cmd("map", board_map.cmd_map, "the code map: tasks, their files, what each file has and who uses it").add_argument("what", nargs="?", default="")
     sp = cmd("edit", board_flow.cmd_edit, "change the brief, context or module of a task nobody started")
     sp.add_argument("id")
     for opt in ("--brief", "--ctx", "--module"):
@@ -228,6 +242,7 @@ def register(sub, cmd):
                                          "M 50-150, L 150-400, XL more); the board's estimate uses it")
     opt("status", "--full", action="store_true")
     opt("pass", "--attest", default="")
+    opt("pass", "--example", action="append", default=[], help="CODE => RESULT: the board runs it on the reviewed work")
     opt("fail", "--check", type=int, default=0)
     opt("fail", "--at", default="")
     opt("fail", "--excerpt", default="")
@@ -275,7 +290,10 @@ def with_wait(orig):
     def run(con, a, me):
         wait = bool(getattr(a, "wait", False))
         WAITING[0] = wait
+        board_fresh.SAID[0] = False
         orig(con, a, me)
-        if wait:
-            board_rounds.cmd_wait(con, argparse.Namespace(timeout=0), me)
+        if wait and board_fresh.SAID[0]:
+            print("Then run board wait.")
+        elif wait:
+            board_rounds.cmd_wait(con, argparse.Namespace(timeout=0, chained=True), me)
     return run

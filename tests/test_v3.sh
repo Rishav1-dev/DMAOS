@@ -754,8 +754,15 @@ $B add "Solo" --files lib/s.py --as owner >/dev/null
 out=$($B wait --timeout 3 --as A1)
 ok "one task: work it, then submit" "$out" "CONTINUE: you are on T1. Do not ask the owner. Work it, then board submit"
 no "one task: no board try first" "$out" "board try"
+fresh
+$B add "Module" --files lib/m.py,tests/test_m.py --as owner >/dev/null
+out=$($B wait --timeout 3 --as A1)
+ok "a task with several files: all of them in one step, not file by file" "$out" "CONTINUE: you are on T1.*Write all 2 files in one call.*then board submit"
+mkdir -p $T/proj/lib $T/proj/tests; echo "A = 1" > $T/proj/lib/m.py; echo "B = 1" > $T/proj/tests/test_m.py
+$B submit T1 --how x --result y --as A1 >/dev/null; $B test T1 --as A2 >/dev/null; $B fail T1 --reason "wrong" --as A2 >/dev/null
+no "a failed task is mended, not written again" "$($B status --as A1)" "Write all 2 files"
 out=$($B prompt --as A1)
-ok "the agent prompt says submit runs the checks" "$out" "board submit runs the owner-approved checks first"
+ok "the agent prompt says submit runs the code and the checks" "$out" "board submit loads and starts your code"
 no "the agent prompt no longer asks for board try first" "$out" "Check your work with: board try"
 
 echo "== a review already under way is shown again, not refused"
@@ -1020,6 +1027,38 @@ no "with its check disputed, the module's review is offered to a free agent" "$(
 no "... and the free agent can take it" "$($B test W --as A3)" "REFUSED"
 no "... the disputed task is not part of that review" "$($B status --full --as owner)" "TW2 .*TESTING"
 unset BOARD_AUTO_NEXT
+
+echo "== fewer turns: wait with work in hand, failing test shown (2026-12-17, bench run 9)"
+fresh
+$B add "Command line" --files lib/a.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+out=$($B wait --timeout 3 --as A1 2>&1)
+ok "wait for an agent already on a task says so at once" "$out" "YOU ARE ON T1"
+ok "... with the task's brief" "$out" "BRIEF T1"
+ok "... and how to finish it" "$out" "board submit T1"
+mkdir -p $T/proj/tests
+cat > $T/proj/tests/test_x.py <<'EOF'
+import unittest
+class T(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(1, 1)
+    def test_bad(self):
+        self.assertEqual(sum([2, 2]), 5)
+EOF
+$B check add T1 "tests pass" --cmd "python3 -m unittest discover -s tests" --as owner >/dev/null
+$B check approve T1 1 --as owner >/dev/null
+out=$($B submit T1 --how x --result y --as A1 2>&1)
+ok "a failed check names the failing test" "$out" "FAIL: test_bad"
+ok "... and shows its assertion" "$out" "AssertionError: 4 != 5"
+ok "... the summary line stays" "$out" "check 1 FAIL (exit 1"
+fresh
+printf 'def b():\n    return 2\n' > $T/proj/lib/b.py
+$B add "First" --files lib/a.py --as owner >/dev/null
+$B add "Second" --files lib/b.py --as owner >/dev/null
+$B claim T1 --as A1 >/dev/null
+out=$($B submit T1 --how x --result y --wait --as A1 2>&1)
+ok "submit --wait hands over the next task" "$out" "BRIEF T2"
+ok "... and prints its brief only once" "$(printf '%s\n' "$out" | grep -c 'BRIEF T2')" "^1$"
 echo "FAILED CHECKS: $FAILS"
 rm -rf $T
 [ $FAILS -eq 0 ]

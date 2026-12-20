@@ -206,6 +206,13 @@ def main(argv):
     except KeyError:
         die("%s is missing (this agent's shell commands run as that user): the owner runs "
             "setup.sh install, or board agent add %s --owner" % (run_user, user))
+    try:  # 2026-12-17: the session and all it starts cannot reach the internet (setup/netguard.py)
+        import netguard
+        if netguard.wanted(c):
+            netguard.lock()
+    except (ImportError, OSError) as e:
+        die("could not lock the agent out of the network (%s); the owner allows the network with "
+            "AGENT_NETWORK=on in board.env" % e)
     mine, theirs = socket.socketpair()
     if os.fork() == 0:
         try:

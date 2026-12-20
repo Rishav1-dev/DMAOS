@@ -13,6 +13,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
+import board_again
+
 core = None   # set by board_extra: the running board module
 extra = None  # set by board_extra: board_extra itself
 
@@ -52,7 +54,7 @@ def state_dict(con):
         out_tasks.append({
             "id": t["id"], "title": t["title"], "status": t["status"], "state": core.state_of(t, tasks),
             "needs": core.jl(t["needs"]), "needs_open": core.unmet(t, tasks),
-            "blocks": [x["id"] for x in core.dependants(t["id"], tasks)],
+            "blocks": [x["id"] for x in core.dependants(t["id"], tasks)], "again": board_again.text(t),
             "files": core.jl(t["files"]), "changed": core.jl(t["changed"]),
             "owner": t["owner"], "reviewer": t["reviewer"], "prev_owner": t["prev_owner"],
             "partial": core.jl(t["partial"]), "note": t["note"] or "", "result": t["result"] or "",

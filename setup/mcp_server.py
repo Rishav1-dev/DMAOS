@@ -20,14 +20,18 @@ The board removes the copy at pass or fail; the next review starts from a fresh 
 """
 import json
 import os
+import queue
 import re
 import shlex
 import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
 
 PROTOCOL = "2025-06-18"
+GRACE = 5  # seconds a waiting board command gets to end by itself once the session is gone
 CAP = 30000  # characters of tool output; more is cut with a note
 BOARD = os.environ.get("DMAOS_BOARD_CMD", "/usr/local/bin/board")
 PROJECT = os.environ.get("DMAOS_PROJECT") or os.getcwd()
@@ -45,35 +49,74 @@ TOOLS = [
     {"name": "board", "description": "Run a board command, e.g. args='wait' or 'submit TA1 --how \"...\" --result \"...\"'.",
      "inputSchema": schema({"args": S}, ["args"])},
     {"name": "shell", "description": "Run a shell command in the project folder (timeout in seconds, default 120). "
-                                     "While you review, it runs in your own copy of the code under review instead.",
+                                     "While you review, it runs in your own copy of the code under review instead. "
+                                     "as (every tool): only for a subagent, its label (A1.1).",
      "inputSchema": schema({"command": S, "timeout": I}, ["command"])},
     {"name": "read_file", "description": "Read a text file (path relative to the project; offset = first line, 0-based).",
      "inputSchema": schema({"path": S, "offset": I, "limit": I}, ["path"])},
-    {"name": "write_file", "description": "Write a whole text file (folders are created).",
-     "inputSchema": schema({"path": S, "content": S}, ["path", "content"])},
+    {"name": "write_file", "description": "Write whole text files (folders are created): files=[{path, content}, ...]. "
+                                          "Put every file of your task in one call.",
+     "inputSchema": schema({"files": {"type": "array", "items": schema({"path": S, "content": S}, ["path", "content"])}},
+                           ["files"])},
     {"name": "edit_file", "description": "Replace the one exact occurrence of old with new in a file.",
      "inputSchema": schema({"path": S, "old": S, "new": S}, ["path", "old", "new"])},
 ]
+for _t in TOOLS:  # a subagent's label
+    _t["inputSchema"]["properties"].setdefault("as", S)
+for _t in TOOLS:  # Claude Code holds tool schemas back until an agent searches for them; these five are always needed
+    _t["_meta"] = {"anthropic/alwaysLoad": True}
 
 
 class ToolError(Exception):
     pass
 
 
+# 2026-12-20: an agent and its subagents share this one server. Each has its own lane (the label it gives, "" for the
+# agent itself): its calls run in order, and no lane ever waits for another one.
+_lane = threading.local()
+_out = threading.Lock()
+
+
+def lane():
+    return getattr(_lane, "name", "")
+
+
+def label():
+    return ["--as", lane()] if lane() else []
+
+
+REST = {}  # 2026-12-17: what a lane's last cut output left out; board more shows it (nothing long is ever lost)
+
+
 def cut(text):
     if len(text) <= CAP:
+        REST[lane()] = ""
         return text
-    return text[:CAP] + "\n[output cut: %d more characters; ask for less]" % (len(text) - CAP)
+    REST[lane()] = text[CAP:]
+    return text[:CAP] + "\n[output cut: %d more characters; board more shows the next part]" % (len(text) - CAP)
+
+
+def more():
+    if not REST.get(lane()):
+        return "Nothing more: the last output was shown whole."
+    return cut(REST[lane()])
+
+
+_running = {}  # lane: the command it runs now
 
 
 def run(argv, timeout, shell=False):
+    p = subprocess.Popen(argv, shell=shell, cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+    _running[lane()] = p
     try:
-        p = subprocess.run(argv, shell=shell, cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        out = (e.output or b"").decode("utf-8", "replace")
+        out = p.communicate(timeout=timeout)[0].decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out = p.communicate()[0].decode("utf-8", "replace")
         raise ToolError(cut(out) + "\n[timed out after %g s]" % timeout)
-    out = p.stdout.decode("utf-8", "replace")
+    finally:
+        _running.pop(lane(), None)
     return cut(out) + ("" if p.returncode == 0 else "\n[exit code %d]" % p.returncode)
 
 
@@ -81,7 +124,7 @@ def where(path):
     return path if os.path.isabs(path) else os.path.join(PROJECT, path)
 
 
-_review = [None]  # what this agent reviews now: None = not asked yet, "" = nothing, else the module (or task)
+_review = {}  # lane: what it reviews now: None = not asked yet, "" = nothing, else the module (or task)
 
 
 def refresh_review():
@@ -89,17 +132,17 @@ def refresh_review():
     runs once at the start and after every board call. If the board cannot answer, this stays unknown and is asked
     again next time; the shell then runs as agentN-run, which still cannot reach the board."""
     try:
-        p = subprocess.run([BOARD, "review-status"], cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.run([BOARD, "review-status"] + label(), cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=60)
         m = re.search(r"^REVIEWING (\S+):", p.stdout.decode("utf-8", "replace"), re.M)
-        _review[0] = m.group(1) if m else ("" if p.returncode == 0 else None)
+        _review[lane()] = m.group(1) if m else ("" if p.returncode == 0 else None)
     except (OSError, subprocess.SubprocessError):
-        _review[0] = None
-    return _review[0]
+        _review[lane()] = None
+    return _review[lane()]
 
 
 def reviewing():
-    return _review[0] if _review[0] is not None else refresh_review()
+    return _review[lane()] if _review.get(lane()) is not None else refresh_review()
 
 
 # board commands that never start or end the caller's own review: no review-status call after them (~160 ms each)
@@ -109,6 +152,10 @@ READ_ONLY = {"status", "show", "brief", "diff", "help", "whoami", "inbox", "usag
 
 def t_board(a):
     args = shlex.split(a["args"])
+    if lane() and "--as" not in args and not any(x.startswith("--as=") for x in args):
+        args += label()
+    if args[:1] == ["more"]:  # the rest of the last cut output (kept by this server; not a board command)
+        return more()
     try:
         return run([BOARD] + args, timeout=None)  # board wait returns by itself
     finally:
@@ -140,29 +187,53 @@ def run_group(command, timeout):
         return {"out": (out or b"").decode("utf-8", "replace"), "rc": None, "timeout": True}
 
 
+_answers, _asked = {}, [0]  # the helper's answers by number, for the lanes that wait for them
+_turn = threading.Condition()
+
+
+def hear_helper():
+    """Reads the helper's answers; they come in any order, as the commands of several lanes run side by side."""
+    while True:
+        try:
+            r = json.loads(_helper.readline())
+        except (OSError, ValueError):
+            r = None
+        with _turn:
+            _answers[r["n"] if r else "gone"] = r
+            _turn.notify_all()
+        if not r:
+            return
+
+
 def via_helper(command, timeout):
     global _helper
+    r = None
     try:
-        if _helper is None:
-            _helper = socket.socket(fileno=int(SHELL_FD)).makefile("rwb")
-        _helper.write((json.dumps({"command": command, "timeout": timeout}) + "\n").encode())
-        _helper.flush()
-        line = _helper.readline()
+        with _turn:
+            if _helper is None:
+                _helper = socket.socket(fileno=int(SHELL_FD)).makefile("rwb")
+                threading.Thread(target=hear_helper, daemon=True).start()
+            _asked[0] += 1
+            n = _asked[0]
+            _helper.write((json.dumps({"n": n, "command": command, "timeout": timeout}) + "\n").encode())
+            _helper.flush()
+            _turn.wait_for(lambda: n in _answers or "gone" in _answers)
+            r = _answers.pop(n, None)
     except (OSError, ValueError):
-        line = b""
-    if not line:
+        pass
+    if not r:
         raise ToolError("the shell helper of this session is gone, so the command did not run (it never runs as "
                         "the agent itself). Start the session again: run claude again in the agent folder.")
-    return json.loads(line)
+    return r
 
 
 def t_shell(a):
     timeout = min(max(int(a.get("timeout") or 120), 1), 3600)
     if reviewing():  # the reviewer's commands run only in its review copy, as the sandbox user
-        out = run([BOARD, "review-shell", "--timeout", str(timeout), "--", a["command"]], timeout=timeout + 120)
+        out = run([BOARD, "review-shell"] + label() + ["--timeout", str(timeout), "--", a["command"]], timeout=timeout + 120)
         if "REFUSED: you are not reviewing" not in out:
             return out
-        _review[0] = ""  # the review ended (a sweep reopened it): the normal shell again
+        _review[lane()] = ""  # the review ended (a sweep reopened it): the normal shell again
     r = via_helper(a["command"], timeout) if SHELL_FD is not None else run_group(a["command"], timeout)
     if r["timeout"]:
         raise ToolError(cut(r["out"]) + "\n[timed out after %g s]" % timeout)
@@ -170,17 +241,26 @@ def t_shell(a):
 
 
 def shell_helper(fd):
-    """The session's shell, as agentN-run: one command at a time from the MCP server, until the session ends."""
+    """The session's shell, as agentN-run: commands from the MCP server, side by side, until the session ends."""
     os.umask(0o002)
-    conn = socket.socket(fileno=fd).makefile("rwb")
-    for line in conn:
+    sock = socket.socket(fileno=fd)
+    asks, says = sock.makefile("rb"), sock.makefile("wb")
+    one = threading.Lock()
+
+    def work(line):
+        n = None
         try:
             req = json.loads(line)
+            n = req.get("n")
             r = run_group(str(req["command"]), min(max(int(req["timeout"]), 1), 3600))
         except (ValueError, KeyError, TypeError, OSError) as e:
             r = {"out": "shell helper: %s" % e, "rc": 1, "timeout": False}
-        conn.write((json.dumps(r) + "\n").encode())
-        conn.flush()
+        with one:
+            says.write((json.dumps(dict(r, n=n)) + "\n").encode())
+            says.flush()
+
+    for line in asks:
+        threading.Thread(target=work, args=(line,), daemon=True).start()
 
 
 def t_read(a):
@@ -192,11 +272,19 @@ def t_read(a):
 
 def t_write(a):
     no_edit_in_review()
-    path = where(a["path"])
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(a["content"])
-    return "wrote %d characters to %s" % (len(a["content"]), a["path"])
+    # Many files a call (2026-12-18): with one file a call, agents wrote 1.4 files a step, against 5.1 through the shell.
+    files = a["files"] if "files" in a else [a]  # one path and content still works
+    if isinstance(files, str):
+        files = json.loads(files)
+    if not isinstance(files, list) or not files:
+        raise ToolError("give files=[{path, content}, ...]")
+    todo = [(where(f["path"]), str(f["content"]), f["path"]) for f in files]  # a bad entry stops the call before any write
+    for path, content, _ in todo:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    return "wrote %d file%s: %s" % (len(todo), "" if len(todo) == 1 else "s",
+                                    ", ".join("%s (%d characters)" % (name, len(c)) for _, c, name in todo))
 
 
 def t_edit(a):
@@ -210,6 +298,24 @@ def t_edit(a):
     with open(path, "w", encoding="utf-8") as f:
         f.write(text.replace(a["old"], a["new"], 1))
     return "edited %s" % a["path"]
+
+
+def shaped(name, args):
+    """The call in the tool's own shape. An agent that has not seen the schema guesses it: {"args": "{path, content}"}
+    was refused in bench run 11 and 48,000 characters were written a second time (126 s)."""
+    need = next(t["inputSchema"]["required"] for t in TOOLS if t["name"] == name)
+    known = need + (["path", "content"] if name == "write_file" else [])
+    if not isinstance(args, dict) or len(args) != 1 or set(args) & set(known):
+        return args
+    v = next(iter(args.values()))
+    if isinstance(v, str) and v.lstrip()[:1] == "{":
+        try:
+            v = json.loads(v)
+        except ValueError:
+            pass
+    if isinstance(v, dict):
+        return v
+    return {need[0]: v} if len(need) == 1 else args
 
 
 HANDLERS = {"board": t_board, "shell": t_shell, "read_file": t_read, "write_file": t_write, "edit_file": t_edit}
@@ -233,10 +339,14 @@ def call(params):
     if not fn:
         return {"content": [{"type": "text", "text": "unknown tool: %s" % name}], "isError": True}
     try:
-        return {"content": [{"type": "text", "text": fn(args)}], "isError": False}
+        return {"content": [{"type": "text", "text": fn(shaped(name, args))}], "isError": False}
     except ToolError as e:
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
-    except (OSError, KeyError, ValueError) as e:
+    except KeyError as e:
+        need = "files=[{path, content}, ...]" if name == "write_file" else ", ".join(
+            next(t["inputSchema"]["required"] for t in TOOLS if t["name"] == name))
+        return {"content": [{"type": "text", "text": "%s needs: %s (missing: %s)" % (name, need, e)}], "isError": True}
+    except (OSError, ValueError) as e:
         return {"content": [{"type": "text", "text": "%s: %s" % (type(e).__name__, e)}], "isError": True}
 
 
@@ -255,6 +365,52 @@ def answer(req):
     raise LookupError(m)
 
 
+def respond(req):
+    try:
+        out = {"jsonrpc": "2.0", "id": req["id"], "result": answer(req)}
+    except LookupError as e:
+        out = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": "unknown method %s" % e}}
+    except Exception as e:  # one bad call never ends the session
+        out = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": str(e)[:300]}}
+    with _out:
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+
+
+LABEL = re.compile(r"--as[= ]+([A-Za-z]+\d*(?:\.\d+)+)(?![\w.])")
+_lanes = {}    # lane: its queue of calls
+_waits = []    # one entry of its lane for each board command that may wait for long, from its arrival on
+
+
+def lane_of(req):
+    """-> (lane, does it wait). A subagent names itself in every board call; a call without a label that comes while the
+    agent itself waits can only be a subagent's, so it gets a lane of its own."""
+    p = req.get("params") if req.get("method") == "tools/call" else None
+    args = (p or {}).get("arguments")
+    args = args if isinstance(args, dict) else {}
+    name = str(args.pop("as", "") or "")
+    name = name if re.fullmatch(r"[A-Za-z]+\d*(\.\d+)+", name) else ""
+    if (p or {}).get("name") == "board":
+        text = str(args.get("args") or "")
+        m = LABEL.search(text)
+        return (m.group(1) if m else name), bool(re.match(r"\s*wait\b", text) or re.search(r"(^|\s)--wait\b", text))
+    if name:
+        return name, False
+    return (None if "" in _waits and p else ""), False
+
+
+def drain(name, q):
+    _lane.name = name
+    while True:
+        req, waits = q.get()
+        try:
+            respond(req)
+        finally:
+            if waits:
+                _waits.remove(name)
+            q.task_done()
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--shell-helper":
         return shell_helper(int(sys.argv[2]))
@@ -269,12 +425,31 @@ def main():
         else:
             if "id" not in req:  # a notification: no answer
                 continue
-            try:
-                out = {"jsonrpc": "2.0", "id": req["id"], "result": answer(req)}
-            except LookupError as e:
-                out = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": "unknown method %s" % e}}
-        sys.stdout.write(json.dumps(out) + "\n")
-        sys.stdout.flush()
+            name, waits = lane_of(req)
+            if name is None:
+                threading.Thread(target=respond, args=(req,), daemon=True).start()
+                continue
+            if name not in _lanes:
+                _lanes[name] = queue.Queue()
+                threading.Thread(target=drain, args=(name, _lanes[name]), daemon=True).start()
+            if waits:
+                _waits.append(name)
+            _lanes[name].put((req, waits))
+            continue
+        with _out:
+            sys.stdout.write(json.dumps(out) + "\n")
+            sys.stdout.flush()
+    # the session closed its side: finish what it asked for, but nobody is left to wait for work. A server that went on
+    # waiting kept the agent's place taken for minutes (2026-12-20).
+    end = time.time() + GRACE
+    while _waits and time.time() < end:
+        time.sleep(0.1)
+    for name in set(_waits):
+        p = _running.get(name)
+        if p:
+            p.terminate()
+    for q in list(_lanes.values()):
+        q.join()
 
 
 if __name__ == "__main__":

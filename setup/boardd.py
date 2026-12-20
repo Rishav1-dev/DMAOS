@@ -37,6 +37,7 @@ import tempfile
 import time
 
 import gitops
+import netguard
 import projects
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
@@ -386,12 +387,18 @@ def handle_runner(conn, uid):
         try:
             p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, user=xu, group=xg, extra_groups=[],
-                                 start_new_session=True, close_fds=True)
+                                 start_new_session=True, close_fds=True,
+                                 # 2026-12-17: agent-written code cannot reach the internet (setup/netguard.py)
+                                 preexec_fn=netguard.lock if netguard.wanted(C) else None)
         except FileNotFoundError:
             conn.sendall(json.dumps({"rc": 127, "out": "command not found: %s" % argv[0]}).encode())
             return
         except OSError as e:
             conn.sendall(json.dumps({"rc": 126, "out": str(e)}).encode())
+            return
+        except subprocess.SubprocessError as e:  # the network lock failed: the check never runs unlocked
+            conn.sendall(json.dumps({"rc": 126, "out": "the check was not run: %s (the owner allows the network "
+                                                       "with AGENT_NETWORK=on in board.env)" % e}).encode())
             return
         finish_check(conn, p, argv, timeout, t0)
     finally:

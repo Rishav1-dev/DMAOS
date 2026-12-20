@@ -245,7 +245,7 @@ ok "approve needs the version that was read" "$($B plan approve --as owner)" "na
 ok "a stale version is refused" "$($B plan approve --version 2 --as owner)" "the plan waiting now is v3, not v2"
 ok "reject needs the version too" "$($B plan reject --as owner --reason x)" "name the plan version you read: board plan reject --version 3"
 out=$($B plan approve --version $(PV) --as owner)
-ok "approve creates everything" "$out" "^PLAN v3 APPROVED: 2 modules and 4 tasks created, 2 checks left as drafts. The board is in the work phase.$"
+ok "approve creates everything" "$out" "^PLAN v3 APPROVED: 2 modules and 4 tasks created, 2 checks left as drafts: THEY WILL NOT RUN (--with-checks approves them too). The board is in the work phase.$"
 wait $WPID
 ok "the waiting agent woke up with work" "$(cat $T/wait.txt)" "T[AB][0-9]"
 ok "the phase is work" "$($B setting phase)" "^phase = work$"
@@ -470,5 +470,209 @@ ok "... it is told to wait" "$out" "board wait"
 $B plan approve --version $(PV) --as owner >/dev/null
 sql "UPDATE tasks SET status='done'"
 ok "once everything is done and planned, agents are told to stop" "$($B status --as A2)" "and stop"
+
+echo "== per-task spec and module-sized tasks (2026-12-17)"
+fresh
+$B plan spec 'Rule A: HP starts at 30. Rule B: gold is never negative. Rule C: the shop sells 5 items.' --as owner >/dev/null
+cat > $T/proj/s.txt <<'PLAN'
+project: P
+module A: Auth | folders: src/auth/
+--TA1: hp | files: src/auth/a.py | size: L
+----spec: Rule A: HP starts at 30.
+----spec: Rule B: gold is never negative.
+--TA2: shop | files: src/auth/b.py | size: L
+PLAN
+ok "spec lines are read into the task" "$(parsef $T/proj/s.txt)" '"spec": "Rule A: HP starts at 30.\\nRule B: gold is never negative."'
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n----spec: orphan\n--TA1: a | files: src/auth/a.py | size: L\n' > $T/proj/s2.txt
+ok "a spec line before any task is an error" "$(parsef $T/proj/s2.txt)" "line 3: a spec line must come after a task line"
+python3 -c "print('project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: L\n----spec: ' + 'x' * 4100)" > $T/proj/s3.txt
+ok "a task's spec has a size cap" "$(parsef $T/proj/s3.txt)" "spec text longer than 4000 characters"
+ok "the format explains spec lines" "$($B plan format --as owner)" "----spec: TEXT"
+ok "... and asks for module-sized tasks" "$($B plan format --as owner)" "module-sized"
+$B status --as A1 >/dev/null
+$B plan submit s.txt --as A1 >/dev/null
+out=$($B plan show --as owner)
+ok "plan show names tasks without spec lines" "$out" "NOTE: 1 of 2 tasks have no ----spec lines (TA2)"
+no "a plan of L tasks gets no small-task note" "$out" "are size S or M"
+$B plan approve --version $(PV) --as owner >/dev/null
+out=$($B claim TA1 --as A2)
+ok "the task brief carries its spec part" "$out" "Rule B: gold is never negative"
+no "... and not the rest of the spec" "$out" "Rule C"
+out=$($B plan spec --as A2)
+ok "an agent on a task reads its own spec part" "$out" "Rule A: HP starts at 30"
+no "... not the whole spec" "$out" "Rule C"
+ok "... and is told how to read the whole spec" "$out" "board plan spec --full"
+ok "--full prints the whole spec" "$($B plan spec --full --as A2)" "Rule C"
+ok "the owner always reads the whole spec" "$($B plan spec --as owner)" "Rule C"
+ok "an agent without a spec part reads the whole spec" "$($B plan spec --as A3)" "Rule C"
+echo "== fewer turns: the reviewer gets the spec part, counts go into checks (2026-12-17, bench run 9)"
+mkdir -p $T/proj/src/auth; printf 'HP = 30\n' > $T/proj/src/auth/a.py
+$B submit TA1 --how "x" --result "y" --as A2 >/dev/null 2>&1
+$B claim TA2 --as A2 >/dev/null 2>&1; printf 'SHOP = 5\n' > $T/proj/src/auth/b.py
+$B submit TA2 --how "x" --result "y" --as A2 >/dev/null 2>&1
+out=$($B test A --as A3 2>&1)
+ok "the review sheet carries the reviewed task's spec part" "$out" "Rule A: HP starts at 30"
+no "... and not the rest of the spec" "$out" "Rule C"
+fresh
+{ echo 'project: P'; echo 'module A: Auth | folders: src/auth/'; for i in 1 2 3 4 5 6 7; do echo "--TA$i: t$i | files: src/auth/f$i.py | size: S"; done; } > $T/proj/small.txt
+$B status --as A1 >/dev/null
+$B plan submit small.txt --as A1 >/dev/null
+ok "a plan of many small tasks gets a note" "$($B plan show --as owner)" "NOTE: 7 of 7 tasks are size S or M"
+no "... no spec-line note when no spec is set" "$($B plan show --as owner)" "no ----spec lines"
+echo "== module claims: a module is claimed, built and reviewed as one piece (2026-12-17, bench run 10)"
+fresh; mkdir -p $T/proj/src/pay
+ok "claim_unit is task unless the owner sets it" "$($B setting claim_unit --as owner)" "^claim_unit = task$"
+ok "an agent cannot set it" "$($B setting claim_unit module --as A1 2>&1)" "REFUSED"
+ok "the owner sets claim_unit module" "$($B setting claim_unit module --as owner)" "^claim_unit = module$"
+$B setting review_example off --as owner >/dev/null; $B setting fresh_review off --as owner >/dev/null
+ok "only module or task" "$($B setting claim_unit file --as owner 2>&1)" "claim_unit module|task"
+$B setting early_start off --as owner >/dev/null  # this part tests modules that wait for their needs
+ok "the format says a module is one piece" "$($B plan format --as A1)" "claimed, built and reviewed as one piece"
+cat > $T/proj/m.txt <<'PLAN'
+project: Shop
+module A: Core | folders: src/auth/
+--TA1: models | files: src/auth/m.py | size: M | about: the data model
+----spec: Rule A: HP starts at 30.
+----check: test -f src/auth/m.py
+--TA2: store | files: src/auth/s.py | needs: TA1 | size: M | about: saves models
+----check: test -f src/auth/s.py
+module B: Cart | folders: src/cart/
+--TB1: cart | files: src/cart/c.py | needs: TA2 | size: M
+----spec: Rule B: gold is never negative.
+--TB2: totals | files: src/cart/t.py | needs: TB1 | size: S
+module C: Pay | folders: src/pay/
+--TC1: pay | files: src/pay/p.py | size: M
+PLAN
+$B status --as A1 >/dev/null
+out=$($B plan submit m.txt --as A1)
+ok "the summary counts one task per module" "$out" '^PLAN v1 from A1: "Shop", 3 modules, 3 tasks, 2 draft checks$'
+ok "... and says why" "$out" "each module is claimed, built and reviewed as one piece (5 planned tasks)"
+ok "... a module that needs another says so" "$out" "^  B Cart (src/cart/) 1 tasks, needs A$"
+ok "approve creates one task per module" "$($B plan approve --version $(PV) --as owner)" "^PLAN v1 APPROVED: 3 modules and 3 tasks created, 2 checks left as drafts"
+row() { python3 -c "import sqlite3, sys; c = sqlite3.connect('$T/db/b.db'); print(*c.execute(sys.argv[1]).fetchone(), sep=' | ')" "$1"; }
+ok "the module task holds every file of the module" "$(row "SELECT id, files, needs FROM tasks WHERE id='TA1'")" '^TA1 | \["src/auth/m.py", "src/auth/s.py"\] | \[\]$'
+ok "a need on another module's task becomes a need on that module" "$(row "SELECT needs FROM tasks WHERE id='TB1'")" '^\["TA1"\]$'
+ok "the module keeps every check of its tasks" "$(row "SELECT COUNT(*) FROM checks WHERE task='TA1'")" "^2$"
+ok "... and the spec parts of its tasks" "$(row "SELECT spec FROM tasks WHERE id='TB1'")" "Rule B: gold is never negative"
+ok "the waiting module cannot be claimed" "$($B claim TB1 --as A2 2>&1)" "TB1 has to wait: it needs TA1"
+ok "an independent module can, at the same time" "$($B claim TC1 --as A2)" 'Claimed TC1'
+out=$($B claim TA1 --as A1)
+ok "claiming a module holds all its files" "$out" "src/auth/m.py, src/auth/s.py"
+ok "... and its brief lists every planned task" "$out" "TA2 store"
+printf 'x = 1\n' > $T/proj/src/auth/m.py; printf 'y = 1\n' > $T/proj/src/auth/s.py
+$B submit TA1 --how "x" --result "y" --changed src/auth/m.py,src/auth/s.py --as A1 >/dev/null 2>&1
+ok "one review covers the whole module" "$($B test A --as A3 2>&1)" "src/auth/s.py"
+$B pass A --close --as A3 >/dev/null 2>&1
+ok "the passed module is done" "$(row "SELECT status FROM tasks WHERE id='TA1'")" "^done$"
+ok "... and the module that needs it is unlocked (dealt to the free reviewer)" "$(row "SELECT status, owner FROM tasks WHERE id='TB1'")" "^claimed | A3$"
+fresh
+$B setting claim_unit module --as owner >/dev/null; $B setting review_example off --as owner >/dev/null; $B setting fresh_review off --as owner >/dev/null; $B setting early_start off --as owner >/dev/null; $B status --as A1 >/dev/null
+printf 'project: P\nmodule A: X | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M\n--TA2: b | files: src/auth/b.py | size: M\nmodule B: Y | folders: src/cart/\n--TB1: c | files: src/cart/c.py | needs: TA1 | size: M\n--TB2: d | files: src/cart/d.py | size: M\n' > $T/proj/chain.txt
+out=$($B plan submit chain.txt --as A1)
+ok "with 2 agents, a plan whose modules all wait in a line is refused" "$out" "no two modules can be built at the same time"
+printf 'project: P\nmodule A: X | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M\n--TA2: b | files: src/auth/b.py | size: M\n--TA3: c | files: src/auth/c.py | size: M\n--TA4: d | files: src/auth/d.py | size: M\n' > $T/proj/one.txt
+ok "... so is one module of many tasks" "$($B plan submit one.txt --as A1)" "no two modules can be built at the same time"
+printf 'project: P\nmodule A: X | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M\n--TA2: b | files: src/auth/b.py | size: M\n' > $T/proj/tiny.txt
+ok "a tiny project may stay one module" "$($B plan submit tiny.txt --as A1)" "^PLAN v1 from A1"
+printf 'project: P\nmodule A: X | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M\n--TA2: b | files: src/auth/b.py | needs: TB2 | size: M\nmodule B: Y | folders: src/cart/\n--TB1: c | files: src/cart/c.py | needs: TA1 | size: M\n--TB2: d | files: src/cart/d.py | size: M\nmodule C: Z | folders: src/pay/\n--TC1: e | files: src/pay/e.py | size: M\n' > $T/proj/loop.txt
+mkdir -p $T/proj/src/pay
+out=$($B plan submit loop.txt --as A1)
+ok "two modules that need each other are a loop" "$out" "dependency loop: T[AB]1 -> T[AB]1 -> T[AB]1"
+ok "... with the way out" "$out" "a module waits for every module it needs: move the task or merge the modules"
+$B setting claim_unit task --as owner >/dev/null
+ok "with task claims, one module of many tasks is fine" "$($B plan submit one.txt --as A1)" "^PLAN v[0-9]* from A1"
+echo "== lean code rule and whole module briefs (2026-12-18, bench run 10b)"
+fresh
+ok "the worker prompt asks for the least code" "$($B prompt --as A1)" "least code that fully meets the spec"
+ok "... and for no test files of its own" "$($B prompt --as A1)" "Write no test files"
+ok "... without cutting what the spec asks to validate" "$($B prompt --as A1)" "never cut validation"
+$B setting claim_unit module --as owner >/dev/null; $B setting review_example off --as owner >/dev/null; $B setting fresh_review off --as owner >/dev/null; $B setting early_start off --as owner >/dev/null; $B status --as A1 >/dev/null
+python3 -c "
+x = lambda n: (\"Rule %d \" % n) + \"y\" * 2500 + (\" END-A%d\" % n)
+a = \"z\" * 280 + \" END-ABOUT\"
+print(\"project: P\\nmodule A: X | folders: src/auth/\")
+for i in (1, 2, 3):
+    print(\"--TA%d: t%d | files: src/auth/f%d.py | size: M | about: %s\" % (i, i, i, a))
+    print(\"----spec: \" + x(i))
+" > $T/proj/long.txt
+$B plan submit long.txt --as A1 >/dev/null; $B plan approve --version $(PV) --as owner >/dev/null
+out=$($B claim TA1 --as A2)
+ok "a module brief keeps its whole checklist" "$out" "- TA3 t3: z*z END-ABOUT"
+ok "... and every spec part of the module" "$out" "END-A3"
+no "... nothing is capped" "$out" "brief capped"
+echo "== the plan points to the owner's spec sections (2026-12-18, bench run 10c)"
+fresh; mkdir -p $T/proj/src/pay
+cat > $T/proj/SPEC.md <<'SPEC'
+# Shop
+
+Intro text.
+
+## General rules
+
+- Money is never a float.
+
+## 1. `src/auth/a.py`
+
+Login takes an email. EXACT-ONE, with `code`.
+
+```
+## not a heading
+```
+AFTER-FENCE
+
+### 1.1 Lockout
+
+Five failed tries lock it.
+
+## 2. Cart
+
+EXACT-TWO
+
+## 10. Payments
+
+EXACT-TEN
+SPEC
+$B plan spec --file SPEC.md --as owner >/dev/null
+$B status --as A1 >/dev/null
+PLANREF() { printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: login | files: src/auth/a.py | size: M | about: Build the login page first, the cart needs its user.\n----spec: #1, #General rules\n--TA2: more | files: src/auth/b.py | needs: TA1 | size: M | about: b\n----spec: #general rules, #1.1\nmodule B: Cart | folders: src/cart/\n--TB1: cart | files: src/cart/c.py | needs: TA1 | size: M | about: c\n----spec: %s\n' "$1" > $T/proj/ref.txt; }
+PLANREF '#99'
+out=$($B plan submit ref.txt --as A1)
+ok "a section the spec does not have is an error, with its line" "$out" "^line 9: the spec has no section #99"
+ok "... and lists the sections there are" "$out" "General rules; 1. src/auth/a.py; 1.1 Lockout; 2. Cart; 10. Payments"
+no "... a heading inside a code block is not one" "$out" "not a heading"
+PLANREF "$(python3 -c "print('the cart must hold things ' * 20)")"
+ok "retyping the spec is refused when it has sections" "$($B plan submit ref.txt --as A1)" "^line 9: TB1 retypes the spec (.* characters): name its sections instead, ----spec: #1, #2"
+PLANREF '#2'
+out=$($B plan submit ref.txt --as A1)
+ok "a plan of section names is accepted" "$out" "^PLAN v1 from A1"
+ok "the summary names sections no task covers, the intro under the title too" "$out" "NOTE: no task names these spec sections: Shop; 10. Payments$"
+$B plan approve --version $(PV) --as owner >/dev/null
+out=$($B claim TA1 --as A2)
+ok "the brief has the owner's exact words" "$out" 'Login takes an email. EXACT-ONE, with `code`.'
+ok "... past a code block" "$out" "AFTER-FENCE"
+ok "... with the subsections" "$out" "Five failed tries lock it"
+ok "... and the rules for everyone" "$out" "Money is never a float"
+ok "... and the planner's short explanation" "$out" "Build the login page first, the cart needs its user"
+no "... but no other section (#1 is not #10)" "$out" "EXACT-TEN"
+no "... nor the next one" "$out" "EXACT-TWO"
+fresh
+printf '# S\n\n## 1. One\n\nONE\n\n## Rules\n\nRULE-TEXT\n' > $T/proj/SPEC.md
+$B plan spec --file SPEC.md --as owner >/dev/null; $B setting claim_unit module --as owner >/dev/null; $B setting review_example off --as owner >/dev/null; $B setting fresh_review off --as owner >/dev/null; $B status --as A1 >/dev/null
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M | about: a\n----spec: #1, #Rules\n--TA2: b | files: src/auth/b.py | size: M | about: b\n----spec: #Rules\n' > $T/proj/mod.txt
+$B plan submit mod.txt --as A1 >/dev/null; $B plan approve --version $(PV) --as owner >/dev/null
+ok "a module carries a section its tasks share only once" "$($B claim TA1 --as A2 | grep -c RULE-TEXT)" "^1$"
+ok "the format explains section names" "$($B plan format --as A1)" "----spec: #3, #General rules"
+ok "... and for a plan that never repeats the spec" "$($B plan format --as A1)" "Never explain or repeat the spec"
+python3 -c "print('project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S | about: ' + 'w' * 600)" > $P/about.plan
+ok "an explanation may be 600 characters" "$(parsef $P/about.plan)" "^OK "
+python3 -c "print('project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S | about: ' + 'w' * 601)" > $P/about.plan
+ok "... and no more" "$(parsef $P/about.plan)" "^line 3: about longer than 600 characters"
+fresh
+$B status --as A1 >/dev/null
+printf 'project: P\nmodule A: Auth | folders: src/auth/\n--TA1: a | files: src/auth/a.py | size: M | about: a\n----spec: #1\n' > $T/proj/nospec.txt
+ok "a section name without an owner's spec is an error" "$($B plan submit nospec.txt --as A1)" "^line 4: #1 names a spec section, but the owner set no spec"
+ok "naming only a subsection warns about its parent's own text" "$(PYF 'plan, e = p.parse("project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S\n----spec: #1.1\n"); e += p.fill_spec(plan, "# T\n## 1. One\n\nintro\n\n### 1.1 Sub\n\nx\n\n## 2. Two\n\n### 2.1 Deep\n\ny\n"); print(e, plan["unnamed"])')" "^\[\] \['1. One', '2.1 Deep'\]$"
+ok "the title names only the intro, not the whole spec" "$(PYF 'plan, e = p.parse("project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S\n----spec: #T\n"); e += p.fill_spec(plan, "# T\n\nintro\n\n## 1. One\n\nx\n"); print(e, repr(plan["modules"][0]["tasks"][0]["spec"]), plan["unnamed"])')" "^\[\] '# T\\\\n\\\\nintro' \['1. One'\]$"
+ok "with several top headings each is a whole section" "$(PYF 'plan, e = p.parse("project: P\nmodule A: X | folders: a/\n--TA1: x | files: a/x | size: S\n----spec: #Part A\n"); e += p.fill_spec(plan, "# Part A\n\n## Sub\n\nx\n\n# Part B\n\ny\n"); print(e, "## Sub" in plan["modules"][0]["tasks"][0]["spec"], plan["unnamed"])')" "^\[\] True \['Part B'\]$"
 echo "FAILED CHECKS: $FAILS"
 [ $FAILS = 0 ]

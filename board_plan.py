@@ -40,7 +40,7 @@ KEPT_WEIGHT = 1     # ... and that kept speed counts as this many of the new boa
 
 def migrate(con):
     have = [r["name"] for r in con.execute("PRAGMA table_info(tasks)")]
-    for col in ("split_of", "for_agent"):
+    for col in ("split_of", "for_agent", "planned"):  # planned: the planned tasks a module claim holds (JSON)
         if col not in have:
             try:
                 con.execute("ALTER TABLE tasks ADD COLUMN %s TEXT" % col)
@@ -148,7 +148,20 @@ SIZE_UNITS = {"S": 1, "M": 2, "L": 4, "XL": 8}  # the size a plan, or whoever ad
 W_FORMULA = [1, 1, 0.15, 3, 0.1, 1]  # the formula as weights of _x: 1, spec, asserts, heavy, branches, size
 
 
+def planned(t):
+    """The planned tasks a module claim holds: [{id, title, files, needs, size, about, spec}], [] for other tasks."""
+    return core.jl(t["planned"]) if "planned" in t.keys() and t["planned"] else []
+
+
+def load(parts):
+    """The work in planned tasks, as units: their sizes' measured time ratios added up. 2026-12-18, bench run 10d:
+    a module counted as one L (48 s) whatever it held; its six modules took 8 to 17 s for each of these units."""
+    return round(sum(SIZE_SCALE.get(p.get("size"), SIZE_SCALE["M"]) for p in parts), 1)
+
+
 def _x(con, t):
+    if planned(t):
+        return [0, 0, 0, 0, 0, load(planned(t))]
     size = t["size"] if "size" in t.keys() else None
     if size in SIZE_UNITS:
         return [0, 0, 0, 0, 0, SIZE_UNITS[size]]
@@ -179,7 +192,7 @@ def history(con):
     for r in con.execute("SELECT task, actor, ts FROM events WHERE kind='claim' ORDER BY id"):
         claims[r["task"]] = (r["actor"], r["ts"])
     subs = {}
-    for r in con.execute("SELECT task, ts FROM events WHERE kind='submit' ORDER BY id"):
+    for r in con.execute("SELECT task, ts FROM events WHERE kind IN ('submit','written') ORDER BY id"):
         subs.setdefault(r["task"], r["ts"])
     groups, start = {}, {}
     for tid, (actor, ts) in claims.items():
@@ -385,8 +398,9 @@ def _lx(con, t):
     """Inputs of the three-point model: 1, log spec, log asserts, log files, has a size, log of its size scale."""
     s, a, _, _ = features(con, t)
     size = t["size"] if "size" in t.keys() else None
+    scale = load(planned(t)) or SIZE_SCALE.get(size)
     return [1.0, math.log(1 + s), math.log(1 + a), math.log(max(len(core.jl(t["files"])), 1)),
-            1.0 if size in SIZE_SCALE else 0.0, math.log(SIZE_SCALE[size]) if size in SIZE_SCALE else 0.0]
+            1.0 if scale else 0.0, math.log(scale) if scale else 0.0]
 
 
 # Pulled towards: time grows with the spec as the formula has it (1 + spec/400) and with the measured size scale;
@@ -769,6 +783,44 @@ def split_hint(con, me):
 
 # ---------------------------------------------------------------------------------------------- split
 
+def halves(t):
+    """The files of a task as two lists that can be written apart, or None. A module claim is cut between its planned
+    tasks, where neither side needs the other; another task between its files, each with its own test."""
+    files, parts = core.jl(t["files"]), planned(t)
+    if parts:
+        items = [([f for f in p["files"] if f in files], load([p]), {p["id"]} | set(p["needs"])) for p in parts]
+    else:
+        items = [([f], 1, {re.sub(r"^test_|_test$|\.(test|spec)$", "", _stem(f))}) for f in files]
+    groups = []  # what needs each other, or shares a file, stays together
+    for fs, work, ties in items:
+        ties = set(ties) | set(fs)
+        for g in [g for g in groups if g[2] & ties]:
+            groups.remove(g)
+            fs, work, ties = g[0] + [f for f in fs if f not in g[0]], g[1] + work, g[2] | ties
+        groups.append((fs, work, ties))
+    groups = [g for g in groups if g[0]]
+    if len(groups) < 2:
+        return None
+    piles = [[[], 0], [[], 0]]
+    for fs, work, _ in sorted(groups, key=lambda g: -g[1]):
+        pile = min(piles, key=lambda p: p[1])
+        pile[0] += fs
+        pile[1] += work
+    piles[0][0] += [f for f in files if f not in piles[0][0] + piles[1][0]]
+    one, two = ([f for f in files if f in p[0]] for p in piles)
+    return (one, two) if files[0] in one else (two, one)
+
+
+def _give(con, t, pieces):
+    """A split module claim: (brief lines, spec, planned JSON) for each piece, from the planned tasks it got."""
+    out = []
+    for p in pieces:
+        mine = [x for x in planned(t) if set(x["files"]) & set(p["files"])]
+        out.append(("\n".join("- %s %s: %s" % (x["id"], x["title"], x["about"]) for x in mine),
+                    "\n\n".join(dict.fromkeys(x["spec"] for x in mine if x["spec"])), json.dumps(mine)))
+    return out
+
+
 def _piece(spec):
     d = {"files": [], "provides": [], "uses": []}
     for part in spec.split(";"):
@@ -798,6 +850,24 @@ def soonest_free(con, me):
     return min(here, key=lambda ag: (left(ag), ag))
 
 
+def _names(cmd, files):
+    """The files a check command names, by path or else by file name alone (discover('tests', 'test_a.py'))."""
+    def said(x):
+        return re.search(r"(?<![\w.-])%s(?![\w-])" % re.escape(x), cmd)
+    return ({f for f in files if said(f)} or {f for f in files if said(os.path.basename(f))}
+            or {f for f in files if "/" in f and said(os.path.splitext(f)[0].replace("/", "."))})  # from pkg.mod import x
+
+
+def _move_checks(con, tid, nid, files, every):
+    """A check that names only a split piece's files goes with the piece. It stayed with the parent before: the piece
+    was submitted unchecked, the parent could not pass its broken test, and its agent could not review the piece while
+    still on the parent, so both agents stood still (2026-12-18, bench run 10e)."""
+    for r in con.execute("SELECT n, cmd FROM checks WHERE task=? AND cmd != ''", (tid,)).fetchall():
+        named = _names(r["cmd"], every)
+        if named and named <= set(files):
+            con.execute("UPDATE checks SET task=? WHERE task=? AND n=?", (nid, tid, r["n"]))
+
+
 def cmd_split(con, a, me):
     pieces = [_piece(p) for p in (a.piece or [])]
     tid = core.norm_id(a.id)
@@ -806,6 +876,8 @@ def cmd_split(con, a, me):
         t = core.need_task(tasks, tid)
         if t["status"] != "claimed" or (t["owner"] != me and me != "owner"):
             raise core.Refuse("only the agent working on %s can split it" % tid)
+        if core.unmet(t, tasks):
+            raise core.Refuse("%s is written before its needs have passed, so it stays in one piece" % tid)
         if len(pieces) < 2:
             raise core.Refuse("give at least two pieces: --piece \"files=...;provides=...\" --piece ...")
         parent = sorted(core.norm_path(f) for f in core.jl(t["files"]))
@@ -831,23 +903,30 @@ def cmd_split(con, a, me):
             raise core.Refuse("no other agent is here; name one with --to A2")
         n = con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0]
         made = []
-        for p in pieces[1:]:
+        parts = _give(con, t, pieces) if planned(t) else [(t["brief"] or "", t["spec"] or "", None)] * len(pieces)
+        for p, (text, spec, inner) in zip(pieces[1:], parts[1:]):
             n += 1
             nid = "T%d" % n
             title = "%s part: %s" % (tid, ", ".join(p["provides"]) or ", ".join(p["files"]))
             brief = ("Part of %s, split by %s. Write only %s%s. It must not use the other parts.\n%s" % (
                 tid, me, ", ".join(p["files"]), ("; provide " + ", ".join(p["provides"])) if p["provides"] else "",
-                t["brief"] or ""))[:2000]
+                text))[:6000]
             con.execute("INSERT INTO tasks(id,n,title,note,needs,files,status,created_by,created_at,module,brief,ctx,"
-                        "split_of,for_agent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "split_of,for_agent,spec,planned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (nid, n, title, "", "[]", json.dumps(p["files"]), "todo", me, time.time(), t["module"], brief,
-                         t["ctx"], tid, to))
+                         t["ctx"], tid, to, spec, inner))
+            _move_checks(con, tid, nid, p["files"], parent)
             core.add_event(con, me, "split", nid, parent=tid, to=to)
             made.append((nid, p["files"]))
         con.execute("UPDATE tasks SET files=? WHERE id=?", (json.dumps(pieces[0]["files"]), tid))
+        if planned(t):
+            con.execute("UPDATE tasks SET brief=?, spec=?, planned=? WHERE id=?",
+                        ("Build every part listed here, then submit once (the rest of the module was split off):\n" + parts[0][0],
+                         parts[0][1], parts[0][2], tid))
     print("Split %s: you keep %s; %s." % (tid, ", ".join(pieces[0]["files"]),
                                           "; ".join("%s (%s) goes to %s" % (i, ", ".join(f), to) for i, f in made)))
-    print("  %s's approved checks run on the combined result once every part is submitted." % tid)
+    print("  A check on one piece's files runs when that piece is submitted; %s's other approved checks run on the "
+          "combined result once every part is submitted." % tid)
 
 
 def children(con, tid):
@@ -905,6 +984,17 @@ def _stem(path):
     return os.path.basename(os.path.dirname(path)) if base == "__init__" else base
 
 
+class Blocked(str):
+    """A dependency problem that passes by itself: t can go on once that task is done."""
+    task = None
+
+
+def _blocked(task, text):
+    out = Blocked(text)
+    out.task = task
+    return out
+
+
 def dependency_problem(con, t, batch=()):
     """A dependency nobody wrote down: t imports a file that another, unfinished task makes. t's code would be tested
     and merged without that file (the test copy holds main and t's own files only), so the board refuses at submit.
@@ -940,12 +1030,12 @@ def dependency_problem(con, t, batch=()):
                     "Tell the owner to join %s and %s into one task."
                     % (", ".join(loop), " -> ".join(loop + [loop[0]]), ", ".join(loop[:-1]), loop[-1]))
         if x["status"] == "todo" and not core.unmet(x, tasks):
-            return ("%s imports %s, which %s makes, and nobody has taken %s yet. Nothing was submitted: your code would "
-                    "be tested and merged without it. Take it first: board release %s, then board claim %s."
-                    % (f, hit[0], x["id"], x["id"], t["id"], x["id"]))
-        return ("%s imports %s, which %s makes (%s, not merged yet). Nothing was submitted: your code would be tested "
-                "and merged without it. Wait for %s to be done (board wait), then submit again."
-                % (f, hit[0], x["id"], core.state_of(x, tasks).lower(), x["id"]))
+            return _blocked(x["id"], "%s imports %s, which %s makes, and nobody has taken %s yet. Nothing was submitted: "
+                            "your code would be tested and merged without it. Take it first: board release %s, then "
+                            "board claim %s." % (f, hit[0], x["id"], x["id"], t["id"], x["id"]))
+        return _blocked(x["id"], "%s imports %s, which %s makes (%s, not merged yet). Nothing was submitted: your code "
+                        "would be tested and merged without it. Wait for %s to be done (board wait), then submit again."
+                        % (f, hit[0], x["id"], core.state_of(x, tasks).lower(), x["id"]))
     return None
 
 

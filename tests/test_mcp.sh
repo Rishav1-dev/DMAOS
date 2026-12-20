@@ -32,11 +32,29 @@ if want server; then
   ok "a notification gets no answer (two answers for two requests)" "$(printf '%s\n' "$out" | wc -l)" "^2$"
   ok "tools/list has exactly five tools" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]))')" "^\['board', 'edit_file', 'read_file', 'shell', 'write_file'\]$"
   ok "every tool has an input schema" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(all(t["inputSchema"]["type"]=="object" for t in json.load(sys.stdin)["result"]["tools"]))')" "^True$"
+  out=$(D "[$INIT, $INITED, {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]")
+  ok "every tool asks to be shown whole from the start" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(all(t["_meta"]["anthropic/alwaysLoad"] is True for t in json.load(sys.stdin)["result"]["tools"]))' 2>&1)" "^True$"
+  D "[$INIT, $(call 4 write_file '{"args":"{\"path\":\"w/a.txt\",\"content\":\"wrapped\"}"}')]" >/dev/null
+  ok "write_file inside args works (bench run 11: 48,000 characters were sent twice)" "$(cat $T/proj/w/a.txt 2>&1)" "^wrapped$"
+  D "[$INIT, $(call 4 write_file '{"args":{"files":[{"path":"w/b.txt","content":"object"}]}}')]" >/dev/null
+  ok "... as an object too" "$(cat $T/proj/w/b.txt 2>&1)" "^object$"
+  D "[$INIT, $(call 4 write_file '{"files":"[{\"path\":\"w/c.txt\",\"content\":\"list\"}]"}')]" >/dev/null
+  ok "... and a list sent as text" "$(cat $T/proj/w/c.txt 2>&1)" "^list$"
+  ok "board takes command for args" "$(D "[$INIT, $(call 3 board '{"command":"claim TA1"}')]")" "BOARD claim TA1"
+  ok "shell takes args for command" "$(D "[$INIT, $(call 3 shell '{"args":"echo hi-$((1+1))"}')]")" "hi-2"
+  ok "a missing part is named with the right shape" "$(D "[$INIT, $(call 4 write_file '{"args":"{\"path\":\"w/d.txt\"}"}')]")" "write_file needs: files=\[{path, content}"
   out=$(D "[$INIT, $(call 3 board '{"args":"claim TA1 --result \"two words\""}')]")
   ok "board runs the board command with the arguments" "$out" 'BOARD claim TA1 --result two words'
   ok "... and reports its exit code" "$out" 'exit code 3'
   out=$(D "[$INIT, $(call 4 write_file '{"path":"a/b.txt","content":"one\ntwo\n"}')]")
   ok "write_file writes inside the project (folders made)" "$(cat $T/proj/a/b.txt 2>&1)" "^one$"
+  out=$(D "[$INIT, $(call 4 write_file '{"files":[{"path":"m/a.py","content":"A = 1\n"},{"path":"m/t/b.py","content":"B = 2\n"}]}')]")
+  ok "write_file writes a whole module in one call" "$(cat $T/proj/m/a.py $T/proj/m/t/b.py 2>&1 | tr '\n' ' ')" "^A = 1 B = 2 $"
+  ok "... and says what it wrote" "$out" "wrote 2 files.*m/a.py.*m/t/b.py"
+  out=$(D "[$INIT, $(call 4 write_file '{"files":[{"path":"m/c.py","content":"C"},{"path":"m/d.py"}]}')]")
+  ok "one entry without content: nothing is written" "$(ls $T/proj/m/c.py 2>&1)" "No such file"
+  ok "no files: a clear error" "$(D "[$INIT, $(call 4 write_file '{"files":[]}')]")" "give files="
+  ok "the tool asks for every file of the task at once" "$(D "[$INIT, {\"id\":2,\"method\":\"tools/list\"}]")" "every file of your task in one call"
   ok "new files are group-writable (other agents of the project can edit them)" "$(stat -c %A $T/proj/a/b.txt)" "^-rw-rw-"
   out=$(DMAOS_SHELL_FD=99 D "[$INIT, $(call 5 shell '{"command":"echo RAN-AS-AGENT > ran.txt; echo RAN-AS-AGENT"}')]")
   ok "shell with its helper gone: an error, never run as the agent itself" "$out" "shell helper"
@@ -62,6 +80,13 @@ if want server; then
   ok "shell stops at its timeout" "$out" 'timed out after 1 s'
   out=$(D "[$INIT, $(call 12 shell '{"command":"head -c 100000 /dev/zero | tr \"\\\\0\" a"}')]")
   ok "long output is cut, with a note" "$out" 'output cut'
+  # 2026-12-17: a long output is never lost: board more shows the rest (a 46k spec was cut at 30k and unreadable)
+  LONG=$(call 12 shell '{"command":"head -c 70000 /dev/zero | tr \"\\\\0\" a"}')
+  out=$(D "[$INIT, $LONG, $(call 30 board '{"args":"more"}'), $(call 31 board '{"args":"more"}'), $(call 32 board '{"args":"more"}')]")
+  ok "the cut note says how to read the rest" "$out" 'output cut: 40000 more characters; board more shows the next part'
+  ok "board more shows the next part, again cut" "$out" 'output cut: 10000 more characters; board more shows the next part'
+  ok "... and then the last part, whole (cut twice in all)" "$(printf '%s' "$out" | grep -o 'output cut' | wc -l)" '^ *2$'
+  ok "... after that there is nothing more" "$out" 'Nothing more'
   out=$(D "[$INIT, $(call 13 nosuch '{}')]")
   ok "an unknown tool is an error" "$out" 'unknown tool'
   out=$(D '[{"jsonrpc":"2.0","id":14,"method":"no/such"}]')
@@ -106,6 +131,35 @@ EOB
   rm -f $T/reviewing $T/ended
   out=$(D "[$INIT, $(call 29 write_file '{"path":"r.txt","content":"new"}')]")
   ok "not reviewing: write_file works" "$(cat $T/proj/r.txt)" "^new$"
+
+  echo "== an agent and its subagents work side by side: no lane waits for another"
+  cat > $T/bin/board <<EOB
+#!/bin/sh
+case "\$1" in
+  prompt) echo "worker agent";;
+  wait) sleep 4; echo "WAITED";;
+  review-status) case "\$*" in *A1.1*) echo "REVIEWING A: TA1. Your shell runs in a review copy";; *) echo "not reviewing";; esac;;
+  review-shell) echo "REVIEW-SHELL \$*";;
+  *) echo "BOARD \$*";;
+esac
+EOB
+  out=$(DRV_ASYNC=1 D "[$INIT, $(call 30 board '{"args":"wait"}'), $(call 31 board '{"args":"test TA1 --as A1.1"}'), $(call 32 shell '{"command":"echo SUB","as":"A1.1"}'), $(call 33 read_file '{"path":"r.txt"}')]")
+  order=$(printf '%s' "$out" | grep -oE 'WAITED|BOARD test TA1 --as A1.1|REVIEW-SHELL|"new|new' | tr '\n' ' ')
+  ok "a subagent works while its parent waits" "$order" "BOARD test.*REVIEW-SHELL.*WAITED"
+  ok "... its shell runs in its own review copy" "$out" "REVIEW-SHELL review-shell --as A1.1 --timeout 120 -- echo SUB"
+  ok "... a call without a label does not wait either" "$order" "new.*WAITED"
+  out=$(DRV_ASYNC=1 D "[$INIT, $(call 34 shell '{"command":"sleep 3; echo SLOW"}'), $(call 35 board '{"args":"test TA1 --as A1.1"}')]")
+  sed -i 's/sleep 4; echo "WAITED"/exec sleep 60/' $T/bin/board
+  t0=$(date +%s)
+  printf '%s\n%s\n' "$INIT" "$(call 42 board '{"args":"wait"}')" | timeout 40 python3 $SRC/setup/mcp_server.py >/dev/null 2>&1
+  ok "a session that closes while it waits ends soon (its place is free again)" "$([ $(( $(date +%s) - t0 )) -lt 15 ] && echo soon)" "^soon$"
+  ok "the label of a board call may come as its own field" "$(D "[$INIT, $(call 39 board '{"args":"test TA1","as":"A1.1"}')]")" "BOARD test TA1 --as A1.1"
+  ok "... once, when the command has it too" "$(D "[$INIT, $(call 40 board '{"args":"test TA1 --as A1.1","as":"A1.1"}')]")" 'BOARD test TA1 --as A1.1[^ ]'
+  ok "... an agent itself gives none" "$(D "[$INIT, $(call 41 board '{"args":"test TA1"}')]")" 'BOARD test TA1[^ ]'
+  ok "a subagent works while its parent works" "$(printf '%s' "$out" | grep -oE 'SLOW|BOARD test' | tr '\n' ' ')" "BOARD test SLOW"
+  out=$(D "[$INIT, $(call 36 write_file '{"path":"r2.txt","content":"x"}'), $(call 37 write_file '{"path":"r2.txt","content":"HACK","as":"A1.1"}'), $(call 38 read_file '{"path":"r2.txt"}')]")
+  ok "the parent may write while its subagent reviews" "$(cat $T/proj/r2.txt)" "^x$"
+  ok "... the reviewing subagent may not" "$out" "you are reviewing A"
 fi
 
 if want connect; then
@@ -166,6 +220,16 @@ EOC
   sleep 1
   ok "... and kills the whole command, background jobs too" "$(pgrep -u agent1-run sleep | wc -l)" "^0$"
   ok "the shell helper ends with the session" "$(pgrep -u agent1-run | wc -l)" "^0$"
+  # 2026-12-17 (prompt-injection gap 1): a hijacked agent cannot send code out over the internet
+  NET='python3 -c \"import socket; socket.socket(socket.AF_INET)\" 2>&1 | tail -1; python3 -c \"import socket; socket.socket(socket.AF_INET6)\" 2>&1 | tail -1; python3 -c \"import socket; socket.socket(socket.AF_UNIX); print(chr(85)+chr(78)+chr(73)+chr(88)+chr(32)+chr(79)+chr(75))\"'
+  out=$(SH "$(call 7 shell "{\"command\":\"$NET\"}")")
+  ok "the agent's shell cannot open an internet socket" "$out" "PermissionError"
+  no "... IPv6 neither" "$out" "Traceback.*Traceback.*Traceback"
+  ok "... local Unix sockets still work" "$out" "UNIX OK"
+  echo "AGENT_NETWORK=on" >> $C/board.env
+  out=$(SH "$(call 8 shell "{\"command\":\"$NET\"}")")
+  no "the owner can allow the network (AGENT_NETWORK=on)" "$out" "PermissionError"
+  sed -i '/^AGENT_NETWORK=/d' $C/board.env
   out=$(DMAOS_CONF=$C/board.env DRV_CMD="python3 $SRC/setup/dmaos_connect.py" python3 $HERE/mcp_drv.py "[$INIT]" 2>/dev/null)
   ok "... and stdout carries only the MCP answer" "$out" '^{"jsonrpc"'
   ok "the board heard that A1 joined" "$($B status --as owner --recent 5 2>&1)" "A1 joined"

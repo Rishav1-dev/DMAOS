@@ -19,6 +19,8 @@ board pushes only what passed review. Plain rules in Python and SQLite, no AI in
 
 Honest trade-off: the board buys speed, review and enforced rules, not savings. Two agents cost 1.3 to 1.5× what one does.
 
+**We do not recommend using DMAOS when dealing with small tasks**, because the overhead in price and time dominates and can worsen your workflow. The board's main characteristic is its ability to save time while keeping costs manageable under heavy and long task burdens.
+
 **Works with Claude Code** over MCP. DMAOS never asks for, sees or stores your AI sign-in or API key.
 
 ## Start here

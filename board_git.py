@@ -135,6 +135,48 @@ def label(ids, mod):
 
 # ------------------------------------------------------------------ pushing
 
+# 2026-12-17 (prompt-injection gap 2): code an injected author could use against the people who run it. The reviewer
+# is shown these lines; in product files they hold the push for the owner, like sensitive paths.
+RISKY = [(re.compile(p), why) for p, why in (
+    (r"\bsubprocess\b|\bos\.(system|popen|exec\w*|spawn\w*)\s*\(|\bchild_process\b", "runs commands"),
+    (r"(?<![\w.])(eval|exec|compile|__import__)\s*\(", "runs dynamic code"),
+    (r"\bsocket\b|\burllib\b|\bhttp\.client\b|\brequests\b|\bhttpx\b|\baiohttp\b|\bfetch\s*\(|\bXMLHttpRequest\b"
+     r"|\bcurl\b|\bwget\b", "network"),
+    (r"\bctypes\b|\bpickle\.loads?\b|\bmarshal\.loads?\b", "unsafe loading"),
+)]
+TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*$|[^/]*_test\.\w+$|[^/]*\.test\.\w+$)")
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def risky_lines(rows, tests=True):
+    """'path:line why: code' for every added line that matches RISKY, from stored diffs (rows with path, diff)."""
+    out = []
+    for r in rows:
+        if not tests and TEST_FILE.search(r["path"]):
+            continue
+        n = 0
+        for ln in (r["diff"] or "").splitlines():
+            m = HUNK.match(ln)
+            if m:
+                n = int(m.group(1)) - 1
+            elif ln.startswith(("+++", "---")):
+                continue
+            elif ln.startswith("+"):
+                n += 1
+                why = next((w for rx, w in RISKY if rx.search(ln[1:])), None)
+                if why:
+                    out.append("%s:%d %s: %s" % (r["path"], n, why, ln[1:].strip()[:80]))
+            elif not ln.startswith("-"):
+                n += 1
+    return out
+
+
+def risky_for(con, ids, tests=True):
+    rows = [r for tid in ids for r in con.execute("SELECT path, diff FROM diffs WHERE task=? AND path != '' "
+                                                  "ORDER BY path", (tid,))]
+    return risky_lines(rows, tests)
+
+
 def record(con, key, mod, ids, state, reason="", hash_="", approved=0):
     with core.tx(con):
         con.execute("INSERT OR REPLACE INTO pushes(key, mod, ids, state, reason, hash, approved, ts) "
@@ -213,7 +255,9 @@ def merge_local(con, me, ids, mod, close=None):
     call("drop", key=key)  # before the tasks finish: the module's next review must never pick up this round's copy
     (close or (lambda r: close_as(con, me, ids, r)))("merged into the board's main copy (%s)" % res["hash"])
     print("MERGED %s into the board's main copy (git is not set up: nothing is pushed)." % label(ids, mod))
-    record(con, key, mod, ids, "merged", hash_=res.get("hash", ""))
+    risky = risky_for(con, ids, tests=False)
+    record(con, key, mod, ids, "merged", reason=("risky code for the owner to read: " + "; ".join(risky[:10]))
+           if risky else "", hash_=res.get("hash", ""))
     return True
 
 
@@ -229,6 +273,15 @@ def ship(con, me, ids, mod, approved=False, close=None):
         if hits:
             record(con, key, mod, ids, "gated", "touches %s" % ", ".join(hits))
             print("PUSH WAITS FOR THE OWNER: %s touches sensitive files: %s." % (label(ids, mod), ", ".join(hits)))
+            print("  Owner: board push approve %s --owner   or   board push reject %s --owner --reason \"...\""
+                  % (key, key))
+            return False
+        risky = risky_for(con, ids, tests=False)
+        if risky:
+            record(con, key, mod, ids, "gated", "risky code: " + "; ".join(risky[:10]))
+            print("PUSH WAITS FOR THE OWNER: %s adds risky code (the owner reads it first):" % label(ids, mod))
+            for ln in risky[:10]:
+                print("  " + ln)
             print("  Owner: board push approve %s --owner   or   board push reject %s --owner --reason \"...\""
                   % (key, key))
             return False
@@ -354,8 +407,8 @@ def register(sub, cmd):
         if state == "pushed":
             return "the board pushed %s (%s)" % (d.get("key"), d.get("hash"))
         if state == "merged":
-            return "the board merged %s into its main copy (%s); git is not set up, so nothing was pushed" % (
-                d.get("key"), d.get("hash"))
+            return "the board merged %s into its main copy (%s); git is not set up, so nothing was pushed%s" % (
+                d.get("key"), d.get("hash"), ("; " + d["reason"]) if d.get("reason") else "")
         if state == "empty":
             return "%s had nothing to push (its files equal main)" % d.get("key")
         return "the push of %s waits for the owner: %s" % (d.get("key"), d.get("reason"))

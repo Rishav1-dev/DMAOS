@@ -4,7 +4,7 @@ FROM debian:bookworm-slim
 # The board's tools, plus Node for JavaScript projects. More with: DMAOS_EXTRA_PACKAGES="build-essential ..."
 ARG EXTRA_PACKAGES=""
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 git ca-certificates procps passwd util-linux nodejs npm $EXTRA_PACKAGES \
+ && apt-get install -y --no-install-recommends python3 git ca-certificates procps passwd util-linux universal-ctags nodejs npm $EXTRA_PACKAGES \
  && rm -rf /var/lib/apt/lists/*
 
 # The board code (only what runs the board: see .dockerignore). Root only, so agents cannot read it.

@@ -7,6 +7,8 @@ import os
 import re
 import sys
 import time
+import board_again
+import board_early
 import board_review
 from board_who import COMPACT, FULL_STATUS, HARDENED, IMPLICIT, explicit_as, trunc
 
@@ -61,7 +63,7 @@ def apply_rules(line):
         if rx.match(line):
             return None if rep is None else rx.sub(rep, line)
     if IMPLICIT[0] and "board " in line:
-        line = re.sub(r" --as (?!owner\b)[A-Za-z0-9.]+", "", line)  # what the OWNER must type keeps --as owner
+        line = re.sub(r" --as (?!owner\b)[A-Za-z0-9]+\b(?!\.\d)", "", line)  # what the OWNER must type keeps --as owner
     return line
 
 
@@ -128,6 +130,8 @@ def holder_text(t, seen):
         return " (%s tests it)" % t["reviewer"]
     if st == "passed":
         return " (%s must push)" % t["reviewer"]
+    if st == "written":
+        return " (%s wrote it)" % t["owner"]
     if st == "incomplete":
         return " (left by %s)" % (t["prev_owner"] or "?")
     return ""
@@ -147,12 +151,15 @@ def render_status_compact(con):
     live = [t for t in core.sorted_tasks(tasks) if t["status"] != "done"]
     for t in live[:14]:
         un = core.unmet(t, tasks)
-        lines.append('%s %s%s%s "%s"' % (t["id"], core.state_of(t, tasks), holder_text(t, seen),
+        lines.append('%s %s%s%s "%s"' % (t["id"], core.state_of(t, tasks), holder_text(t, seen) + board_early.flag(con, t, tasks) + ("; " + board_again.text(t) if t["again"] else ""),
                                          (" needs " + ",".join(un)) if un else "", trunc(t["title"], 34)))
     if len(live) > 14:
         lines.append("+%d more (board status --full)" % (len(live) - 14))
     if counts.get("DONE"):
         lines.append("+%d done" % counts["DONE"])
+        for t in core.sorted_tasks(tasks):
+            if t["status"] == "done" and t["again"]:
+                lines.append("%s DONE; %s" % (t["id"], board_again.text(t)))
     locks = core.live_locks(con)
     if locks:
         lines.append("LOCKS: " + ", ".join("%s->%s" % (l["name"], l["holder"]) for l in locks))

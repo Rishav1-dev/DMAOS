@@ -98,7 +98,7 @@ def sensitive(path):
     return any(fnmatch.fnmatch(name, pat) for pat in SENSITIVE)
 
 
-def tracked_files(paths):
+def tracked_files(paths, limit=MAX_FILES):
     """Expand declared files and folders to relative file paths (declared files need not exist yet)."""
     out, seen = [], set()
     for raw in paths:
@@ -114,7 +114,7 @@ def tracked_files(paths):
                     if rel not in seen:
                         seen.add(rel)
                         out.append(rel)
-                    if len(out) >= MAX_FILES:
+                    if len(out) >= limit:
                         return out
         else:
             seen.add(p)
@@ -583,19 +583,26 @@ WORKER_PROMPT = """You are a worker agent called {name} on a shared project. A t
 Use the board command for everything below, always with --as {name}. Every tool call costs a model turn, so:
   - put independent steps in ONE turn (several tool calls at once: write file A, write file B, run the check);
   - chain dependent steps in ONE command (write && check && submit);
-  - do not read files the brief already shows you.
+  - do not read files the brief already shows you; to call other code, its code map is enough (more: board map NAME).
 
 0. If the board says PLANNING, follow it: interview the owner, write the plan (board plan format), board plan submit PATH.
 1. Start with: board wait --as {name}. It hands you your work (the brief is printed with it).
 2. Work only on the files your task lists. Write them all, then submit in the same turn: board submit TASK --as {name}
-   --result "one line" --wait (a whole module: board submit M1 ...). board submit runs the owner-approved checks first:
-   if one fails it prints which and why and nothing is submitted; fix it and submit again. (board try runs the same
-   checks without submitting, if you want them midway.)
+   --result "one line" --wait (a whole module: board submit M1 ...). board submit loads and starts your code together
+   with main first (and runs the owner-approved checks, if there are any): if that fails it prints where and why and
+   nothing is submitted; fix it and submit again. (board try does the same without submitting, if you want it midway.)
+   Write the least code that fully meets the spec: no options, layers, helpers or comments nobody asked for. But
+   never cut validation, errors or edge cases the spec names. Write no test files unless your task
+   lists them: the board runs the product itself, and the reviewer tries it on examples from the spec.
 3. --wait hands you the next work or review in the same command. A task that holds no files: board done TASK --no-review.
 4. If the board suggests a split (SPLIT?), split only parts you have not started and that do not use each other:
    board split TASK --piece "files=a.py;provides=f" --piece "files=b.py;provides=g". Otherwise ignore it.
 5. To review another agent's work (board test, or board test M1): it runs the checks and shows the diff. Do not edit.
-   Then: board pass ID --close --wait, or board fail ID --reason "..." --wait (a module: board fail M1 --tasks T3 ...).
+   Then: board pass ID --close --wait (with the --example parts the review asks for), or board fail ID --reason "..." --wait (a module: board fail M1 --tasks T3 ...).
+   START A REVIEWER: your own work builds on that module, so you never review it. Start the subagent with the prompt
+   the board prints, in the background if you can, and go on with your own work at once.
+   A mistake in work that is already finished: board bug TASK "file: what is wrong, which spec rule". The board makes a
+   task that fixes it; a note (board post) fixes nothing.
 6. Do not stop and do not ask the human. Follow every CONTINUE line. Stop only at "NOTHING LEFT FOR YOU. Tell the
    owner", then report one line.
 7. If the board hands you a task another agent left unfinished, read its partly written files first and finish them.

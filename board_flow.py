@@ -5,6 +5,11 @@ MIT License (see LICENSE).
 
 import argparse
 import board_git as gitmod
+import board_again
+import board_early
+import board_fresh
+import board_runtest
+import board_map
 import board_plan as plan
 import board_project as project
 import json
@@ -49,6 +54,8 @@ def offers(con, me):
     items += [("start", t) for t in ready if mine(t) and not goes_back(t)]
     # a failed task back with its author first, then split pieces given to me (their parent waits on them)
     items.sort(key=lambda it: 0 if it[1]["fix_by"] == me else 1 if it[1]["for_agent"] == me else 2)
+    if not items:  # nothing is ready: a module whose needs are still being built can be written already
+        items = [("early", t) for t in board_early.startable(con, tasks) if mine(t) and not goes_back(t)]
     if not items and mod and setting(con, "cross_module") == "on":
         items = [("cross", t) for t in inc + ready if not mine(t) and not goes_back(t) and not t["for_agent"]]
     return items[:CAP], len(items), tasks
@@ -62,8 +69,9 @@ def fmt_offer(kind, t):
         return 'test %s "%s" by %s' % (t["id"], title, t["owner"])
     if kind == "takeover":
         return 'take over %s "%s" (%s went quiet)' % (t["id"], title, t["prev_owner"] or "?")
-    tag = (" [module %s]" % t["module"]) if kind == "cross" else ""
-    return 'start %s "%s"%s%s' % (t["id"], title, tag, " (it failed its test: fix it)" if t["fix_by"] else "")
+    tag = (" [module %s]" % t["module"]) if kind == "cross" else " (its needs are still being built)" if kind == "early" else ""
+    return 'start %s "%s"%s%s' % (t["id"], title, tag, " (check it again)" if t["recheck"] else
+                                  " (it failed its test: fix it)" if t["fix_by"] else "")
 
 
 def take(con, me, kind, t):
@@ -114,17 +122,25 @@ def next_step(con, me, show_none=True, best=True):
             what = t["module"] or t["id"]
             print("CONTINUE: you are reviewing %s. Do not ask the owner. Judge from the checks and diffs above (do not "
                   "print whole files), then "
-                  "board pass %s --close --wait  or  board fail %s%s --reason \"...\" --wait" % (
-                      what, what, what, " --tasks T.." if t["module"] else ""))
+                  "board pass %s --close%s --wait  or  board fail %s%s --reason \"...\" --wait" % (
+                      what, what, board_runtest.pass_hint(con, board_review.targets(con, core.all_tasks(con), what, me)[0]), what, " --tasks T.." if t["module"] else ""))
         elif len(board_rounds.mine_claimed(con, me)) > 1:
             ids = board_rounds.mine_claimed(con, me)
             print("CONTINUE: you have %s of module %s. Do not ask the owner. Write them all, then submit them together: "
                   "board submit %s --wait --result \"one line\" (submit runs every check first; if one fails it says "
                   "which and nothing is submitted)" % (", ".join(ids), t["module"], t["module"]))
+        elif core.unmet(t, core.all_tasks(con)):
+            print("CONTINUE: you are on %s, before the work it needs has passed. Do not ask the owner and do not wait: "
+                  "write all its files in one call, then board submit %s --wait --result \"one line\" (no checks yet: it "
+                  "waits, and you get other work)." % (t["id"], t["id"]))
         else:
-            print("CONTINUE: you are on %s. Do not ask the owner. Work it, then board submit it --wait (submit runs "
+            n = len(core.jl(t["files"]))
+            fresh = n > 1 and not con.execute("SELECT 1 FROM events WHERE task=? AND kind='submit'", (t["id"],)).fetchone()
+            print("CONTINUE: you are on %s. Do not ask the owner. %s, then board submit it --wait (submit runs "
                   "every check first; if one fails it says which and nothing is submitted). When you stop, tell the "
-                  "owner one line only, for example: 'T1 done'." % t["id"])
+                  "owner one line only, for example: 'T1 done'." % (
+                      t["id"], "Write all %d files in one call (do not write and try file by file: "
+                               "every step re-reads this whole conversation)" % n if fresh else "Work it"))
         now_tasks = core.all_tasks(con)
         rest = [x for x in rest if now_tasks[x["id"]]["status"] == "todo"]
         if rest:
@@ -142,7 +158,13 @@ def next_step(con, me, show_none=True, best=True):
 def chain(con, me):
     """Replaces board_extra.chain: runs after submit, done and fail. An agent that finished its round gets the next
     one from the pool here, in the same command."""
+    board_again.sweep(con)
+    board_early.check_waiting(con, me)
+    if board_fresh.label_only(con, me):
+        print("Your review is done. Answer in one line and stop: you take no other work.")
+        return
     plan.auto_balance(con)
+    board_fresh.ask(con, me)
     next_step(con, me)
 
 
@@ -308,14 +330,19 @@ def cmd_setting(con, a, me):
         project.set_setting(con, "phase", a.value)
         print("phase = %s" % a.value)
         return
-    defaults = {"cross_module": "off", "auto_balance": "on", "agents": ""}
+    defaults = {"cross_module": "off", "auto_balance": "on", "agents": "", "claim_unit": "task",
+                "early_start": board_early.default(con), "run_test": "on", "fresh_review": "on" if board_fresh.on(con) else "off",
+                "review_again": board_again.default(con),
+                "review_example": "on" if setting(con, "claim_unit", "task") == "module" else "off"}
     if not a.value:
         print("%s = %s" % (a.key, setting(con, a.key, defaults.get(a.key, "off")) or "(not set)"))
         return
     require_owner(me, "board setting")
-    ok = (a.key in ("cross_module", "auto_balance") and a.value in ("on", "off")) or a.key == "agents"
+    ok = (a.key in ("cross_module", "auto_balance", "early_start", "run_test", "review_example", "fresh_review", "review_again") and a.value in ("on", "off")) or a.key == "agents" \
+        or (a.key == "claim_unit" and a.value in ("module", "task"))  # 2026-12-17: module claims (bench run 10)
     if not ok:
-        raise core.Refuse("settings: cross_module on|off, auto_balance on|off, agents A1,A2,...")
+        raise core.Refuse("settings: cross_module on|off, auto_balance on|off, agents A1,A2,..., claim_unit module|task, "
+                          "early_start on|off, run_test on|off, review_example on|off, fresh_review on|off, review_again on|off")
     value = ",".join(core.norm_id(x) for x in a.value.split(",") if x.strip()) if a.key == "agents" else a.value
     with core.tx(con):
         con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (a.key, value))
@@ -370,7 +397,8 @@ def split_offer(con, t, me, est):
     """For a hard task its agent has just claimed and not started: split it now, while another agent is here.
     Pieces need their own files, so a one-file task is never offered a split."""
     files = core.jl(t["files"])
-    if t["status"] != "claimed" or t["owner"] != me or t["split_of"] or len(files) < 2:
+    if t["status"] != "claimed" or t["owner"] != me or t["split_of"] or len(files) < 2 or \
+            core.unmet(t, core.all_tasks(con)):
         return None
     here = others_here(con, me)[0]
     if not here:
@@ -379,12 +407,22 @@ def split_offer(con, t, me, est):
         full = os.path.join(core.ROOT, f)
         if os.path.exists(full) and os.path.getmtime(full) > (t["claimed_at"] or 0):
             return None  # already started
-    half = (len(files) + 1) // 2
+    cut = plan.halves(t)
+    if not cut:
+        return None
+    if plan.planned(t):  # a module claim (2026-12-18): cut between planned tasks that do not need each other
+        tasks = core.all_tasks(con)
+        if any(x["status"] == "todo" and not x["owner"] and not core.unmet(x, tasks) for x in tasks.values()):
+            return None  # the others have a module of their own to take
+        return ("SPLIT IT? %s is hard (about %d s), and no other module can start until something is finished. These two "
+                "halves do not need each other, so split it now, before you start, or %s waits for you: board split %s "
+                "--piece \"files=%s\" --piece \"files=%s\" (the first piece stays yours)." % (
+                    t["id"], round(est), ", ".join(here), t["id"], ",".join(cut[0]), ",".join(cut[1])))
     return ("SPLIT IT? %s is hard (about %d s) and %s %s here. If its files can be written apart, split it now, before "
             "you start: board split %s --piece \"files=%s;provides=...\" --piece \"files=%s;provides=...\" (the first "
             "piece stays yours, the rest go to whoever is free first; a piece that uses another piece's work cannot "
             "go). Otherwise just start." % (t["id"], round(est), ", ".join(here), "is" if len(here) == 1 else "are",
-                                           t["id"], ",".join(files[:half]), ",".join(files[half:])))
+                                           t["id"], ",".join(cut[0]), ",".join(cut[1])))
 
 
 def cmd_brief(con, a, me):
@@ -411,7 +449,11 @@ def cmd_brief(con, a, me):
             out.append(offer)
     goal = (t["brief"] or t["note"] or "").strip()
     if goal:
-        out.append("goal: " + trunc(goal, 700))
+        out.append("goal: " + trunc(goal, 6000))  # 2026-12-18: a module's checklist (was 700)
+    part = ((t["spec"] if "spec" in t.keys() else "") or "").strip()
+    if part and t["status"] != "done":  # the planner's copy of the spec parts this task needs
+        out.append("spec (the parts of the owner's spec this task needs; the whole spec: board plan spec --full):")
+        out.extend("  " + ln for ln in part.splitlines())
     if core.jl(t["files"]):
         out.append("files: " + ", ".join(core.jl(t["files"])))
     for d in core.jl(t["needs"]):
@@ -424,17 +466,26 @@ def cmd_brief(con, a, me):
                                                      ("; files " + ", ".join(fl[:4])) if fl else ""))
         else:
             out.append("needs %s: %s" % (d, core.state_of(x, tasks).lower()))
+    if t["recheck"] and t["status"] != "done":
+        out += t["recheck"].splitlines()
+    if t["status"] in ("todo", "claimed") and board_early.on(con):
+        out += board_early.brief_lines(t, tasks)
+    if t["status"] != "done":
+        out += board_map.for_brief(con, t, tasks)  # 2026-12-18: names and inputs of the code it builds on
     for r in con.execute("SELECT n, text, cmd, approved FROM checks WHERE task=? ORDER BY n", (t["id"],)):
-        out.append("check %d [%s]%s %s" % (r["n"], "auto" if r["cmd"] else "manual", "" if r["approved"] else " DRAFT", trunc(r["text"], 140)))
+        out.append("check %d [%s]%s %s" % (r["n"], "auto" if r["cmd"] else "manual", "" if r["approved"] else " DRAFT", trunc(r["text"], 600 if " => " in r["text"] else 140)))
     last = con.execute("SELECT n, file, line, excerpt FROM failures WHERE task=? ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
     if last:
-        out.append("last failure: check %s at %s%s: %s" % (last["n"] or "?", last["file"] or "?",
+        out.append("last failure: %s at %s%s: %s" % ("check %s" % last["n"] if (last["n"] or 0) > 0 else "run", last["file"] or "?",
                                                            (":%d" % last["line"]) if last["line"] else "", trunc(last["excerpt"], 200)))
     for spec in core.jl(t["ctx"]):
         out.append("--- %s" % spec)
         out.append(extract(spec))
     text = "\n".join(out)
-    print(text if len(text) <= 5000 else text[:5000] + "\n... (brief capped at 5000 characters)")
+    # 2026-12-18 (bench run 10b): 5000 cut every module's spec parts, and an agent then read the whole spec.
+    # A brief now holds a module (the planner caps each task's spec part); the MCP server pages past 30000 (board more).
+    cap = 60000
+    print(text if len(text) <= cap else text[:cap] + "\n... (brief capped at %d characters)" % cap)
 
 
 def cmd_edit(con, a, me):
@@ -483,6 +534,33 @@ def parse_location(text):
                 if full.startswith(root + os.sep) and os.path.isfile(full):
                     found = (os.path.relpath(full, root).replace(os.sep, "/"), int(m.group(2)))
     return found
+
+
+FAIL_HEAD = re.compile(r"^(FAIL|ERROR): \S")
+RULE = re.compile(r"^(=|-){20,}\s*$")
+
+
+def failure_block(text, max_lines=14, cap=1500):
+    """2026-12-17: the first failing test of a unittest run (its name, traceback and assertion), so the agent fixes
+    it without running the tests again. Empty when the output names no failing test."""
+    lines = text.splitlines()
+    heads = [i for i, l in enumerate(lines) if FAIL_HEAD.match(l)]
+    if not heads:
+        return []
+    out = [lines[heads[0]]]
+    for l in lines[heads[0] + 1:]:
+        if RULE.match(l):
+            if len(out) > 1:
+                break
+            continue
+        if l.strip():
+            out.append(l.rstrip())
+    if len(out) > max_lines:
+        out = out[:2] + ["..."] + out[-(max_lines - 3):]
+    if len(heads) > 1:
+        out.append("(%d more failing test%s)" % (len(heads) - 1, "" if len(heads) == 2 else "s"))
+    text = "\n".join(out)
+    return (text if len(text) <= cap else text[:cap] + " ...").splitlines()
 
 
 def tail_excerpt(text, cap=300):

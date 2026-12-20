@@ -233,7 +233,8 @@ def cmd_admin(con, a, me):
         plan = sys.modules.get("board_plan")
         with core.tx(con):
             kept = plan.keep_history(con) if plan and plan.core else 0  # the next board's estimates start from it
-            for t in ("tasks", "events", "locks", "usage", "diffs", "snapshots", "checks", "check_runs", "failures"):
+            for t in ("tasks", "events", "locks", "usage", "diffs", "snapshots", "checks", "check_runs", "failures",
+                      "failed_code"):
                 try:
                     con.execute("DELETE FROM %s" % t)
                 except sqlite3.OperationalError:

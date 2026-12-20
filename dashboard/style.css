@@ -51,7 +51,7 @@ button.pill{background:none;font:inherit;font-size:12px;cursor:pointer;margin:0}
 #notify.ok{color:var(--ok)}
 .pill.ok{color:var(--ok);border-color:rgba(61,220,151,.45)}
 .pill.warn{color:var(--warn);border-color:rgba(255,180,84,.5)}
-.board{display:grid;grid-template-columns:repeat(6,minmax(215px,1fr));gap:12px;overflow-x:auto;padding-bottom:6px}
+.board{display:grid;grid-template-columns:repeat(7,minmax(200px,1fr));gap:12px;overflow-x:auto;padding-bottom:6px}
 .col{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r);padding:10px;min-height:110px}
 .col h3{margin:2px 4px 10px;font-size:13px;display:flex;justify-content:space-between;align-items:baseline}
 .col h3 small{font-weight:400}

@@ -48,7 +48,7 @@ DMAOS is that shared authority. It does five jobs:
 | Part | File | Runs as | Role |
 |---|---|---|---|
 | Board core | `board.py` | `boardsvc` | Database, commands, tasks, locks, messages, events, exports |
-| Board extensions | `board_v3.py` and its parts (`board_who.py`, `board_backup.py`, `board_status.py`, `board_flow.py`, `board_checks.py`, `board_review.py`, `board_rounds.py`), `board_extra.py`, `board_plan.py`, `board_project.py`, `board_identity.py`, `board_help.py` | `boardsvc` | Modules, briefs, checks, planning, identity, takeover, owner commands |
+| Board extensions | `board_v3.py` and its parts (`board_who.py`, `board_backup.py`, `board_status.py`, `board_flow.py`, `board_checks.py`, `board_review.py`, `board_rounds.py`, `board_early.py`, `board_runtest.py`, `board_fresh.py`, `board_again.py`, `board_map.py`, `board_langs.py`), `board_extra.py`, `board_plan.py`, `board_project.py`, `board_identity.py`, `board_help.py` | `boardsvc` | Modules, briefs, checks, planning, identity, takeover, owner commands |
 | Git policy | `board_git.py` | `boardsvc` | What to push, held and gated pushes |
 | Project switching | `board_switch.py` | `boardsvc` | Pause and resume a project's board |
 | Board service | `setup/boardd.py` | root | Listens on local sockets, learns each caller's identity from the kernel, runs the board as `boardsvc`, runs checks as `sandbox` |
@@ -127,7 +127,12 @@ For disputes: an agent that believes an approved check contradicts the spec runs
 ## 6. Review and checks
 
 - **Reviewer:** a different agent family must review a module (see 8.3). If only one family exists, a sibling may review, and that is recorded.
-- **Checks:** tasks carry check commands written at planning time. Only owner-approved checks run.
+- **Run test:** before any review the board loads the module's code together with main and starts the program. Code that doesn't run (bad syntax, a missing name, a broken import) goes back to its author and costs no review. What may only be missing on this machine (a package, an environment variable) is a note. Switch: `board setting run_test on|off`.
+- **Examples at a pass:** the reviewer gives one example for each code file of the module, worked out from the spec (`board pass M1 --close --example "CODE => RESULT"`). The board runs them on the reviewed code and refuses the pass when one differs. Switch: `board setting review_example on|off` (on with module claims).
+- **No stake in the result:** nobody reviews a module that their own unfinished work builds on. A free agent does it; if there is none, the board asks the agent to start a subagent (`A1.1`) that does this one review and stops. Switch: `board setting fresh_review on|off` (on with module claims). The board trusts the label: it can't see who types it.
+- **A bad module that got through:** `board bug TASK "what is wrong"` makes a task that fixes it and tags every module that builds on it, directly or through others, `REVIEW AGAIN`. Nothing moves until the fix has passed. Then finished modules go to review again, where the reviewer sees the bug and what the fix changed, and waiting ones go back to their author. If the fix changed no code, the tags go away.
+- **Recheck after every merge:** the board keeps the examples reviewers gave and runs them again on the main copy. If one comes out differently now, its module goes to review again (at most 3 times, then the owner is told). It finds work that used to be right, not a mistake that was there from the start. Switch for both: `board setting review_again on|off` (on with module claims).
+- **Checks:** optional, when the owner asks for them. Tasks can carry check commands written at planning time. Only owner-approved checks run.
 - **Test copy:** the board runs the checks as the `sandbox` user, in a fresh **test copy**: main plus the module's files. They have a timeout and a clean environment, and can't reach the board, the IDs or the live project folder.
 - **What the reviewer gets:** the check results and the stored diff in one command, so reviewing costs few turns.
 - **Fail:** the module goes back to its author with the reason.

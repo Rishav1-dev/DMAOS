@@ -1,6 +1,7 @@
 """Test driver for setup/mcp_server.py: sends JSON-RPC requests over stdio, prints one JSON response per line.
    python3 tests/mcp_drv.py '[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}, ...]'
-Environment: DRV_PREFIX (e.g. "runuser -u nobody --") runs the server as another user; everything else is passed on."""
+Environment: DRV_PREFIX (e.g. "runuser -u nobody --") runs the server as another user; DRV_ASYNC=1 sends
+everything at once and prints the answers as they come; everything else is passed on."""
 import json
 import os
 import shlex
@@ -17,8 +18,11 @@ p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=Tr
 for r in reqs:
     p.stdin.write(json.dumps(r) + "\n")
     p.stdin.flush()
-    if "id" in r:
+    if "id" in r and not os.environ.get("DRV_ASYNC"):
         line = p.stdout.readline()
         print(line.strip() if line else '{"drv":"no response"}')
+for r in reqs if os.environ.get("DRV_ASYNC") else []:
+    if "id" in r:
+        print(p.stdout.readline().strip())
 p.stdin.close()
 p.wait(timeout=30)
