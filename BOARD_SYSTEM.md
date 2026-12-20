@@ -129,7 +129,7 @@ For disputes: an agent that believes an approved check contradicts the spec runs
 - **Reviewer:** a different agent family must review a module (see 8.3). If only one family exists, a sibling may review, and that is recorded.
 - **Run test:** before any review the board loads the module's code together with main and starts the program. Code that doesn't run (bad syntax, a missing name, a broken import) goes back to its author and costs no review. What may only be missing on this machine (a package, an environment variable) is a note. Switch: `board setting run_test on|off`.
 - **Examples at a pass:** the reviewer gives one example for each code file of the module, worked out from the spec (`board pass M1 --close --example "CODE => RESULT"`). The board runs them on the reviewed code and refuses the pass when one differs. Switch: `board setting review_example on|off` (on with module claims).
-- **No stake in the result:** nobody reviews a module that their own unfinished work builds on. A free agent does it; if there is none, the board asks the agent to start a subagent (`A1.1`) that does this one review and stops. Switch: `board setting fresh_review on|off` (on with module claims). The board trusts the label: it can't see who types it.
+- **No stake in the result:** nobody reviews a module that their own unfinished work builds on. A free agent does it; if there is none, the board asks the agent to start a subagent (`A1.1`) that does this one review and stops. If nobody came after two requests, the board asks the owner to open one more agent window (dashboard popup, `board status --owner`); that agent gets the review. Switch: `board setting fresh_review on|off` (on with module claims). The board trusts the label: it can't see who types it.
 - **A bad module that got through:** `board bug TASK "what is wrong"` makes a task that fixes it and tags every module that builds on it, directly or through others, `REVIEW AGAIN`. Nothing moves until the fix has passed. Then finished modules go to review again, where the reviewer sees the bug and what the fix changed, and waiting ones go back to their author. If the fix changed no code, the tags go away.
 - **Recheck after every merge:** the board keeps the examples reviewers gave and runs them again on the main copy. If one comes out differently now, its module goes to review again (at most 3 times, then the owner is told). It finds work that used to be right, not a mistake that was there from the start. Switch for both: `board setting review_again on|off` (on with module claims).
 - **Checks:** optional, when the owner asks for them. Tasks can carry check commands written at planning time. Only owner-approved checks run.
@@ -202,7 +202,7 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
   - no Docker socket
   - the dashboard bound to `127.0.0.1` only
   - no passwords and no sudo; every service user has a locked password
-- **The PC:** the `agent/` folder's settings deny Claude Code's own Bash, Read, Edit, Write, NotebookEdit, Glob and Grep tools, so an agent acts only through DMAOS inside the container. Claude Code enforces this, not DMAOS.
+- **The PC:** the `agent/` folder's settings deny Claude Code's own Bash, Read, Edit, Write, NotebookEdit, Glob and Grep tools, so an agent acts only through DMAOS inside the container. Claude Code enforces this, not DMAOS. The same folder has settings for Codex, Gemini CLI and Hermes Agent that do the same for those tools (`agent/README.md`); they have not been tested with the real tools yet.
 
 ### 8.6 Families and sub-agents
 - A sub-agent runs inside its parent's session and shares its connection, so the kernel sees the same user. It is labelled `A1.1`, `A1.2` under `A1`, and is part of A1's **family**.
@@ -302,9 +302,9 @@ Estimates decide three things: how hard a task looks at claim (and whether a spl
 
 - **Root:** root in the container or on the host can bypass everything.
 - **The board can't force an agent to act.** It can only refuse moves and offer the next step.
-- **The PC wall is Claude Code's.** The deny rules in `agent/.claude/settings.json` are enforced by Claude Code, not by DMAOS. Check `/mcp` and the deny list after updating Claude Code.
+- **The PC wall is the AI tool's.** The settings in `agent/` are enforced by Claude Code, Codex, Gemini CLI or Hermes Agent, not by DMAOS. An agent whose tool gives it a terminal on the PC could use Docker to get around the board. After an update of the tool, check which tools the agent has.
 - **Takeover is a heuristic:** a long task that changes no file and runs no command for 10 minutes is reopened.
 - **Secrets by filename:** secret detection in diffs goes by filename; a key pasted into a normal source file is not caught there. Run a secret scanner such as gitleaks in your project too.
 - **`claude --continue`** reopens the most recent conversation in the folder, which may belong to another agent when several share it. `claude --resume` lets you pick. The board identity is always DMAOS's choice.
 - **Estimates are calibrated on one model.** The calibration run used Sonnet only, so the board has no speed factor per agent or model yet, and no task in it depended on another (the dependency count is untested as an input).
-- **The benchmarks are Claude-only so far.** Other tools that can use an MCP server should work, but are unmeasured.
+- **Tested with Claude Code only so far, benchmarks included.** Codex, Gemini CLI and Hermes Agent have settings in `agent/`, but no run with them has been made.

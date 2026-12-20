@@ -6,7 +6,8 @@ reviews were the rule, not the exception. So the board never gives it that revie
 free agent without such a stake takes it. When there is none, the board tells the agent to start a subagent: it
 reviews under its own label (A1.1), sees only the review, and stops afterwards. It does not go on to build: work of
 its own would give it a stake too. Parent and subagent never wait for each other (setup/mcp_server.py gives each its
-own lane).
+own lane). An app may have no subagents: when nobody came twice, the board asks the owner to open one more agent
+session, which gets the review like any free agent.
 
 The board gives out the label itself, so it knows which review each one is for: that label can do nothing else, sees
 no other news, and is spent once the review ends. A label the board did not give out has the stake of its parent. What
@@ -25,6 +26,8 @@ SAID = [False]   # did this command ask for a subagent? Then it ends: the agent 
                  # on waiting and the request was read 26 s later, five times)
 ASK_AGAIN = 25   # seconds after which a request for a subagent that did not come is made again (bench run 22b: it was
                  # overlooked among other news, and everybody waited 150 s)
+ASK_OWNER = 2    # requests nobody came for, after which the owner is asked to open one more session
+ASK_LATER = 300  # seconds between requests to the agent once the owner was asked
 GONE = 180       # seconds without a board call after which a subagent's review is open again
 
 
@@ -113,9 +116,21 @@ def wanted(con, me):
         if not mine or neutral(con, tasks, me, t):
             continue
         last = asked(con, t)
-        if not last or last["ts"] < time.time() - ASK_AGAIN:
+        if not last or last["ts"] < time.time() - (ASK_LATER if in_round(con, t, "reviewer_wanted") else ASK_AGAIN):
             out.append((t, mine))
     return out
+
+
+def in_round(con, t, kind):
+    """How many events of this kind this round of t's review has."""
+    return con.execute("SELECT COUNT(*) FROM events WHERE kind=? AND task=? AND ts >= ?",
+                       (kind, t["id"], t["stage_at"] or 0)).fetchone()[0]
+
+
+def unanswered(con):
+    """Modules or tasks whose review waits for one more session: the owner was asked, and nobody took it yet."""
+    return sorted({t["module"] or t["id"] for t in core.all_tasks(con).values()
+                   if t["status"] == "review" and in_round(con, t, "reviewer_wanted")}) if on(con) else []
 
 
 def asked(con, t):
@@ -150,6 +165,13 @@ def ask(con, me):
             tasks = core.all_tasks(con)
             if tasks[t["id"]]["status"] != "review":
                 continue
+            what = t["module"] or t["id"]
+            if in_round(con, t, "fresh_asked") >= ASK_OWNER and not in_round(con, t, "reviewer_wanted"):
+                core.add_event(con, "board", "reviewer_wanted", t["id"])
+                print("TELL YOUR OWNER: nobody came to review %s. Please open one more agent window: that agent gets the "
+                      "review. (The dashboard says so too.) Do not start a reviewer now; go on with your own work." % what)
+                said = SAID[0] = True
+                continue
             before = json.loads((asked(con, t) or {"detail": "{}"})["detail"])
             used = {json.loads(r["detail"])["label"] for r in con.execute(
                 "SELECT detail FROM events WHERE kind='fresh_asked'")}
@@ -157,15 +179,14 @@ def ask(con, me):
             # a new label for every review; asked again, the same one: if both come, they are the same reviewer
             label = before["label"] if before.get("parent") == me else "%s.%d" % (me, n % 99 + 1)
             core.add_event(con, "board", "fresh_asked", t["id"], label=label, parent=me)
-        what = t["module"] or t["id"]
         print("DO THIS FIRST, before any other call. START A REVIEWER: %s (by %s) waits for a review and everything waits "
               "for it. Your %s builds on it, so you never review it yourself. Start a subagent now (your Agent or Task tool; in the background if it can) with exactly this prompt and "
               "nothing about what you think of the work%s:" % (what, t["owner"], ", ".join(mine), " (asked before: it did not come)" if before else ""))
         print('  """You are %s, a reviewer on the DMAOS task board. Use only the dmaos tools, and give every one of them '
               'as="%s" (without it the call counts as another agent\'s). Start with the board tool: args="test %s", '
               'as="%s". Do what it prints and nothing else; start no agents."""' % (label, label, what, label))
-        print("  Do not wait for it: go on with your own work. (No subagents in your app? Tell the owner: board setting "
-              "fresh_review off)")
+        print("  Do not wait for it: go on with your own work. (No subagents in your app? Ask your owner to open one more agent "
+              "window, or to run: board setting fresh_review off --owner)")
         said = SAID[0] = True
     return said
 
@@ -187,10 +208,13 @@ def rules(con, me):
 
 
 def event_text(ev, tasks):
-    if ev["kind"] != "fresh_asked":
+    if ev["kind"] not in ("fresh_asked", "reviewer_wanted"):
         return None
     d = json.loads(ev["detail"] or "{}")
     t = tasks.get(ev["task"])
+    if ev["kind"] == "reviewer_wanted":
+        return "nobody came to review %s: open one more agent window, it gets the review" % (
+            t["module"] or t["id"] if t else ev["task"])
     return "%s starts a subagent, %s, only for the review of %s" % (d.get("parent"), d.get("label"),
                                                                     t["module"] or t["id"] if t else ev["task"])
 

@@ -1431,6 +1431,8 @@ def owner_footer(con):
     row = pending(con)
     if row:
         out.append("PLAN v%d is waiting: board plan show --as owner" % row["ver"])
+    out += ["Review of %s waits for a reviewer: open one more agent window, it gets the review" % x
+            for x in board_fresh.unanswered(con)]
     prop = [r["id"] for r in con.execute("SELECT id FROM tasks WHERE status='proposed' ORDER BY n")]
     if prop:
         out += ["Proposed tasks: %s" % ", ".join(prop),

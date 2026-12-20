@@ -1,0 +1,17 @@
+# Hermes Agent as a DMAOS agent. Hermes does not read settings from the folder it starts in, so these go into a
+# profile of their own (agent/README.md has the steps). If the profile already has a section with one of these
+# names, replace that section.
+
+mcp_servers:
+  dmaos:
+    command: docker
+    args: ["exec", "-i", "dmaos", "dmaos-connect", "hermes"]
+    timeout: 900          # board wait can take 9 minutes
+
+# Only the board's tools, and subagents (a reviewer is one). Nothing that reaches your PC.
+platform_toolsets:
+  cli: [dmaos, delegation]
+
+# Off whatever else the profile turns on: this list is applied last.
+agent:
+  disabled_toolsets: [terminal, file, code_execution, browser, computer_use, cronjob]

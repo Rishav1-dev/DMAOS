@@ -150,7 +150,7 @@
   /* Owner notifications: which new events (id > lastId) become a popup, and what each says (plain text).
      lastId null = first load: remember the top id, show nothing. A lower top id = the board was reset. */
   var NOTIFY_KINDS = { plan_submitted: 1, done: 1, fail: 1, push_pushed: 1, push_held: 1, push_gated: 1,
-    incomplete: 1, project_paused: 1, project_resumed: 1, agent_joined: 1 };
+    incomplete: 1, project_paused: 1, project_resumed: 1, agent_joined: 1, reviewer_wanted: 1 };
   function notices(events, lastId, project) {
     var top = 0;
     (events || []).forEach(function (e) { if (e.id > top) top = e.id; });

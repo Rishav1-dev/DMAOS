@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "dmaos": {
+      "command": "docker",
+      "args": ["exec", "-i", "dmaos", "dmaos-connect", "gemini"],
+      "timeout": 900000,
+      "trust": true
+    }
+  },
+  "mcp": { "allowed": ["dmaos"] },
+  "tools": {
+    "core": ["invoke_agent"],
+    "allowed": ["mcp_dmaos_*"]
+  }
+}

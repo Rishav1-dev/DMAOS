@@ -322,6 +322,26 @@ if want agentdir; then
   ok "settings allow only the dmaos tools" "$(J .claude/settings.json 'd["permissions"]["allow"]')" "^\['mcp__dmaos__\*'\]$"
   ok "settings enable the dmaos server of this folder" "$(J .claude/settings.json 'd["enabledMcpjsonServers"]')" "^\['dmaos'\]$"
   ok "no paths and no credentials in agent/" "$(cat $SRC/agent/.mcp.json $SRC/agent/.claude/settings.json | grep -ciE '/workspace|/home|c:\\\\|oauth|api[_-]?key|token|password')" "^0$"
+
+  echo "== agent/: the same folder for Codex and Gemini CLI, and the Hermes profile settings"
+  T() { python3 -c "import tomllib; d=tomllib.load(open('$SRC/agent/.codex/config.toml','rb')); print($1)" 2>&1; }
+  ok "codex: one server, dmaos, through dmaos-connect" "$(T 'list(d["mcp_servers"]), [d["mcp_servers"]["dmaos"]["command"]] + d["mcp_servers"]["dmaos"]["args"]')" "^\['dmaos'\] \['docker', 'exec', '-i', 'dmaos', 'dmaos-connect', 'codex'\]$"
+  ok "codex: no shell, no image reading, no browser on the PC" "$(T '[d["features"][k] for k in ("shell_tool", "view_image", "browser_use")]')" "^\[False, False, False\]$"
+  ok "codex: file changes on the PC are refused (read-only, and never asked about)" "$(T 'd["sandbox_mode"], d["approval_policy"]')" "^read-only never$"
+  ok "codex: the board's tools still run without a question (never would refuse them)" "$(T 'd["mcp_servers"]["dmaos"]["default_tools_approval_mode"]')" "^approve$"
+  ok "codex: a call may take longer than board wait (540 s)" "$(T 'd["mcp_servers"]["dmaos"]["tool_timeout_sec"] > 540')" "^True$"
+  ok "gemini: one server, dmaos, and no other is let in" "$(J .gemini/settings.json 'list(d["mcpServers"]), d["mcp"]["allowed"], d["mcpServers"]["dmaos"]["args"]')" "^\['dmaos'\] \['dmaos'\] \['exec', '-i', 'dmaos', 'dmaos-connect', 'gemini'\]$"
+  ok "gemini: no built-in tool but the one that starts a subagent" "$(J .gemini/settings.json 'd["tools"]["core"]')" "^\['invoke_agent'\]$"
+  ok "gemini: the board's tools are allowed by name (tools.core denies all others, trusted servers too)" "$(J .gemini/settings.json 'd["tools"]["allowed"]')" "^\['mcp_dmaos_\*'\]$"
+  ok "gemini: a call may take longer than board wait" "$(J .gemini/settings.json 'd["mcpServers"]["dmaos"]["timeout"] > 540000')" "^True$"
+  H=$(grep -v '^ *#' $SRC/agent/hermes/config.yaml)
+  ok "hermes: dmaos through dmaos-connect" "$H" 'args: \["exec", "-i", "dmaos", "dmaos-connect", "hermes"\]'
+  ok "hermes: only dmaos and subagents are on" "$H" 'cli: \[dmaos, delegation\]'
+  for x in terminal file code_execution browser computer_use cronjob; do
+    ok "hermes: $x is off" "$(echo "$H" | grep disabled_toolsets)" "[[ ,]$x[],]"
+  done
+  ok "hermes: a call may take longer than board wait" "$H" "timeout: 900"
+  ok "no paths and no credentials in the other tools' files" "$(cat $SRC/agent/.codex/config.toml $SRC/agent/.gemini/settings.json $SRC/agent/hermes/config.yaml | grep -ciE '/workspace|/home|c:\\\\|oauth|api[_-]?key|token|password')" "^0$"
 fi
 
 if want install; then

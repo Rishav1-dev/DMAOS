@@ -49,6 +49,7 @@ ok "... nor by the module's name" "$out" "REFUSED: your own TB1 builds on"
 ok "... still waiting" "$(st TA1)" "^TA1 review A1"
 out=$(BOARD_WAIT_SECONDS=1 $B wait --timeout 1 --as A2 2>&1)
 ok "a waiting agent is told to start a subagent" "$out" "START A REVIEWER: A (by A1) waits for a review"
+ok "... and what to do in an app without subagents: one more agent" "$out" "No subagents in your app? Ask your owner to open one more agent"
 ok "... with its label" "$out" "You are A2.1, a reviewer"
 ok "... which it must give with every call" "$out" "as=\"A2.1\""
 ok "... and goes on by itself" "$out" "Do not wait for it"
@@ -122,6 +123,29 @@ $B claim TB1 --as A2 >/dev/null 2>&1; $B submit TB1 --as A2 --result r >/dev/nul
 sql "UPDATE tasks SET status='done' WHERE id='TD1'" >/dev/null; BOARD_AUTO_NEXT=0 $B status --as A3 >/dev/null
 $B submit TA1 --as A1 --result r >/dev/null 2>&1; sql "UPDATE tasks SET stage_at=stage_at-61 WHERE id='TA1'" >/dev/null
 ok "nor does a review wait long for one that is here but does not take it" "$($B wait --timeout 1 --as A2 2>&1)" "START A REVIEWER"
+
+echo "== no subagent comes at all: the board asks the owner for one more session"
+new sess; only
+$B claim TB1 --as A2 >/dev/null 2>&1; $B submit TB1 --as A2 --result r >/dev/null 2>&1; $B release TD1 --as A2 >/dev/null 2>&1
+sql "UPDATE tasks SET status='done' WHERE id='TD1'" >/dev/null
+$B submit TA1 --as A1 --result r >/dev/null 2>&1; sql "UPDATE tasks SET stage_at=stage_at-200 WHERE id='TA1'" >/dev/null
+later() { sql "UPDATE events SET ts=ts-$1 WHERE kind IN ('fresh_asked','reviewer_wanted')" >/dev/null; }
+wanted() { sql "SELECT count(*) FROM events WHERE kind='reviewer_wanted' AND task='TA1'"; }
+$B wait --timeout 1 --as A2 >/dev/null 2>&1; later 26; $B wait --timeout 1 --as A2 >/dev/null 2>&1
+ok "asked twice: the owner is left alone so far" "$(wanted)" "^0$"
+later 26; out=$($B wait --timeout 1 --as A2 2>&1)
+ok "nobody came twice: the owner is asked" "$(wanted)" "^1$"
+ok "... the agent tells its owner too" "$out" "TELL YOUR OWNER: nobody came to review A.*one more agent window"
+no "... and is not asked again itself" "$out" "START A REVIEWER"
+later 26; out=$($B wait --timeout 1 --as A2 2>&1)
+no "then it is left in peace" "$out" "START A REVIEWER\|TELL YOUR OWNER"
+ok "... the owner is asked once" "$(wanted)" "^1$"
+ok "board status --owner shows it" "$($B status --as owner 2>&1)" "Review of A waits for a reviewer.*one more agent window"
+later 301
+ok "after 5 minutes the agent is asked again, in case it can after all" "$($B wait --timeout 1 --as A2 2>&1)" "START A REVIEWER: A"
+ok "the new session is handed the review by itself" "$($B wait --timeout 1 --as A3 2>&1)" "REVIEW.*A"
+ok "... and may do it" "$($B test TA1 --as A3 2>&1)" "REVIEWING module A\|already"
+no "... then the owner's list is clear" "$($B status --as owner 2>&1)" "waits for a reviewer"
 
 echo "== no stake, no subagent; and the owner's switch"
 new four

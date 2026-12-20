@@ -1,0 +1,17 @@
+# Codex in this folder is a DMAOS agent: it works through the board's tools, inside the container only.
+# Codex reads this file only after you trust the folder. Do not start it with options that widen its rights
+# (--sandbox, --yolo, --dangerously-bypass-approvals-and-sandbox): they win over this file.
+
+sandbox_mode = "read-only"   # with "never" below, Codex refuses every file change on your PC
+approval_policy = "never"
+
+[features]
+shell_tool = false           # no terminal on your PC
+view_image = false           # no reading of image files on your PC
+browser_use = false
+
+[mcp_servers.dmaos]
+command = "docker"
+args = ["exec", "-i", "dmaos", "dmaos-connect", "codex"]
+default_tools_approval_mode = "approve"   # the board's own tools run without a question
+tool_timeout_sec = 900                    # board wait can take 9 minutes

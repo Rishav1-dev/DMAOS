@@ -80,6 +80,11 @@ t('notices: held push names the owner command', () => {
   const g = L.notices([ev(3, 'push_gated', 'odd text', 'TB1')], 2, 'p');
   assert.ok(g.items[0].body.endsWith('board push approve TB1 --owner'), g.items[0].body);
 });
+t('notices: a review that needs one more agent session', () => {
+  const r = L.notices([ev(3, 'reviewer_wanted', 'nobody came to review A: open one more agent window', 'TA1')], 2, 'p');
+  assert.strictEqual(r.items.length, 1);
+  assert.ok(/open one more agent window/.test(r.items[0].body));
+});
 t('notices: plan submitted', () => {
   const r = L.notices([ev(3, 'plan_submitted', 'x')], 2, 'p');
   assert.strictEqual(r.items[0].body, 'Plan waiting for you: board plan show --owner, then approve the version it shows');
