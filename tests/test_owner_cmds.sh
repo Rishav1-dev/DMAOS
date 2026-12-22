@@ -106,7 +106,8 @@ runuser -u nobody -- env DMAOS_CONF=$T/board.env python3 $SRC/setup/board_client
 ok "not root: exit code 1" "rc=$?" "^rc=1$"
 before=$(md5sum /etc/dmaos/board.env 2>/dev/null)
 sh $SRC/setup/setup.sh update >/dev/null 2>&1
-ok "a dry-run setup.sh update leaves board.env alone" "$(md5sum /etc/dmaos/board.env 2>/dev/null)" "^$before$"
+[ "$(md5sum /etc/dmaos/board.env 2>/dev/null)" = "$before" ] && r=same || r=changed
+ok "a dry-run setup.sh update leaves board.env alone" "$r" "^same$"
 ok "setup.sh records SRC when it writes the config" "$(grep -c '^SRC=\$SRC$' $SRC/setup/setup.sh)" "^1$"
 ok "setup.sh update --yes reinstalls the client" "$(sed -n '/^  update)/,/^    ;;/p' $SRC/setup/setup.sh | grep -c install_client)" "^1$"
 
@@ -220,10 +221,16 @@ ok "git-setup without --yes only plans" "$(SS git-setup)" "PLAN: ask the reposit
 ok "status says first that git is not set up" "$(SS status | head -1)" "^Git is not set up: board git setup --owner$"
 ok "setup.sh parses" "$(sh -n $SRC/setup/setup.sh && echo parsed)" "^parsed$"
 missing=""
-for f in gitops.py askpass.sh boardd.py board_client.py setup.sh; do
+for f in gitops.py askpass.sh boardd.py board_client.py setup.sh netguard.py; do
   sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh | grep -q "$f" || missing="$missing $f"
 done
 ok "update/install copy every setup file" "${missing:-none}" "^none$"
+missing=""  # 2026-12-22: the public repo lacked setup/netguard.py, so a fresh install could not start the service
+for f in $(sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh | grep -o '\$SRC/setup/[a-z_]*\.[a-z]*' | sed 's|.*/||'); do
+  [ -f "$SRC/setup/$f" ] || missing="$missing $f"
+done
+for f in $(sed -n 's/^CODE_FILES="\(.*\)"/\1/p' $SRC/setup/setup.sh); do [ -f "$SRC/$f" ] || missing="$missing $f"; done
+ok "every file the install copies is in this folder" "${missing:-none}" "^none$"
 echo "== project switching: owner commands"
 fresh
 mkdir -p $T/code/setup
