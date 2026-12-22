@@ -132,6 +132,7 @@ ID_DIR=$S/ids
 RUN_DIR=$S/run
 RUNNER_DIR=$S/runner
 LOG=$S/boardd.log
+MELTDOWN=off
 SERVICE_USER=root
 SANDBOX_USER=nobody
 GIT_USER=
@@ -202,6 +203,7 @@ if want owner; then
     rfresh
     unset BOARD_DB BOARD_OUT BOARD_ROOT
     cat >> $T/board.env <<EOC
+MELTDOWN=off
 SERVICE_USER=root
 SANDBOX_USER=nobody
 GIT_USER=
@@ -234,7 +236,8 @@ EOC
     ok "its token is its own, mode 600" "$(stat -c %a $T/etc/projects/scrap/git/token)" "^600$"
     ok "its git settings name the repository" "$(cat $T/etc/projects/scrap/git/settings)" "URL=$T/scrap.git"
     ok "... and the owner's name from the active project" "$(cat $T/etc/projects/scrap/git/settings)" "NAME=Owner Name"
-    ok "its database knows the agents (identities copied)" "$(SQL $T/lib/projects/scrap/board.db "select name from identities order by name")" "A1"
+    ok "one list of who is who for all projects" "$(SQL $T/identities.db "select name from identities order by name")" "A1"
+    ok "... and the new project has no copy of it" "$(SQL $T/lib/projects/scrap/board.db "select count(*) from sqlite_master where name='identities'")" "0"
     ok "add does not switch" "$(cat $T/etc/active)" "^myapp$"
     ok "adding the same name again is refused" "$(PJ add scrap --url $T/scrap.git --yes)" "already exists"
     ok "a bad name is refused" "$(PJ add 'Bad Name' --url $T/scrap.git --yes)" "lowercase letters, digits and -"

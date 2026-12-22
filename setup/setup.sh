@@ -24,7 +24,7 @@
 #
 # Settings (environment variables, defaults in brackets):
 #   PROJECT    the project the agents work on           [two folders above this script's board folder]
-#   BOARD_OUT  where the board writes state.json etc.   [the board folder this script came from]
+#   BOARD_OUT  where the board writes state.json etc.   [/var/lib/board/out]
 #   AGENTS     agent users to create                    [agent1 agent2]
 #   CODE       installed board code                     [/opt/dmaos]
 #   DC_VERSION pinned desktop-commander version for --install-dc   [0.3.1]
@@ -36,15 +36,16 @@ ME=$(cd "$(dirname "$0")" && pwd)
 SRC=${SRC:-$(cd "$ME/.." && pwd)}                 # the board folder (board.py lives here)
 PROJECT_GIVEN=${PROJECT:+1}
 PROJECT=${PROJECT:-$(cd "$SRC/../.." && pwd)}
-BOARD_OUT=${BOARD_OUT:-$SRC}
 AGENTS=${AGENTS:-"agent1 agent2"}
 CODE=${CODE:-/opt/dmaos}
 DBDIR=/var/lib/board
+BOARD_OUT=${BOARD_OUT:-$DBDIR/out}         # never the source folder: the board writes here, and root installs from there
 CONFDIR=${DMAOS_CONFDIR:-/etc/dmaos}
 GITCONF=$CONFDIR/git                  # settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
 GITTOP=/var/lib/dmaos
 GITDIR=$GITTOP/git/repo               # the board's own copy of the repository (gitsvc 0700)
 IDDIR=$CONFDIR/ids
+PEOPLE=$CONFDIR/identities.db
 RUNDIR=/run/dmaos
 RUNNERDIR=/run/dmaos-runner
 LOGDIR=/var/log/dmaos
@@ -113,8 +114,10 @@ need_root() { [ "$(id -u)" = 0 ] || die "run as root from the Docker Desktop Exe
 check_src() {  # root copies SRC into the installed code: it must not be a place an agent can write
   why=""
   rs=$(cd "$SRC" 2>/dev/null && pwd -P) || rs=$SRC
-  rp=$(cd "$PROJECT" 2>/dev/null && pwd -P) || rp=$PROJECT
-  if [ "$rp" != / ]; then case "$rs/" in "$rp"/*) why="$SRC is inside the project folder $PROJECT, which agents can write" ;; esac; fi
+  proj=$PROJECT   # an update: the installed project, not the one guessed from where SRC is
+  if [ "$CMD" = update ] && [ -z "$PROJECT_GIVEN" ] && [ -f "$CONFDIR/board.env" ]; then proj=$(sed -n 's/^PROJECT=//p' "$CONFDIR/board.env"); fi
+  rp=$(cd "$proj" 2>/dev/null && pwd -P) || rp=$proj
+  if [ "$rp" != / ]; then case "$rs/" in "$rp"/*) why="$SRC is inside the project folder $proj, which agents can write" ;; esac; fi
   for d in "$SRC" "$SRC/setup" "$SRC/dashboard"; do
     if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
       why="$d is writable by a group or by everyone (an agent could change what root installs)"
@@ -215,7 +218,7 @@ stage_code() {  # dest
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
   cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$SRC/setup/gitops.py" \
      "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$SRC/setup/dmaos_connect.py" "$SRC/setup/mcp_server.py" \
-     "$SRC/setup/netguard.py" \
+     "$SRC/setup/netguard.py" "$SRC/setup/meltdown.py" "$SRC/setup/execguard.py" "$SRC/setup/commands.py" \
      "$1/setup/"  # from SRC, never run
 }
 
@@ -281,12 +284,13 @@ GIT_USER=gitsvc
 SYNC_USER=gitsync
 CONTAINER_NAME=${CONTAINER_NAME:-dmaos}
 EOF
+    [ ! -f "$CONFDIR/board.env" ] || sed -n "/^MELTDOWN/p" "$CONFDIR/board.env" >> "$CONFDIR/board.env.tmp"  # the owner's setting
     chmod 0644 "$CONFDIR/board.env.tmp"; mv "$CONFDIR/board.env.tmp" "$CONFDIR/board.env"
   fi
 }
 
 run_dirs() {
-  run mkdir -p "$RUNDIR" "$RUNNERDIR"
+  run mkdir -p "$RUNDIR" "$RUNNERDIR" "$BOARD_OUT"
   run chown root:boardusers "$RUNDIR"
   run chmod 0750 "$RUNDIR"
   run chown root:boardsvc "$RUNNERDIR"
@@ -443,16 +447,20 @@ install_connect() {
 
 admin() {  # runs the board's own admin tool as root, with the root-only ID store
   rc=0
-  (umask 002; BOARD_DB=$DBDIR/board.db BOARD_ROOT=$PROJECT BOARD_OUT=$BOARD_OUT BOARD_ID_DIR=$IDDIR \
+  (umask 002; BOARD_DB=$DBDIR/board.db BOARD_ROOT=$PROJECT BOARD_OUT=$BOARD_OUT BOARD_ID_DIR=$IDDIR BOARD_IDENTITIES=$PEOPLE \
     PYTHONDONTWRITEBYTECODE=1 python3 "$CODE/board.py" admin "$@") || rc=$?
   chown -R boardsvc:boardsvc "$DBDIR"
   return $rc
 }
 
-enrolled() {  # name -> 0 when the database has an identity for it
-  BOARD_DB=$DBDIR/board.db python3 - "$1" <<'EOF'
+one_list() {  # who is who, one list for all projects; made at the first install (an older install: moved there)
+  PYTHONPATH=$CODE/setup PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys, projects; projects.identities(projects.load(sys.argv[1]))' "$CONFDIR/board.env"
+}
+
+enrolled() {  # name -> 0 when the list has an identity for it
+  PEOPLE=$PEOPLE python3 - "$1" <<'EOF'
 import os, sqlite3, sys
-con = sqlite3.connect(os.environ["BOARD_DB"])
+con = sqlite3.connect("file:%s?mode=ro" % os.environ["PEOPLE"], uri=True)
 try:
     sys.exit(0 if con.execute("SELECT 1 FROM identities WHERE name=?", (sys.argv[1],)).fetchone() else 1)
 except sqlite3.OperationalError:
@@ -460,22 +468,30 @@ except sqlite3.OperationalError:
 EOF
 }
 
+OWNER_BOX=""
+show_owner() {  # the last thing on the screen, also when a later step fails: the credential exists only here
+  if [ -n "$OWNER_BOX" ]; then printf '%s\n' "$OWNER_BOX"; OWNER_BOX=""; fi
+}
+
 identities() {
-  say "Identities (agents never see them; the owner credential is shown once, below):"
+  say "Identities (agents never see them; the owner credential is shown once, at the very end):"
   pairs=""
+  [ $YES != 1 ] || one_list
   for a in $AGENTS; do
     n=$(agent_num "$a")
     if [ -f "$IDDIR/$a.id" ]; then
       say "  A$n ($a): ID on file"
     elif [ $YES = 1 ] && enrolled "A$n"; then
-      plan "A$n is enrolled but its ID file is gone (container recreated?): issue a new ID"
-      admin regen "A$n"
+      say "  A$n ($a): its ID file is gone (or the board is locked: board meltdown status). A new ID: board agent new-id A$n --owner"
     else
       pairs="$pairs${pairs:+,}$a:A$n"
     fi
   done
   plan "board admin init --agents ${pairs:-(none new)}   (creates the owner credential if there is none yet)"
-  if [ $YES = 1 ]; then admin init --agents "$pairs"; fi
+  if [ $YES = 1 ]; then
+    trap show_owner EXIT; trap 'exit 130' INT TERM HUP
+    { OWNER_BOX=$(DMAOS_OWNER_FD=3 admin init --agents "$pairs" 3>&1 >&4); } 4>&1   # everything else prints as usual
+  fi
 }
 
 # ------------------------------------------------------------------ service
@@ -587,9 +603,10 @@ final_notes() {
   cat <<EOF
 
 Next steps (nothing below was changed by this script):
- 1. Keep the owner credential above in your password manager. Owner decisions ask for it, hidden:
+ 1. Owner decisions ask for your owner credential, hidden:
       board status --owner        (with compose, from your PC: docker exec -it dmaos board status --owner)
-    Lost it?  sh $CODE/setup/setup.sh regen owner --yes   (the old one stops working at once)
+    A new one: board meltdown off --owner, then board agent new-id owner --owner (the old one stops working at once).
+    Lost it? BOARD_SYSTEM.md 8.9 says what to do while the board is not locked.
  2. Start agents on your PC: open a terminal in the agent folder of the DMAOS repository and run  claude
     One terminal = one agent; the board names them A1, A2 ... by itself. DMAOS never asks for your AI sign-in:
     you sign in to Claude Code yourself. More: board agent add help
@@ -618,6 +635,7 @@ verify() {
     try_as "$a" no  "cannot read the database"        cat "$DBDIR/board.db"
     try_as "$a" no  "cannot read the signing key"     cat "$DBDIR/state.key"
     try_as "$a" no  "cannot list the ID store"        ls "$IDDIR"
+    try_as "$a" no  "cannot read who is who"          cat "$PEOPLE"
     try_as "$a" no  "cannot read the board code"      cat "$CODE/board.py"
     try_as "$a" no  "cannot reach the runner socket"  ls "$RUNNERDIR"
     try_as "$a" yes "can use the board"               "$CLIENT" whoami
@@ -644,6 +662,7 @@ verify() {
     try_as "$1" no "cannot act as $2's label"         "$CLIENT" whoami --as "A$(agent_num "$2")"
   fi
   try_as boardsvc no  "cannot read the ID store"      ls "$IDDIR"
+  try_as boardsvc no  "cannot change who is who"      test -w "$PEOPLE"
   try_as boardsvc no  "cannot change its own code"    test -w "$CODE/board.py"
   try_as boardsvc yes "can read the database"         test -r "$DBDIR/board.db"
   try_as sandbox  no  "cannot read the database"      cat "$DBDIR/board.db"
@@ -680,7 +699,10 @@ case "$CMD" in
     fi
     users; write_conf; run_dirs; install_code; move_db; project_perms; install_client; install_connect; desktop_commander
     git_store; git_clone
-    if [ $YES = 1 ]; then identities; start_service; smoke; final_notes
+    if [ $YES = 1 ]; then
+      identities; start_service; smoke
+      if [ "${CLONE_PROJECT:-0}" = 1 ]; then sh "$0" project-clone --yes; fi   # dmaos-setup: before the credential
+      final_notes
     else say "Then: issue IDs (board admin init), start the service, smoke-test. Add --yes to do all of it."; fi
     ;;
   project-clone)
@@ -770,7 +792,9 @@ case "$CMD" in
     n=$(agent_num "$ARG"); [ -n "$n" ] || die "usage: setup.sh add-agent agentN   (N = 1 to 9)"
     if [ "$n" -gt 1 ] && ! id "agent$((n - 1))" >/dev/null 2>&1; then die "add agent$((n - 1)) first (labels follow the order)"; fi
     case " $AGENTS " in *" $ARG "*) ;; *) AGENTS="$AGENTS $ARG" ;; esac
-    users; write_conf
+    users
+    # only this line: the source folder, the container name and the first project's paths stay as the install wrote them
+    if [ -f "$CONFDIR/board.env" ]; then run sed -i "s|^AGENTS=.*|AGENTS=$AGENTS|" "$CONFDIR/board.env"; else write_conf; fi
     if [ $YES = 1 ]; then identities; else plan "issue the ID for A$n into $IDDIR/$ARG.id"; fi
     say "Agents connect by themselves: board agent add help"
     ;;
@@ -778,7 +802,9 @@ case "$CMD" in
     need_root
     [ -n "$ARG" ] || die "usage: setup.sh regen A1|A2|...|owner"
     plan "board admin regen $ARG (the old ID stops working at once)"
-    [ $YES = 1 ] && admin regen "$ARG"
+    if [ $YES = 1 ]; then
+      case "$ARG" in [Oo]wner) admin regen owner ;; *) "$CLIENT" agent new-id "$ARG" --yes ;; esac  # the service asks for the owner credential
+    fi
     ;;
   update)
     need_root

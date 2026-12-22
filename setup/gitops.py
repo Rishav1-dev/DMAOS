@@ -69,6 +69,9 @@ def config(c):
 
 # ------------------------------------------------------------------ users and processes
 
+GUARD = None  # set by boardd.py while the tripwire is on
+
+
 def ids(c, key):
     """(uid, gid, groups) to run as for a conf user key, or None: run as the current user (tests, not root)."""
     name = c.get(key, "")
@@ -87,6 +90,10 @@ def run(c, key, argv, cwd=None, env=None, data=None, check=True):
     who = ids(c, key)
     if who:
         kw = {"user": who[0], "group": who[1], "extra_groups": who[2]}
+        held = GUARD(who) if GUARD else None  # the tripwire: git starts only its own helpers (execguard.py)
+        if held:
+            argv = [shutil.which(argv[0], path=PATH) or argv[0]] + argv[1:]
+            kw["preexec_fn"] = held.lock
     p = subprocess.run(argv, cwd=cwd, env=e, input=data, capture_output=True, close_fds=True, **kw)
     if check and p.returncode:
         raise GitopsError(redact(c, (p.stderr or p.stdout).decode("utf-8", "replace").strip()) or

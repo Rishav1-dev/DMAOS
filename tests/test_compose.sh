@@ -71,8 +71,7 @@ SETUP start --yes"
 SETUP start --yes"
   ok "... keeping every agent it had" "$(head -1 $T/calls)" "AGENTS=agent1 agent2 agent3"
   S=$(cat $SRC/docker/dmaos-setup.sh 2>&1)
-  ok "dmaos-setup installs, then clones the project" "$S" 'setup.sh" install --yes'
-  ok "... and clones the project folder" "$S" 'setup.sh" project-clone --yes'
+  ok "dmaos-setup installs and clones the project folder in one go (the owner credential comes last)" "$S" 'CLONE_PROJECT=1 sh "$SRC/setup/setup.sh" install --yes'
 fi
 
 if want clone; then

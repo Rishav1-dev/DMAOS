@@ -195,9 +195,28 @@
   });
   notifyLabel();
 
+  // the owner's own alarm clip (dashboard/meltdown.mp3, optional); browsers play sound only after a click
+  var clip = L.FILE_MODE ? null : new Audio('meltdown.mp3'), soundOn = false, wasLocked = null;
+  if (clip) clip.addEventListener('loadedmetadata', function () { $('sound').hidden = false; });
+  $('sound').addEventListener('click', function () {
+    soundOn = !soundOn;
+    $('sound').textContent = 'Alarm sound: ' + (soundOn ? 'on' : 'off');
+    if (soundOn && !wasLocked) { clip.muted = true; clip.play().then(function () { clip.pause(); clip.currentTime = 0; clip.muted = false; }); }
+    else if (soundOn) clip.play();
+    else clip.pause();
+  });
+  function lock(m) {
+    var html = L.lockScreen(m), on = !!html;
+    if ($('lock').innerHTML !== html || $('lock').hidden === on) { $('lock').innerHTML = html; $('lock').hidden = !on; }
+    if (on && !wasLocked && soundOn) { clip.currentTime = 0; clip.play().catch(function () {}); }
+    if (!on && wasLocked && clip) clip.pause();
+    wasLocked = on;
+  }
+
   function tick() {
     L.getJSON('state').then(function (s) {
       state = s;
+      lock(s.meltdown);
       try { notify(s); } catch (e) { /* a browser that refuses popups must not stop the page */ }
       fetchedAt = Date.now() / 1000;
       skew = L.FILE_MODE ? 0 : s.now - Date.now() / 1000;

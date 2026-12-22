@@ -201,7 +201,18 @@
     return loadScript(file).then(function () { return root.__BOARD__ && root.__BOARD__[key]; });
   }
 
-  var api = { esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
+
+  // The lock screen of a meltdown: facts for the owner ('' while the board is not locked).
+  function lockScreen(m) {
+    if (!m || !m.locked) return '';
+    var rows = [['When', m.ts && m.ts + ' (container time)'], ['What', m.reason], ['Agent behind it', m.agent || 'not known'], ['As user', m.role && m.role + ' (uid ' + m.uid + ')'],
+      ['Process', m.pid && m.pid + ', started by ' + m.ppid], ['Seen in', m.socket], ['Program', m.cmd]];
+    return '<h1>Board locked</h1><p>Nothing runs and nothing is pushed until you unlock it.</p><dl>' +
+      rows.filter(function (r) { return r[1]; }).map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join('') +
+      '</dl><p>Know what happened? Unlock it as root in the container:</p><code>' + esc(m.unlock) + '</code>';
+  }
+
+  var api = { lockScreen: lockScreen, esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
     layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, notices: notices, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.BoardLib = api;

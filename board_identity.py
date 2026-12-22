@@ -15,12 +15,17 @@ Enforced identity (R6, BOARD_ID_DIR set by the setup script): an agent's ID is w
 agent never sees, holds or types it. On every command the root board service learns the caller's OS user from the
 kernel, picks that user's ID from the store and hands it to the board, which checks the hash AND the OS user.
 Cooperative mode (no BOARD_ID_DIR): the ID goes to a file only that agent's OS user can read, and labels are trusted.
+
+One list for all projects (BOARD_IDENTITIES, set by the service): identities.db next to board.env. Only root can write it,
+the board's own user only reads it. Changing an ID there takes the owner credential; being root is not enough.
 """
+import contextlib
 import hashlib
 import os
 import secrets
 import sqlite3
 import string
+import sys
 import time
 
 core = None  # the running board module, set by board_v3
@@ -40,14 +45,54 @@ def random_part():
     return "".join(secrets.choice(ALPHABET) for _ in range(RAND_LEN))
 
 
-def migrate(con):
-    con.executescript("""
+PEOPLE = """
 CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY, num INTEGER, label TEXT NOT NULL,
     id_hash TEXT NOT NULL UNIQUE, os_user TEXT, created REAL, rotated REAL, rotations INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS issued(rand_hash TEXT PRIMARY KEY, name TEXT, ts REAL);
+"""
+
+
+def migrate(con):
+    con.executescript("""
 CREATE TABLE IF NOT EXISTS auth_failures(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, os_user TEXT, label TEXT,
     cmd TEXT, reason TEXT);
 """)
+    if not os.environ.get("BOARD_IDENTITIES"):
+        con.executescript(PEOPLE)
+
+
+def people(con):
+    """Where the identities are: the one list of all projects, or (a board without the service) the board's own tables."""
+    path = os.environ.get("BOARD_IDENTITIES")
+    if not path:
+        return con
+    ids = sqlite3.connect("file:%s?mode=%s" % (path, "ro" if os.geteuid() else "rw"), uri=True, timeout=30,
+                          isolation_level=None)
+    ids.row_factory = sqlite3.Row
+    return ids
+
+
+def share(path, db, gid):
+    """Makes the one list, once, out of the identities that the active project's board (db) had until now."""
+    if os.path.exists(path):
+        return
+    tmp = "%s.%d" % (path, os.getpid())
+    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        with contextlib.closing(sqlite3.connect(tmp)) as con:
+            con.executescript(PEOPLE)
+            if os.path.isfile(db):
+                con.execute("ATTACH DATABASE ? AS was", (db,))
+                for table in ("identities", "issued"):
+                    if con.execute("SELECT 1 FROM was.sqlite_master WHERE name=?", (table,)).fetchone():
+                        con.execute("INSERT INTO main.%s SELECT * FROM was.%s" % (table, table))
+                con.commit()
+        os.chown(tmp, os.geteuid(), gid)
+        os.chmod(tmp, 0o640)
+        with contextlib.suppress(FileExistsError):  # somebody else was faster: theirs counts
+            os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
 
 
 def _fresh_random_part(con, name):
@@ -76,6 +121,7 @@ def _label(con, name, owner):
 
 def issue(con, name, os_user=None, owner=False, regen=False):
     """Create (or regenerate) an identity. Returns the full ID, to be shown once or written to a file; never stored."""
+    con = people(con)
     with core.tx(con):
         label, num = _label(con, name, owner)
         full = _fresh_random_part(con, name) + label
@@ -110,7 +156,7 @@ def verify(con, presented, os_user=None, cmd="", strict=False):
               and presented.isalnum())
     label = presented[-2:] if isinstance(presented, str) and presented[-2:].isalnum() else "?"
     if shaped:
-        row = con.execute("SELECT name, os_user FROM identities WHERE id_hash=?", (sha(presented),)).fetchone()
+        row = people(con).execute("SELECT name, os_user FROM identities WHERE id_hash=?", (sha(presented),)).fetchone()
         if strict:
             ok = row and (row["os_user"] or "") == (os_user or "")
         else:
@@ -169,18 +215,65 @@ def _deliver(name, user, file, full):
         name, where, "readable only by root; the agent never sees it" if id_dir and not file else "readable only by that user"))
 
 
+OWNER_BOX = """
+%(bar)s
+  SAVE THIS NOW: it is shown only this once and stored nowhere.
+
+  It is the master key of your board, and the ONLY thing that can
+    - run owner commands: approve plans, change settings, decide pushes
+    - unlock the board after a meltdown (being root is not enough)
+  Lose it while the board is locked, and nobody can open that board again.
+  Put it in your password manager. Never paste it into an AI agent's chat.
+
+  OWNER CREDENTIAL (copy the next line):
+      %(full)s
+%(bar)s
+"""
+
+
 def _show_owner(full):
-    print("OWNER CREDENTIAL (shown once; keep it in your password manager; it is stored nowhere readable):")
-    print("  " + full)
+    """The last thing on the screen, and alone on its line, so it is easy to copy. setup.sh prints more after this, so it
+    takes the text on its own channel (DMAOS_OWNER_FD) and shows it at its very end."""
+    bold, plain = ("\033[1;33m", "\033[0m") if os.isatty(1) else ("", "")
+    text = OWNER_BOX % {"bar": bold + "=" * 78 + plain, "full": bold + full + plain}
+    sys.stdout.flush()
+    os.write(int(os.environ.get("DMAOS_OWNER_FD") or 1), text.encode())  # first of all: it must never get lost
+    top = os.environ.get("DMAOS_CONFDIR", "/etc/dmaos")
+    if os.path.isfile(os.path.join(top, "board.env")):  # a real install: the tripwire learns who the owner is
+        meltdown = _meltdown()
+        if meltdown.enabled(os.path.join(top, "board.env")):
+            meltdown.enroll(os.path.join(top, "board.env"), full)
+
+
+def _meltdown():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup"))
+    import meltdown
+    return meltdown
+
+
+def _tripwire(name=None):
+    """Root alone makes no new ID: not while the board is locked, not the owner's own credential while the tripwire is
+    on (both would be a way around the lock, setup/meltdown.py), and an agent's only with the owner credential."""
+    top = os.environ.get("DMAOS_CONFDIR", "/etc/dmaos")
+    if os.path.lexists(os.path.join(top, "LOCKDOWN")) or os.path.lexists(os.path.join(top, "sealed.json")):
+        raise core.Refuse("the board is locked: board meltdown clear --owner")
+    if name == "owner" and os.path.lexists(os.path.join(top, "owner.pub")):
+        raise core.Refuse("the tripwire is on and knows the owner by this credential. First: board meltdown off --owner")
+    env = os.path.join(top, "board.env")
+    if name not in (None, "owner") and os.path.isfile(env) and \
+            _meltdown().proof(env, os.environ.get("BOARD_OWNER_ID", "")) != "owner":
+        raise core.Refuse("only the owner changes an ID, being root is not enough: board agent new-id %s --owner" % name)
 
 
 def cmd_admin(con, a, me):
     """The owner's offline tool. Runs as root, from the Docker Desktop Exec tab. Never reachable by agents."""
     if os.geteuid() != 0:
         raise core.Refuse("admin commands run as root, from the owner's Docker Desktop Exec tab")
-    act = a.action
+    act, ids = a.action, people(con)
+    if act not in ("list", "failures"):
+        _tripwire()
     if act == "list":
-        rows = con.execute("SELECT name,label,os_user,created,rotations FROM identities ORDER BY num IS NULL, num").fetchall()
+        rows = ids.execute("SELECT name,label,os_user,created,rotations FROM identities ORDER BY num IS NULL, num").fetchall()
         print("%-10s %-5s %-12s %-18s %s" % ("name", "label", "os user", "created", "regenerated"))
         for r in rows:
             print("%-10s %-5s %-12s %-18s %d" % (r["name"], r["label"], r["os_user"] or "-", core.clock(r["created"]), r["rotations"]))
@@ -194,17 +287,23 @@ def cmd_admin(con, a, me):
         if not rows:
             print("No failed ID checks in that period.")
     elif act == "init":
-        if not con.execute("SELECT 1 FROM identities WHERE name='owner'").fetchone():
-            _show_owner(issue(con, "owner", owner=True))
+        full = None
+        if not ids.execute("SELECT 1 FROM identities WHERE name='owner'").fetchone():
+            _tripwire("owner")
+            full = issue(con, "owner", owner=True)
         else:
             print("owner: already has a credential (board admin regen owner issues a new one)")
-        for pair in [x for x in (a.agents or "").split(",") if x.strip()]:
-            user, _, name = pair.partition(":")
-            name = core.norm_id(name or user)
-            if con.execute("SELECT 1 FROM identities WHERE name=?", (name,)).fetchone():
-                print("%s: already enrolled (board admin regen %s replaces its ID)" % (name, name))
-            else:
-                _enroll(con, name, user.strip(), None)
+        try:
+            for pair in [x for x in (a.agents or "").split(",") if x.strip()]:
+                user, _, name = pair.partition(":")
+                name = core.norm_id(name or user)
+                if ids.execute("SELECT 1 FROM identities WHERE name=?", (name,)).fetchone():
+                    print("%s: already enrolled (board admin regen %s replaces its ID)" % (name, name))
+                else:
+                    _enroll(con, name, user.strip(), None)
+        finally:
+            if full:
+                _show_owner(full)
     elif act == "enroll":
         if not a.name or not (a.user or a.file):
             raise core.Refuse("usage: board admin enroll NAME --user OSUSER   (tests: --file PATH)")
@@ -213,13 +312,17 @@ def cmd_admin(con, a, me):
         if not a.name:
             raise core.Refuse("usage: board admin regen NAME   (owner: board admin regen owner)")
         name = "owner" if a.name.lower() == "owner" else core.norm_id(a.name)
+        _tripwire(name)
         full = issue(con, name, owner=(name == "owner"), regen=True)
-        if name == "owner":
-            _show_owner(full)
-        else:
-            row = con.execute("SELECT os_user FROM identities WHERE name=?", (name,)).fetchone()
+        if name != "owner":
+            row = ids.execute("SELECT os_user FROM identities WHERE name=?", (name,)).fetchone()
             _deliver(name, row["os_user"], a.file, full)
         print("The old ID for %s stopped working immediately." % name)
+        if name == "owner":
+            env = os.path.join(os.environ.get("DMAOS_CONFDIR", "/etc/dmaos"), "board.env")
+            if os.path.isfile(env) and not _meltdown().enabled(env):
+                print("The tripwire is off. Switch it on with the new credential: board meltdown on --owner")
+            _show_owner(full)
     elif act == "reset-board":
         if not a.yes:
             raise core.Refuse("this clears every task, event, lock, diff and usage row (identities stay). Add --yes. "
@@ -246,7 +349,7 @@ def cmd_admin(con, a, me):
 
 def cmd_whoami(con, a, me):
     base = me.split(".")[0] if me else None
-    row = con.execute("SELECT label, os_user FROM identities WHERE name=?", (base,)).fetchone() if me else None
+    row = people(con).execute("SELECT label, os_user FROM identities WHERE name=?", (base,)).fetchone() if me else None
     if os.environ.get("BOARD_HARDENED") == "1":
         if not me:
             print("No identity: you called as root without --as owner (read-only commands only).")

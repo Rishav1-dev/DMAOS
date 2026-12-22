@@ -158,6 +158,65 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(fh.read(), "secret-value\n")
 
 
+class OneListForAllProjects(unittest.TestCase):
+    """BOARD_IDENTITIES: one list outside of every project's board. Nothing is copied between projects."""
+    def setUp(self):
+        self.path = os.path.join(T, "identities.db")
+        self.a, self.b = os.path.join(T, "a.db"), os.path.join(T, "b2.db")
+        for f in [self.path] + glob.glob(self.a + "*") + glob.glob(self.b + "*"):
+            if os.path.exists(f):
+                os.remove(f)
+
+    def tearDown(self):
+        os.environ.pop("BOARD_IDENTITIES", None)
+
+    def board(self, db):
+        import sqlite3
+        con = sqlite3.connect(db, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        I.migrate(con)
+        self.addCleanup(con.close)
+        return con
+
+    def share(self):
+        I.share(self.path, self.a, os.getgid())
+        os.environ["BOARD_IDENTITIES"] = self.path
+
+    def test_a_new_id_counts_in_every_project_at_once(self):
+        self.share()
+        a, b = self.board(self.a), self.board(self.b)
+        old = I.issue(a, "A1", os_user="agent1")
+        self.assertEqual(I.verify(b, old, os_user="agent1", strict=True)[0], "A1")
+        new = I.issue(b, "A1", regen=True)
+        self.assertEqual(I.verify(a, new, os_user="agent1", strict=True)[0], "A1")
+        self.assertIsNone(I.verify(a, old, os_user="agent1", strict=True)[0])
+
+    def test_a_board_has_no_list_of_its_own(self):
+        self.share()
+        self.assertFalse(self.board(self.b).execute("SELECT 1 FROM sqlite_master WHERE name='identities'").fetchone())
+
+    def test_a_list_planted_in_a_board_is_not_read(self):
+        planted = I.issue(self.board(self.b), "owner", owner=True)  # a board with a table of its own
+        self.share()
+        self.assertIsNone(I.verify(self.board(self.b), planted, strict=True)[0])
+
+    def test_an_older_install_moves_over_once(self):
+        a = self.board(self.a)
+        one, own = I.issue(a, "A1", os_user="agent1"), I.issue(a, "owner", owner=True)
+        self.share()
+        b = self.board(self.b)
+        self.assertEqual(I.verify(b, one, os_user="agent1", strict=True)[0], "A1")
+        self.assertEqual(I.verify(b, own, strict=True)[0], "owner")
+        new = I.issue(b, "A1", regen=True)
+        self.share()  # the next start of the service: the list is there, the old copy must not come back
+        self.assertEqual(I.verify(b, new, os_user="agent1", strict=True)[0], "A1")
+
+    def test_only_the_service_may_read_it_and_nobody_but_root_writes(self):
+        self.share()
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o640)
+        self.assertEqual(glob.glob(self.path + ".*"), [])
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

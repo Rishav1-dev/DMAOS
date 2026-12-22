@@ -138,6 +138,24 @@ def die(msg):
     sys.exit(1)
 
 
+NO_GUARD = "could not lock the agent out of the network (%s); the owner allows the network with AGENT_NETWORK=on in board.env"
+
+
+def become(pw, guard, argv, **env):
+    """Root turns into this user for good and starts the program, with a clean environment. In one step: setpriv holds
+    root's rights under the new user for a moment, which is just what a break-in looks like (setup/meltdown.py)."""
+    os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid)
+    os.setresuid(pw.pw_uid, pw.pw_uid, pw.pw_uid)  # the kernel takes root's rights away with it
+    try:
+        guard()
+    except OSError as e:
+        die(NO_GUARD % e)
+    keep = {"TERM": os.environ["TERM"]} if os.environ.get("TERM") else {}
+    os.execve(argv[0], argv, dict(keep, HOME=pw.pw_dir, SHELL=pw.pw_shell or "/bin/sh", USER=pw.pw_name, LOGNAME=pw.pw_name,
+                                  PATH="/usr/local/bin:/bin:/usr/bin", LANG="C.UTF-8", **env))
+
+
 def main(argv):
     if os.geteuid() != 0:
         die("dmaos-connect runs as root (started by docker exec from the PC); agents cannot start sessions")
@@ -208,31 +226,27 @@ def main(argv):
             "setup.sh install, or board agent add %s --owner" % (run_user, user))
     try:  # 2026-12-17: the session and all it starts cannot reach the internet (setup/netguard.py)
         import netguard
-        if netguard.wanted(c):
-            netguard.lock()
+        guard = netguard.lock if netguard.wanted(c) else netguard.mark
     except (ImportError, OSError) as e:
-        die("could not lock the agent out of the network (%s); the owner allows the network with "
-            "AGENT_NETWORK=on in board.env" % e)
+        die(NO_GUARD % e)
     mine, theirs = socket.socketpair()
+    ready, started = os.pipe()  # closes by itself when the shell helper runs
     if os.fork() == 0:
         try:
             lock.close()  # only the session itself holds the slot lock, exactly as long as before
             mine.close()
             os.set_inheritable(theirs.fileno(), True)
-            os.execv("/usr/bin/setpriv", ["setpriv", "--reuid", run_user, "--regid", str(rpw.pw_gid), "--init-groups",
-                                          "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8",
-                                          "DMAOS_PROJECT=" + p["PROJECT"],
-                                          sys.executable, "-I", mcp, "--shell-helper", str(theirs.fileno())])
+            become(rpw, guard, [sys.executable, "-I", mcp, "--shell-helper", str(theirs.fileno())],
+                   DMAOS_PROJECT=p["PROJECT"])
         finally:
             os._exit(127)
     theirs.close()
+    os.close(started)
+    os.read(ready, 1)  # first the helper, then the session: an agent's program never has a child that is still root
+    os.close(ready)
     os.set_inheritable(mine.fileno(), True)
-    os.execv("/usr/bin/setpriv", ["setpriv", "--reuid", user, "--regid", str(pw.pw_gid), "--init-groups",
-                                  "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8",
-                                  "DMAOS_PROJECT=" + p["PROJECT"],
-                                  "DMAOS_BOARD_CMD=" + c.get("BOARD_CMD", "/usr/local/bin/board"),
-                                  "DMAOS_SHELL_FD=%d" % mine.fileno(),
-                                  sys.executable, "-I", mcp])
+    become(pw, guard, [sys.executable, "-I", mcp], DMAOS_PROJECT=p["PROJECT"],
+           DMAOS_BOARD_CMD=c.get("BOARD_CMD", "/usr/local/bin/board"), DMAOS_SHELL_FD=str(mine.fileno()))
 
 
 if __name__ == "__main__":

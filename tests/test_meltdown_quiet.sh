@@ -1,0 +1,147 @@
+#!/bin/sh
+# The tripwire is on from the first minute, so it must stay quiet while the owner and the agents do everything a real
+# board does: pushes over HTTP with a token, owner commands, projects, an update. Installs a board: throwaway container only.
+#   docker run --rm --init --network none --entrypoint sh -v "$PWD:/src:ro" IMAGE /src/tests/test_meltdown_quiet.sh
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"; FROM="$(cd "$HERE/.." && pwd)"
+E=/etc/dmaos; DB=/var/lib/board/board.db; W=/tmp/quiet-test; F=0; G=/usr/lib/git-core/git-http-backend
+if [ "$(id -u)" != 0 ] || [ ! -e /.dockerenv ] || [ -e $E/board.env ] || [ ! -x $G ]; then echo "SKIP: needs root in a fresh throwaway container, and git"; exit 0; fi
+ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | tail -8; F=$((F+1)); fi; }
+quiet() { sleep 0.7; if [ -e $E/LOCKDOWN ]; then echo "FAIL  no alarm: $1"; cat $E/LOCKDOWN; echo; F=$((F+1)); OWNER meltdown clear >/dev/null; sleep 1; else echo "PASS  no alarm: $1"; fi; }
+A() { u=$1; shift; runuser -u "$u" -- board "$@" 2>&1; }
+OWNER() { BOARD_OWNER_ID=$OWN board "$@" --as owner 2>&1; }
+
+mkdir -p $W/src $W/git /workspace
+(cd "$FROM" && tar cf - --exclude=.git --exclude=.rollback --exclude=backups --exclude=launch .) | (cd $W/src && tar xf -)
+chown -R root:root $W/src; chmod -R go-w $W/src
+echo "== a small GitHub: HTTP, and pushes only with the token"
+for r in alpha beta; do
+  git init -q --bare -b main $W/git/$r.git; git -C $W/git/$r.git config http.receivepack true
+  git init -q -b main $W/seed-$r; (cd $W/seed-$r && echo "$r" > README.md && git add -A && git -c user.name=s -c user.email=s@example.test commit -qm seed && git push -q $W/git/$r.git main)
+done
+cat > $W/server.py <<'PY'
+import base64, http.server, os, subprocess, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        got = self.headers.get("Authorization", "")
+        if got != "Basic " + base64.b64encode(b"x-access-token:test-token-1").decode():
+            self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="x"'); self.send_header("Content-Length", "0"); self.end_headers(); return
+        if self.headers.get("Transfer-Encoding") == "chunked":
+            body = b""
+            while True:
+                n = int(self.rfile.readline(), 16); part = self.rfile.read(n); self.rfile.readline()
+                if not n: break
+                body += part
+        else:
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path, _, query = self.path.partition("?")
+        env = dict(os.environ, GIT_PROJECT_ROOT=sys.argv[1], GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path, QUERY_STRING=query, REQUEST_METHOD=self.command,
+                   CONTENT_TYPE=self.headers.get("Content-Type", ""), CONTENT_LENGTH=str(len(body)), REMOTE_USER="x", HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""), GIT_PROTOCOL=self.headers.get("Git-Protocol", ""))
+        out = subprocess.run([sys.argv[2]], input=body, env=env, capture_output=True).stdout
+        head, _, data = out.partition(b"\r\n\r\n")
+        rows = [x.decode().split(": ", 1) for x in head.split(b"\r\n") if b": " in x]
+        self.send_response(int(dict(rows).get("Status", "200").split()[0]))
+        for k, v in rows:
+            if k != "Status": self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    do_GET = do_POST = answer
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
+PY
+python3 $W/server.py $W/git $G & SRV=$!; trap 'kill $SRV' EXIT; sleep 0.7
+U=http://127.0.0.1:8099
+git clone -q $W/git/alpha.git /workspace/demo && git -C /workspace/demo remote set-url origin $U/alpha.git
+
+{ PROJECT=/workspace/demo sh $W/src/setup/setup.sh install --yes; sh $W/src/setup/setup.sh start --yes; } > $W/install.log 2>&1
+OWN=$(sed -n '/OWNER CREDENTIAL/{n;s/^ *//;p;}' $W/install.log)
+echo; echo "== a fresh install"
+ok "the tripwire is on, nobody switched it on" "$(board meltdown status 2>&1)" "Meltdown: on, watching"
+ok "it already knows its owner" "$(stat -c '%U%a' $E/owner.pub)" "^root600$"
+quiet "the install"
+
+
+# what `board git setup --owner` stores (it asks in a terminal and takes https only)
+mkdir -p $E/git; printf 'URL=http://127.0.0.1:8099/alpha.git\nNAME=Owner\nEMAIL=owner@example.test\nBRANCH=main\n' > $E/git/settings
+(umask 077; echo test-token-1 > $E/git/token); chown gitsvc:gitsvc $E/git/token
+rm -rf /var/lib/dmaos/git/repo
+runuser -u gitsvc -- env HOME=/nonexistent GIT_ASKPASS=$E/git/askpass.sh DMAOS_GIT_TOKEN=$E/git/token git clone -q http://127.0.0.1:8099/alpha.git /var/lib/dmaos/git/repo
+board service restart --owner >/dev/null 2>&1; sleep 1
+ok "the board's git is ready" "$(board git status 2>&1)" "alpha.git"
+quiet "git set up and a restart"
+
+echo; echo "== work, pushed for real"
+OWNER setting phase work >/dev/null; OWNER setting claim_unit task >/dev/null
+work() { # file: one task from start to main
+  OWNER add "Make $1" --files "$1.py" --approved >/dev/null
+  t=$(python3 -c "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT id FROM tasks WHERE title=?', ('Make $1',)).fetchone()[0])" "$2")
+  A agent1 claim "$t" >/dev/null; echo "x = 1" > "$3/$1.py"; chown agent1:dmaos "$3/$1.py"
+  A agent1 submit "$t" --how "import it" --result "x is 1" >/dev/null; A agent2 test "$t" >/dev/null
+  A agent2 pass "$t" --close --example "import $1; print($1.x) => 1"; }
+said=$(work one $DB /workspace/demo); sleep 2
+ok "the repository has the work" "$(git -C $W/git/alpha.git ls-tree --name-only main) $said" "one.py"
+ok "... committed under the owner's name" "$(git -C $W/git/alpha.git log -1 --format=%an main)" "^Owner$"
+quiet "claim, submit, test, pass, commit and push"
+
+echo; echo "== the owner's tools"
+ok "a third agent" "$(board agent add agent3 --owner 2>&1)$(A agent3 whoami)" "A3.*Verified"; quiet "agent add"
+ok "a new ID for A1" "$(BOARD_OWNER_ID=$OWN board agent new-id A1 --owner 2>&1)$(A agent1 whoami)" "A1.*Verified"; quiet "agent new-id"
+ok "... only with the owner credential" "$(BOARD_OWNER_ID=wrong board agent new-id A1 --owner 2>&1)$(A agent1 whoami)" "REFUSED: only the owner.*\|A1.*Verified"; quiet "a refused new-id"
+board agent list >/dev/null 2>&1; board agent failures >/dev/null 2>&1; OWNER status >/dev/null; board status >/dev/null 2>&1; OWNER plan show >/dev/null; OWNER push list >/dev/null
+OWNER setting cross_module on >/dev/null; OWNER plan request "a search page" >/dev/null; OWNER module list >/dev/null; quiet "lists, settings, a request"
+echo test-token-1 > $W/token
+ok "a second project" "$(DMAOS_TOKEN_FILE=$W/token board project add beta --url http://127.0.0.1:8099/beta.git --owner 2>&1)" "ADDED beta"; quiet "project add"
+ok "switch to it" "$(board project switch beta --owner 2>&1)$(A agent1 status)" "beta"; sleep 1; quiet "project switch"
+set -- $(python3 $W/src/setup/projects.py --conf $E/board.env env | sed -n 's/^\(BOARD_DB\|PROJECT\)=//p' | tr -d "'\"")
+OWNER setting phase work >/dev/null; OWNER setting claim_unit task >/dev/null
+case "$1" in *.db) bdb=$1; bp=$2 ;; *) bdb=$2; bp=$1 ;; esac
+said=$(work two "$bdb" "$bp"); sleep 2
+ok "work in the second project reaches its own repository" "$(git -C $W/git/beta.git ls-tree --name-only main) $said" "two.py"; quiet "work in the second project"
+old=$(md5sum < $E/ids/agent1.id); BOARD_OWNER_ID=$OWN board agent new-id A1 --owner >/dev/null 2>&1
+board project switch demo --owner >/dev/null 2>&1; sleep 1; quiet "and back"
+ok "an ID changed in one project is changed in the other too" "$(A agent1 whoami)" "A1.*Verified"
+sleep 6; A agent2 post "hello" >/dev/null; quiet "an ID changed in the other project"
+OWNER meltdown off >/dev/null; OWN=$(board agent new-id owner --owner 2>&1 | sed -n '/OWNER CREDENTIAL/{n;s/^ *//;p;}'); OWNER meltdown on >/dev/null
+board project switch beta --owner >/dev/null 2>&1; sleep 1
+ok "a new owner credential is the owner in the other project too" "$(OWNER whoami)" "Verified"; quiet "a new owner credential and a switch"
+board project switch demo --owner >/dev/null 2>&1; sleep 1
+board project switch beta --owner >/dev/null 2>&1; sleep 1; was=$(grep -v "^AGENTS=" $E/board.env | md5sum)
+board agent add agent4 --owner >/dev/null 2>&1; ok "agent add changes only the list of agents" "$(grep -v "^AGENTS=" $E/board.env | md5sum) $(grep "^AGENTS=" $E/board.env)" "^$was AGENTS=agent1 agent2 agent3 agent4$"
+board project switch demo --owner >/dev/null 2>&1; sleep 1
+ok "an agent added in one project works in the other" "$(A agent4 whoami)" "A4.*Verified"; quiet "agent add and a switch"
+board service stop --owner >/dev/null 2>&1   # an install from before the shared list: every board had its own copy
+python3 - $E/identities.db "$DB" <<'EOF'
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[2]); con.execute("ATTACH ? AS ids", (sys.argv[1],))
+for t in ("identities", "issued"): con.execute("CREATE TABLE %s AS SELECT * FROM ids.%s" % (t, t))
+con.commit(); con.close(); os.unlink(sys.argv[1])
+EOF
+chown -R boardsvc:boardsvc /var/lib/board; board service start --owner >/dev/null 2>&1; sleep 1
+ok "an older install moves over at the start of the service" "$({ A agent1 whoami; A agent4 whoami; OWNER whoami; } | grep -c Verified) $(ls $E/identities.db)" "^3 $E/identities.db"; quiet "the move to one list"
+echo '# changed' >> $W/src/board_help.py
+ok "an update from the folder it was installed from" "$(board update --owner 2>&1)$(tail -1 /opt/dmaos/board_help.py)" "# changed"; sleep 1.5; quiet "an update"
+ok "the walls hold" "$(board check-walls 2>&1 | tail -3)" "0 failed"; quiet "check-walls"
+ok "it still watches" "$(board meltdown status 2>&1)" "on, watching"
+
+echo; echo "== and it is not asleep"
+printf 'MELTDOWN=off\n' >> $E/board.env; i=0; while [ $i -lt 50 ] && [ ! -e $E/LOCKDOWN ]; do sleep 0.1; i=$((i+1)); done
+ok "root switches it off by hand: the board locks" "$(cat $E/LOCKDOWN 2>&1)" "switched off or its key changed by hand"
+i=0; while [ $i -lt 50 ] && ls $E/git $E/projects/*/git 2>&1 | grep -q '^token$'; do sleep 0.1; i=$((i+1)); done  # first the lock, then the seal
+ok "... the GitHub token is sealed too" "$(ls $E/git $E/projects/*/git 2>&1 | grep -c '^token$')" "^0$"
+ok "the owner unlocks it" "$(OWNER meltdown clear)" "Unlocked"
+ok "... the token is back" "$(cat $E/projects/demo/git/token $E/git/token 2>/dev/null)" "test-token-1"
+rm -f $E/owner.pub; i=0; while [ $i -lt 50 ] && [ ! -e $E/LOCKDOWN ]; do sleep 0.1; i=$((i+1)); done
+ok "root deletes the owner's key: the board locks" "$(cat $E/LOCKDOWN 2>&1)" "its key changed by hand"
+ok "the owner unlocks that too" "$(OWNER meltdown clear)" "Unlocked"
+ok "the owner may switch it off" "$(OWNER meltdown off)" "Meltdown: off"; sleep 2
+ok "... and it stays off, without a lock" "$(board meltdown status 2>&1)" "Meltdown: off. The board is not locked"
+
+echo; echo "== a lost owner credential, as BOARD_SYSTEM.md says"
+OWNER meltdown on >/dev/null
+ok "root cannot simply make a new one" "$(board admin regen owner 2>&1)" "REFUSED: the tripwire is on"
+board service stop --owner >/dev/null 2>&1; sed -i 's/^MELTDOWN=.*/MELTDOWN=off/' $E/board.env; rm -f $E/owner.pub; board service start --owner >/dev/null 2>&1; sleep 1
+NEW=$(board admin regen owner 2>&1 | sed -n '/OWNER CREDENTIAL/{n;s/^ *//;p;}')
+ok "the old credential is refused" "$(OWNER whoami)" "REFUSED"
+OWN=$NEW; ok "the new one works" "$(OWNER whoami)" "Verified"
+ok "... and switches the tripwire on again" "$(OWNER meltdown on)" "on, watching"; quiet "a new credential"
+echo; [ $F = 0 ] && echo "test_meltdown_quiet: all passed" || { echo "test_meltdown_quiet: $F FAILED"; tail -12 /var/log/dmaos/boardd.log; }
+[ $F = 0 ]

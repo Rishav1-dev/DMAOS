@@ -191,7 +191,7 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
 
 ### 8.4 Agent sessions
 - `dmaos-connect` runs only as root; `docker exec` from the PC is the only way in.
-- It takes a lock, picks the agent, records a lease (the session's pid), then drops to that user for good: `setpriv` sets uid, gid and groups and resets the environment.
+- It takes a lock, picks the agent, records a lease (the session's pid), then becomes that user for good, in one step (groups, gid, uid), with a clean environment. The agent's shell helper changes first; the session waits for it.
 - The MCP server runs as that user, so every tool call has that user's rights only.
 - A lease whose process is alive is never handed to a second session.
 - Files the agent creates are group-writable (umask 002) inside setgid project folders, so other agents of the project can edit them. Folders outside the project stay closed.
@@ -217,6 +217,47 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
   - leaking the push token through agents, arguments or logs
   - symlink and folder-swap tricks on reviewed files
 - **Not protected against:** someone with root in the container or control of the host; secrets pasted into ordinary source files (run a secret scanner in your project); an AI tool that ignores its own permission settings.
+
+### 8.8 The command dictionary
+
+The board never runs what an agent sends. `setup/commands.py` lists every command, option and kind of argument an agent may use. The root service looks a request up there before anything starts. What is not in the list is refused and logged, and the board's user never sees it. The owner's commands and switches (`admin`, `approve`, `--force`, `--approved` ...) are not in the agents' list. Command lines that must run (`review-shell`, examples) run in the sandbox, never as the board.
+
+### 8.9 Meltdown: the tripwire (on by default)
+
+The walls keep agents out. The tripwire is for the hole nobody knows about: it watches for what a break-in cannot hide, and one breach locks the whole board. Nothing is planted in the board: no bait, no fake key. It is on from the install, which also teaches it who the owner is (a key made from the owner credential; the credential itself is not stored). A board from before the tripwire learns its owner at the first owner command. `board meltdown off --owner` switches it off.
+
+**Locks the board**
+
+| Seen in | What |
+|---|---|
+| Processes | An agent's program turns into another user (root, a board user, another agent), or starts a program as one |
+| | A program that carries an agent's kernel mark runs as root or as a board user |
+| | An agent's or board user's program holds root's rights, or keeps a second user for more than 5 seconds |
+| Program starts | A board or git user starts anything but git, ctags or git's own helpers. It is refused before it runs |
+| | The dashboard starts any other program |
+| Sockets | A board user (service, git, sandbox) calls the board; an agent reaches the inner check or git socket |
+| Ledger | Something is written in the name of an agent or the owner who gave no command at that moment. A pass, submit, approval, finished task, approved plan or spec needs exactly the command that makes it |
+| | A check counts as passed, but no check ran, or it failed |
+| | A task counts as passed or done without a review, by its own author's review, or without its checks passing |
+| | An ID is changed or an agent removed without the owner's command, or the list no longer fits the root-only ID store |
+| Before main | Work on its way to main has no valid review or checks (looked up again at the last step) |
+| Owner | A credential that the board accepts but the owner never made |
+| The tripwire | Its watcher is stopped, frozen or blind for some seconds; it is switched off, or its lock or key changed, by hand |
+
+**Refused and logged, does not lock** (the wall held): unknown commands, owner-only commands and switches, `--as` somebody else, a wrong ID or credential, an OS user that is not enrolled.
+
+**Not logged by the board:** what an agent types in its own shell, and files the kernel does not let it read. Neither reaches the board.
+
+- **While locked:** every command, check, commit and push is refused, what is running is killed, and so is the intruder's program. The agents' IDs and the GitHub token are sealed with a key that only the owner's credential can make.
+- **Unlock:** `board meltdown clear --owner` with the owner credential. Being root is not enough: deleting the lock file or restarting the service leaves the IDs and the token sealed.
+- **Evidence:** time, reason, program, user, process, its parents and the agent behind it, in `meltdown.log` next to `board.env` (root only) and in `docker logs`, which nothing in the container can take back.
+- **Who sees what:** the agent behind it gets a short speech (`monologue.txt` next to `board.env` replaces it), other agents are told to stop, the owner gets the facts, also on the dashboard.
+- **One list for all projects:** who is who stands in `identities.db` next to `board.env`, not in a project's board. A new ID counts in every project at once. Only root can write the list, the board's own service only reads it, agents cannot see it. An older install moves over at the next start of the service.
+- **Only the owner changes an ID:** `board agent new-id A1 --owner` asks for the owner credential; being root is not enough. It does not lock the board, and the agent goes on without noticing. If somebody changes the list or an ID file by hand, the board locks at the first change, so the evidence stays one line and not hundreds. While the board is locked no ID can be made. Root can still add a new agent (`board agent add`).
+- **A new owner credential:** `board meltdown off --owner`, `board agent new-id owner --owner`, `board meltdown on --owner`. The tripwire knows the owner by the old one, so root alone cannot replace it.
+- **Lost the owner credential?** While the board is not locked, as root: `board service stop --owner`, set `MELTDOWN=off` in `board.env`, delete `owner.pub` next to it, start the service, `board admin regen owner`, then `board meltdown on --owner`. A locked board has no way in without the credential: keep it in a password manager.
+- **Cost:** about 3% of one processor core. A board command takes as long as without it.
+- **Limits:** it is an alarm with a brake, not a wall. A process that is root for only a few milliseconds can go unseen, unless it also touches the ledger, a socket or main. A bug that only shows an agent something it should not read trips nothing. Whoever is really root in the container can still destroy the board or build a new one, but cannot continue the owner's.
 
 ## 9. Agents: the MCP connection
 

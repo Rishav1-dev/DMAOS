@@ -51,7 +51,15 @@ def program(machine=None):
 
 def lock():
     """Lock the calling process (and all it starts) out of the network. Raises OSError when that fails."""
-    insns = program()
+    install(program())
+
+
+def mark():
+    """The network stays open, but the process still carries a filter: the tripwire knows an agent's programs by it."""
+    install([(RET_K, 0, 0, RET_ALLOW)])
+
+
+def install(insns):
     buf = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *i) for i in insns))
 
     class Fprog(ctypes.Structure):

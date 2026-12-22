@@ -36,6 +36,16 @@ def clock_info():
     return {"tz_minutes": int(off.total_seconds() // 60) if off else 0, "tz_name": core.TZ_NAME}
 
 
+def meltdown_state():
+    """The board's lock (setup/meltdown.py writes it next to the database), or None."""
+    try:
+        with open(os.path.join(os.path.dirname(core.DB_PATH), "meltdown.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def state_dict(con):
     now = time.time()
     limit = extra.INACTIVE_MINUTES * 60
@@ -196,6 +206,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 obj = state_dict(con)
+                obj["meltdown"] = meltdown_state()  # only here: the written copy can be read by agents
             elif path == "/api/diffs":
                 obj = diffs_index(con)
             elif path.startswith("/api/diff/"):

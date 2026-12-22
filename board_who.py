@@ -159,7 +159,7 @@ def solo():
         con = core.connect()
         try:
             identity.migrate(con)
-            rows = con.execute("SELECT name FROM identities WHERE name != 'owner'").fetchall()
+            rows = identity.people(con).execute("SELECT name FROM identities WHERE name != 'owner'").fetchall()
             if not rows:
                 rows = con.execute("SELECT name FROM agents WHERE name != 'owner'").fetchall()
             _SOLO.append(len({family(r["name"]) for r in rows}) <= 1)

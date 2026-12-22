@@ -83,7 +83,9 @@ no "agent add help: runs nothing" "$out" "SETUP"
 ok "owner help lists agent add help" "$($B help --owner)" "board agent add help"
 ok "agent add --yes does it" "$(C agent add agent3 --yes)" "^SETUP add-agent agent3 --yes$"
 ok "a habitual --as owner is ignored" "$(C agent add agent3 --as owner --yes)" "^SETUP add-agent agent3 --yes$"
-ok "agent new-id" "$(C agent new-id A1 --yes)" "^SETUP regen A1 --yes$"
+ok "agent new-id: only the plan" "$(C agent new-id A1)" "^SETUP regen A1$"
+ok "agent new-id owner" "$(C agent new-id owner --yes)" "^SETUP regen owner --yes$"
+no "an agent's new ID is the service's work, not root's" "$(BOARD_OWNER_ID=x C agent new-id A1 --yes 2>&1)" "SETUP regen"
 ok "service status" "$(C service status)" "^SETUP status$"
 ok "service restart" "$(C service restart --yes)" "^SETUP restart --yes$"
 ok "check-walls" "$(C check-walls)" "^SETUP verify$"
@@ -221,7 +223,7 @@ ok "git-setup without --yes only plans" "$(SS git-setup)" "PLAN: ask the reposit
 ok "status says first that git is not set up" "$(SS status | head -1)" "^Git is not set up: board git setup --owner$"
 ok "setup.sh parses" "$(sh -n $SRC/setup/setup.sh && echo parsed)" "^parsed$"
 missing=""
-for f in gitops.py askpass.sh boardd.py board_client.py setup.sh netguard.py; do
+for f in gitops.py askpass.sh boardd.py board_client.py setup.sh meltdown.py netguard.py execguard.py commands.py; do
   sed -n '/^stage_code()/,/^}/p' $SRC/setup/setup.sh | grep -q "$f" || missing="$missing $f"
 done
 ok "update/install copy every setup file" "${missing:-none}" "^none$"

@@ -75,10 +75,11 @@ It asks four questions:
 3. **Your git email.**
 4. **Push token:** paste the GitHub token. **Nothing appears while you paste. That's normal.** Press Enter.
 
-At the end it shows your **owner credential, once**.
+The last thing on the screen is your **owner credential**, in a box. It is shown **once**.
 
-> **Save the owner credential in your password manager right now.** It's your boss password. The board asks for it
-> whenever you take an owner-only action. It's never shown again. Never paste it into an agent's chat.
+> **Save the owner credential in your password manager right now.** It's your boss password: the only thing that can
+> run owner commands and unlock the board after a break-in. Lose it while the board is locked, and nobody can open that
+> board again. Never paste it into an agent's chat.
 
 Open the dashboard in your browser: **http://localhost:4747**. It shows the board live. You can leave it open.
 
@@ -349,6 +350,9 @@ Your board, plans, IDs and project are kept in Docker **volumes**, so stopping a
 | `board setting claim_unit task --owner` | Agents take single tasks instead of whole modules. |
 | `board agent list` | Your agents and their labels. |
 | `board check-walls` | Check the safety walls (`0 failed` is good). |
+| `board meltdown off --owner` | Switch off the tripwire, which locks the whole board after a break-in (on by default). |
+| `board meltdown status` | Is the board locked, and by whom? |
+| `board meltdown clear --owner` | Unlock the board after a meltdown. |
 | `board help --owner` | Every owner command, with one line each. |
 | `board help --agent` | Every agent command (what the agents type). |
 

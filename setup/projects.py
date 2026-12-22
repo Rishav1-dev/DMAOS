@@ -33,6 +33,7 @@ def read_env(path):
 
 def load(conf_path):
     c = read_env(conf_path)
+    c["IDENTITIES"] = os.path.join(os.path.dirname(os.path.abspath(conf_path)), "identities.db")
     c.setdefault("PROJECTS_CONF", "/etc/dmaos/projects")
     c.setdefault("ACTIVE_FILE", "/etc/dmaos/active")
     c.setdefault("PROJECTS_DATA", "/var/lib/board/projects")
@@ -45,6 +46,16 @@ def load(conf_path):
                  ("SERVICE_USER", "boardsvc"), ("PROJECT_GROUP", "dmaos")):
         c.setdefault(k, v)
     return c
+
+
+def identities(c):
+    """The path of the one list of who is who (board_identity.py), the same for every project; made here at first use."""
+    import pwd
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import board_identity
+    db = project(c, active(c))["BOARD_DB"] if os.path.isfile(c["ACTIVE_FILE"]) else c["BOARD_DB"]
+    board_identity.share(c["IDENTITIES"], db, pwd.getpwnam(c["SERVICE_USER"] or "root").pw_gid)
+    return c["IDENTITIES"]
 
 
 def valid(name):
@@ -210,7 +221,7 @@ def board_admin(c, p, args):
     import subprocess
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "HOME": "/root",
            "BOARD_DB": p["BOARD_DB"], "BOARD_ROOT": p["PROJECT"], "BOARD_OUT": p["BOARD_OUT"],
-           "PYTHONDONTWRITEBYTECODE": "1"}
+           "BOARD_IDENTITIES": identities(c), "PYTHONDONTWRITEBYTECODE": "1"}
     r = subprocess.run([sys.executable, os.path.join(c["CODE"], "board.py")] + args, env=env, capture_output=True,
                        text=True)
     svc = c.get("SERVICE_USER", "boardsvc")
@@ -259,7 +270,7 @@ def cmd_add(c, a):
     print("New project %s:" % name)
     say(yes, "clone %s into the board's copy %s (as gitsvc, with this project's own token)" % (url or "<URL>", np["GIT_DIR"]))
     say(yes, "clone the board's copy into %s (origin = the repository); read-only until you switch to it" % np["PROJECT"])
-    say(yes, "a fresh board %s (planning phase) that knows the agents' identities" % np["BOARD_DB"])
+    say(yes, "a fresh board %s (planning phase); the agents and the owner are the same in every project" % np["BOARD_DB"])
     if not yes:
         print("Add --owner to do it (it asks for the token, hidden).")
         return 0
@@ -310,29 +321,23 @@ def add_steps(c, name, np, cur, url, token, gname, gmail, gitops):
     gc = dict(c, **{k: np[k] for k in KEYS})
     gitops.run(gc, "GIT_USER", gitops.GIT + ["clone", "-q", url, np["GIT_DIR"]], cwd="/", env=gitops.auth_env(gc))
     # the shared folder: a local clone of the board's copy, origin pointing at the repository
-    subprocess.run(["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "clone", "-q",
-                    np["GIT_DIR"], np["PROJECT"]], check=True, capture_output=True)
+    # git refuses to read another user's repository unless a config FILE allows it (its helper drops -c): only this one
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".gitconfig") as f:
+        f.write("[safe]\n\tdirectory = %s\n\tdirectory = %s/.git\n" % (np["GIT_DIR"], np["GIT_DIR"]))
+        f.flush()
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "-q", np["GIT_DIR"], np["PROJECT"]], check=True,
+                       capture_output=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=f.name))
     subprocess.run(["git", "-C", np["PROJECT"], "remote", "set-url", "origin", url], check=True)
     pg = c.get("PROJECT_GROUP", "dmaos")
     subprocess.run(["chgrp", "-R", pg, np["PROJECT"]], check=True)
     subprocess.run(["chmod", "-R", "g+rX,o-rwx", np["PROJECT"]], check=True)  # sandbox (checks) must not read it
     subprocess.run(["find", np["PROJECT"], "-type", "d", "-exec", "chmod", "g+s", "{}", "+"], check=True)
     set_group_write(np["PROJECT"], False)  # frozen until switched to
-    # its board: fresh tables, then the agents' identities (and the owner credential) copied from the active one
+    # its board: fresh tables. Who is who stands in the one list of all projects
     os.makedirs(os.path.dirname(np["BOARD_DB"]), 0o700, exist_ok=True)
     os.makedirs(np["BOARD_OUT"], 0o755, exist_ok=True)
     board_admin(c, np, ["admin", "list"])
-    import sqlite3
-    con = sqlite3.connect(np["BOARD_DB"])
-    con.execute("ATTACH DATABASE ? AS cur", (cur["BOARD_DB"],))
-    for table in ("identities", "issued"):
-        con.execute("INSERT OR REPLACE INTO main.%s SELECT * FROM cur.%s" % (table, table))
-    con.commit()
-    con.execute("DETACH DATABASE cur")
-    con.close()
-    svc = c.get("SERVICE_USER", "boardsvc")
-    subprocess.run(["chown", "-R", "%s:%s" % (svc, svc) if svc != "root" else "root",
-                    os.path.dirname(np["BOARD_DB"])], check=True)
     register(c, name, np)
 
 

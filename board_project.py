@@ -1053,7 +1053,7 @@ def _agents(con):
     if names:
         return len(names)
     try:  # the agents set up for this board (if only the planner has joined yet, "2" is a guess)
-        n = con.execute("SELECT COUNT(*) FROM identities WHERE name != 'owner'").fetchone()[0]
+        n = v3.identity.people(con).execute("SELECT COUNT(*) FROM identities WHERE name != 'owner'").fetchone()[0]
     except Exception:
         n = 0
     return n or 2

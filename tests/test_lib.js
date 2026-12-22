@@ -121,4 +121,13 @@ t('notices: body is plain text', () => {
 t('notices: no project, title is DMAOS', () => {
   assert.strictEqual(L.notices([ev(3, 'done')], 2, undefined).items[0].title, 'DMAOS');
 });
+t('lockScreen: empty while the board is not locked', () => {
+  assert.strictEqual(L.lockScreen(null), '');
+  assert.strictEqual(L.lockScreen({ locked: false, reason: 'x' }), '');
+});
+t('lockScreen: facts and the unlock command, escaped', () => {
+  const h = L.lockScreen({ locked: true, ts: '2026-12-22 22:00:00', reason: 'a <b>program', role: 'agent1', uid: 2001, pid: 7, ppid: 6, agent: 'agent1', socket: 'the processes', cmd: '', unlock: 'board meltdown clear --owner' });
+  for (const x of ['Board locked', 'a &lt;b&gt;program', 'agent1 (uid 2001)', '7, started by 6', 'board meltdown clear --owner']) assert.ok(h.includes(x), x);
+  assert.ok(!h.includes('<b>') && !h.includes('Command'));
+});
 console.log('\n' + n + ' checks passed');

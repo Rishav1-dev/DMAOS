@@ -73,6 +73,9 @@ def run_admin(argv, c):
     """board admin ... locally as root (identities live in the root-only store)."""
     env = dict(os.environ, BOARD_DB=c["BOARD_DB"], BOARD_ROOT=c["PROJECT"], BOARD_OUT=c["BOARD_OUT"],
                BOARD_ID_DIR=c["ID_DIR"], PYTHONDONTWRITEBYTECODE="1")
+    ids = os.path.join(os.path.dirname(CONF), "identities.db")
+    if os.path.isfile(ids):  # the service makes it at its first start
+        env["BOARD_IDENTITIES"] = ids
     for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER", "BOARD_OWNER_ID"):
         env.pop(k, None)
     sys.stdout.flush()
@@ -143,6 +146,8 @@ def owner_command(argv, c):
     if cmd == "agent" and act == "add" and arg:
         return call(setup + ["add-agent"] + arg + flag)
     if cmd == "agent" and act == "new-id" and arg:
+        if yes and arg[0].lower() != "owner":
+            return ask(["admin", "regen", arg[0]], c, True)  # the service wants the owner credential for it
         return call(setup + ["regen"] + arg + flag)
     if cmd == "agent" and act in ("list", "failures") and not arg:
         return run_admin(["admin", act], c)
@@ -182,9 +187,17 @@ def main():
     if rc is not None:
         return rc
     if root and argv[:1] == ["admin"]:
+        name = [x for x in argv[2:] if not x.startswith("-")][:1]
+        if argv[1:2] == ["regen"] and name and name[0].lower() != "owner":
+            return ask(["admin", "regen", name[0]], c, True)
         return run_admin(argv, c)
+    return ask(argv, c, root and wants_owner(argv))
+
+
+def ask(argv, c, as_owner):
+    """One command to the board's service, with the owner credential when the owner gives it."""
     req = {"argv": argv, "env": {k: os.environ[k] for k in ("BOARD_VERBOSE",) if k in os.environ}}
-    if root and wants_owner(argv):
+    if as_owner:
         req["id"] = os.environ.get("BOARD_OWNER_ID") or getpass.getpass("Owner credential (input hidden): ")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:

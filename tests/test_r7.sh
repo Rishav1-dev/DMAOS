@@ -218,6 +218,7 @@ ID_DIR=$S/ids
 RUN_DIR=$S/run
 RUNNER_DIR=$S/runner
 LOG=$S/boardd.log
+MELTDOWN=off
 SERVICE_USER=root
 SANDBOX_USER=nobody
 GIT_USER=
