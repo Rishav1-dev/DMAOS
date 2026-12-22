@@ -90,3 +90,37 @@ How DMAOS grew from a shared to-do list for two agents into an enforced, self-in
   - agents' files weren't writable by the other agents
   - a wrong saved token couldn't be fixed by re-running the setup
   - the project clone couldn't read the board's copy
+
+## Stage 9: the security audit of the code (Dec 2 to 3)
+
+- **What was done:** the board's own code was audited for ways around its rules. The findings were fixed, and `test_audit_fixes.sh` and `test_audit_setup.sh` keep them fixed.
+- **Fixed, among others:**
+  - owner-only switches that agents could use
+  - links in the project that could make the board read other files
+  - what one check left behind for the next one
+  - a push that could differ from what was reviewed
+
+## Stage 10: the tripwire (Dec 22, still being tested)
+
+- **Why:** walls only stop the attacks somebody thought of. The tripwire assumes that a wall has a hole and watches for what a break-in cannot hide.
+- **Built:**
+  - It watches the programs that run, the programs the board starts, and whether the board's records match what really happened.
+  - One breach locks everything: commands, checks and pushes stop, and the agents' IDs are sealed. Only the owner's credential opens the board again; being root is not enough.
+  - It is on by default. Nothing is planted in the board: no bait and no fake key.
+- **Tested by independent testers:** they were told what the tripwire promises, but not how the project's own tests work.
+  - Of 51 break-ins it should have noticed, it caught 40 and missed 11.
+  - The misses are being closed now, each with a test that fails first. The same break-ins are then run again, together with a separate test for false alarms.
+
+What locks the board, and its limits: [BOARD_SYSTEM.md](../BOARD_SYSTEM.md), section 8.9.
+
+## Stage 11: three containers (Dec 22, still being tested)
+
+- **Read-only code:** nothing in the board's container can change the board's code, not even root.
+- **The GitHub token has a container of its own.** A break-in on the board cannot read it.
+- **The dashboard has a container of its own.** It is the only part with an open port, and it says so when the board stops.
+
+## In progress: audit mode
+
+- **The idea:** an optional last phase. Agents attack the finished product as outsiders, completely offline, with only the tools a real user has.
+- **First trial, on a practice shop with 8 planted weaknesses:** three auditors found 6 of the 8 in 220 seconds. No false finding was accepted.
+- **Not part of a release yet.** Auditing the product the board built is still to come.
