@@ -57,25 +57,28 @@ DMAOS is that shared authority. It does five jobs:
 | Agent connection | `setup/dmaos_connect.py` | root, briefly | Picks a session's agent, records it, becomes that agent's user |
 | MCP server | `setup/mcp_server.py` | the agent's user | Five tools for the agent: `board`, `shell`, `read_file`, `write_file`, `edit_file` |
 | Projects | `setup/projects.py` | root | Registry of projects; add, switch, list |
-| Dashboard | `board_web.py`, `dashboard/` | `boardsvc` | Read-only web page on `127.0.0.1:4747` |
+| Dashboard | `board_web.py` writes its data, `board_view.py` and `dashboard/` serve it | `boardsvc` | Read-only web page on `127.0.0.1:4747`, in a container of its own |
+| Push service | `setup/pushd.py` | `gitsvc` | Holds the GitHub token in a container of its own; fetches main and pushes one commit at a time |
 | Setup | `setup/setup.sh`, `docker/` | root | Users, permissions, install, service start, compose entry point |
 
 **Linux users:**
 - `agent1` … `agent9`: the agents
 - `boardsvc`: the board
 - `sandbox`: runs checks
-- `gitsvc`: the only reader of the push token
+- `gitsvc`: the board's git copy; in the push container, the only reader of the push token
 - `gitsync`: moves the shared folder's git pointer
 - `owner`: for editing files in VS Code
-- root: setup, and owner commands through `docker exec`
+- root: the service, the setup, and owner commands through `docker exec`
 
 **Data:**
 - `/var/lib/board`: the SQLite database (WAL mode), readable only by `boardsvc`
-- `/etc/dmaos`: config, hidden IDs, git settings, project registry
+- `/var/lib/dmaos-state`: hidden IDs, who is who, git settings without the token, project registry (root)
+- `/etc/dmaos`: config, the tripwire's switch and the public half of the owner's key; only the setup container can write it
 - `/var/lib/dmaos`: the board's own git copy, test copies, held bytes
 - `/workspace`: projects
+- `/var/lib/dmaos-push`: the token, only in the push container and the setup container
 
-With compose, all four are named Docker volumes.
+Each is a named Docker volume. In a container made by hand (`setup.sh install`, no compose) there is one container: the IDs, the settings and the token are then all under `/etc/dmaos`, and the code can be changed by root.
 
 ## 4. Tasks: lifecycle, order and ownership
 
@@ -145,13 +148,13 @@ Agents never run `git commit` or `git push`, and hold no git credential. The boa
 
 | Step | What happens |
 |---|---|
-| 1. Setup, once (owner) | `board git setup --owner` asks for the repository URL, the owner's git name and email, and a fine-grained token (Contents: read and write, this repository only). The token is written to `/etc/dmaos/git/token`, owned by `gitsvc` with mode 0600; no other user can read it. Git reads it only through `askpass.sh`, which prints `x-access-token` as the username and the token file as the password, so the token never appears in a URL, an argument list or a log. The board then clones its **own copy** of the repository (`/var/lib/dmaos/git/repo`, `gitsvc` 0700). Agents can't see it. |
+| 1. Setup, once (owner, on the PC) | `docker compose run --rm setup` asks for the repository URL, the owner's git name and email, and a fine-grained token (Contents: read and write, this repository only). The token goes into the push container's volume, which the board's container does not have. Git reads it there only through `askpass.sh`, which prints `x-access-token` as the username and the token file as the password, so the token never appears in a URL, an argument list or a log. The board then clones its **own copy** of the repository (`/var/lib/dmaos/git/repo`, `gitsvc` 0700). Agents can't see it. |
 | 2. Submit | The author submits a module. The board records the real changes per file and compares them with the module's declared files; changes outside them are flagged. |
 | 3. Test copy | The root service builds a fresh copy: `git archive` of main from the board's copy, plus the module's files. Module files are read with a safe walk: one file descriptor per path step, `O_NOFOLLOW` at every step, so a symlink or a swapped folder can't redirect the read. The owner-approved checks run there as `sandbox`, with a clean environment and a timeout. |
 | 4. Review | Another agent family gets the check results and the stored diff, and passes or fails. |
 | 5. Pass = freeze | The pass is refused if any module file changed since submit, so the reviewed bytes are what ships. The board copies those exact bytes to a root-only **held** folder with a SHA-256 manifest. |
 | 6. Gate | If a held file matches a sensitive path (scripts, CI workflows, hooks, build and package config), the push waits as **gated** until `board push approve KEY --owner`. |
-| 7. Commit and push, as `gitsvc` | The held bytes are checked against the manifest and written into the board's copy. The commit is made under the owner's name and email, with no co-author line, and pushed to main through `askpass.sh`. If the push is rejected because main moved, the board fetches, re-applies on top and tries **once** more. If it still fails, or GitHub is unreachable, the push is **held** for `board push retry KEY --owner`; nothing is lost. A module whose files already equal main is recorded as **empty**. |
+| 7. Commit and push, as `gitsvc` | The held bytes are checked against the manifest and written into the board's copy. The commit is made under the owner's name and email, with no co-author line. The push container gets it as a bundle over a local socket that only root in the board's container can open, checks that it is exactly one commit on top of GitHub's main, and pushes it to main of the one saved repository. It has no other push: no other branch, no rewritten history, no other address. If the push is rejected because main moved, the board fetches, re-applies on top and tries **once** more. If it still fails, or GitHub is unreachable, the push is **held** for `board push retry KEY --owner`; nothing is lost. A module whose files already equal main is recorded as **empty**. |
 | 8. Sync the shared folder, as `gitsync` | The agents' project folder is moved to the new main with an incremental `git bundle`: only commits it lacks, with a full bundle as fallback. It refuses an unrelated history, and it refuses when the folder's origin isn't the configured repository, so a stray clone can never receive the push. `gitsync` has only the agents' group rights, so a hook an agent planted gains nothing. |
 | 9. Record | Every state is an event the owner sees: pushed (with hash), gated, held, empty. Files changed outside any task are never pushed; they're listed on `board status --owner` until someone makes a task for them. |
 
@@ -162,7 +165,7 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
 ### 8.1 Who is calling
 - Every `board` command goes through `/usr/local/bin/board`, which sends it over a Unix socket (`/run/dmaos/board.sock`, `root:boardusers` 0660) to the root service `boardd`.
 - `boardd` asks the kernel for the caller's uid (`SO_PEERCRED`). The client sends no identity of its own, so it can't lie.
-- For an agent user, `boardd` reads that user's 20-character ID from `/etc/dmaos/ids/agentN.id` (root, 0700 folder). It then runs `board.py` as `boardsvc`, passing the OS user and the ID in its environment, which only `boardsvc` and root can read.
+- For an agent user, `boardd` reads that user's 20-character ID from `/var/lib/dmaos-state/ids/agentN.id` (root, 0700 folder). It then runs `board.py` as `boardsvc`, passing the OS user and the ID in its environment, which only `boardsvc` and root can read.
 - `board.py` checks the ID's hash against its table **and** that the ID belongs to that OS user. A mismatch is refused, recorded, and repeated failures raise a SECURITY event for the owner.
 - `--as` can only name the caller's own sub-agents (`A1.1` under `A1`); anything else is refused and recorded.
 - **The owner:** root in the container (the Exec tab or `docker exec`). Owner-only actions also need the owner credential, typed hidden and checked against its stored hash; it's never stored readable. Root without the credential gets only read-only commands.
@@ -188,6 +191,7 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
 | `boardsvc` | change its own code (owned by root); read the token |
 | `gitsvc` | write the project folder |
 | everyone but root | run `dmaos-connect` (`/usr/local/sbin`, root 0700) |
+| **root too** | change the code, the client, Python or git (read-only image); read the token (not in this container); change the tripwire's switch or the owner's key (read-only volume); reach the internet (no network) |
 
 ### 8.4 Agent sessions
 - `dmaos-connect` runs only as root; `docker exec` from the PC is the only way in.
@@ -197,12 +201,18 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
 - Files the agent creates are group-writable (umask 002) inside setgid project folders, so other agents of the project can edit them. Folders outside the project stay closed.
 
 ### 8.5 The container and the PC
-- **The container:**
-  - all capabilities dropped except CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID and KILL; `no-new-privileges`
-  - 512 processes and 8 GB of memory at most
-  - no Docker socket
-  - the dashboard bound to `127.0.0.1` only
-  - no passwords and no sudo; every service user has a locked password
+- **Three containers from one image.** Each holds only what it needs, so a break-in into one does not give the others away:
+
+| Container | Has | Does not have |
+|---|---|---|
+| `dmaos` | the board, the agents, the projects | a network, a port, the token, a way to change its own code |
+| `dmaos-push` | the GitHub token, a way to the internet | agents, projects, the board's data, root, any capability, a port |
+| `dmaos-dashboard` | the one open port (`127.0.0.1` only), a read-only copy of what the page shows | the token, the board's database, the projects, a way to start or connect to anything, root, any capability |
+
+- **Read-only.** All three run on a read-only file system. What root changes while the container runs (it can write only to the data volumes and to memory) is not code, and a restart starts exactly the image's code again.
+- **The setup container** runs only while the owner types a setup command on the PC. It is the only one that can write the token, the switch and the owner's key.
+- **All of them:** `no-new-privileges`, no Docker socket, no passwords, no sudo. The board's container keeps six capabilities (CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL) and has at most 512 processes and 8 GB of memory.
+- **If your projects need the internet** while agents work: `DMAOS_BOARD_NETWORK=bridge docker compose up -d`. Then what agents can read can also leave the container.
 - **The PC:** the `agent/` folder's settings deny Claude Code's own Bash, Read, Edit, Write, NotebookEdit, Glob and Grep tools, so an agent acts only through DMAOS inside the container. Claude Code enforces this, not DMAOS. The same folder has settings for Codex, Gemini CLI and Hermes Agent that do the same for those tools (`agent/README.md`); they have not been tested with the real tools yet.
 
 ### 8.6 Families and sub-agents
@@ -216,7 +226,8 @@ Branch protection on GitHub should block force pushes and branch deletion, but m
   - unreviewed code reaching main
   - leaking the push token through agents, arguments or logs
   - symlink and folder-swap tricks on reviewed files
-- **Not protected against:** someone with root in the container or control of the host; secrets pasted into ordinary source files (run a secret scanner in your project); an AI tool that ignores its own permission settings.
+- **Partly protected against:** someone who is root in the board's container. They cannot get the token, change the code or switch off the tripwire's key, but they can still destroy the board's data, and until the board locks they can ask the push container for one more commit on top of main. Such a commit is in `docker logs dmaos-push` and can be reverted; history cannot be rewritten.
+- **Not protected against:** someone with control of the host; secrets pasted into ordinary source files (run a secret scanner in your project); an AI tool that ignores its own permission settings.
 
 ### 8.8 The command dictionary
 
@@ -224,7 +235,7 @@ The board never runs what an agent sends. `setup/commands.py` lists every comman
 
 ### 8.9 Meltdown: the tripwire (on by default)
 
-The walls keep agents out. The tripwire is for the hole nobody knows about: it watches for what a break-in cannot hide, and one breach locks the whole board. Nothing is planted in the board: no bait, no fake key. It is on from the install, which also teaches it who the owner is (a key made from the owner credential; the credential itself is not stored). A board from before the tripwire learns its owner at the first owner command. `board meltdown off --owner` switches it off.
+The walls keep agents out. The tripwire is for the hole nobody knows about: it watches for what a break-in cannot hide, and one breach locks the whole board. Nothing is planted in the board: no bait, no fake key. It is on from the install, which also teaches it who the owner is (a key made from the owner credential; the credential itself is not stored). A board from before the tripwire learns its owner at the first owner command. `docker compose run --rm setup meltdown off` switches it off. In a container made by hand the same commands are `board meltdown clear|on|off --owner`.
 
 **Locks the board**
 
@@ -232,32 +243,41 @@ The walls keep agents out. The tripwire is for the hole nobody knows about: it w
 |---|---|
 | Processes | An agent's program turns into another user (root, a board user, another agent), or starts a program as one |
 | | A program that carries an agent's kernel mark runs as root or as a board user |
-| | An agent's or board user's program holds root's rights, or keeps a second user for more than 5 seconds |
-| Program starts | A board or git user starts anything but git, ctags or git's own helpers. It is refused before it runs |
-| | The dashboard starts any other program |
+| | One thread of a program runs as another user than the program itself |
+| | An agent's or board user's program holds root's rights, also when it holds them back unused, or keeps a second user for more than 5 seconds |
+| Program starts | A board or git user starts anything but git, ctags or git's own helpers, also a program that exists only in memory. It is refused before it runs |
+| | The board's dashboard part (`board serve`) starts any program at all. It is refused before it runs |
 | Sockets | A board user (service, git, sandbox) calls the board; an agent reaches the inner check or git socket |
-| Ledger | Something is written in the name of an agent or the owner who gave no command at that moment. A pass, submit, approval, finished task, approved plan or spec needs exactly the command that makes it |
-| | A check counts as passed, but no check ran, or it failed |
+| Ledger | Something is written in the name of an agent or the owner who gave no command at that moment. A pass, submit, approval, finished task, approved plan or spec needs exactly the command that makes it. A wrong date does not help: the command must also have run when the entry appeared |
+| | A check counts as passed, but no check ran for that command, or it failed |
+| | An old entry, or the result of an earlier check, is changed or deleted |
+| | An approved check, an approved plan or a rule (`board setting`, phase, spec) appears, changes or goes away without a command of the owner |
 | | A task counts as passed or done without a review, by its own author's review, or without its checks passing |
-| | An ID is changed or an agent removed without the owner's command, or the list no longer fits the root-only ID store |
-| Before main | Work on its way to main has no valid review or checks (looked up again at the last step) |
+| | An ID or an ID file is changed or an agent removed without the owner's command, or the list no longer fits the root-only ID store |
+| Before main | Work on its way to main has no valid review or checks, or a file on its way belongs to no reviewed task. Looked up again at the last step, also when the owner approves or retries a push; nothing goes on before the watcher has seen the same entries |
 | Owner | A credential that the board accepts but the owner never made |
 | The tripwire | Its watcher is stopped, frozen or blind for some seconds; it is switched off, or its lock or key changed, by hand |
 
-**Refused and logged, does not lock** (the wall held): unknown commands, owner-only commands and switches, `--as` somebody else, a wrong ID or credential, an OS user that is not enrolled.
+**Refused and logged, does not lock** (the wall held): unknown commands, owner-only commands and switches, `--as` somebody else, a wrong ID or credential, an OS user that is not enrolled, a copy for main that was made after its review.
 
 **Not logged by the board:** what an agent types in its own shell, and files the kernel does not let it read. Neither reaches the board.
 
-- **While locked:** every command, check, commit and push is refused, what is running is killed, and so is the intruder's program. The agents' IDs and the GitHub token are sealed with a key that only the owner's credential can make.
-- **Unlock:** `board meltdown clear --owner` with the owner credential. Being root is not enough: deleting the lock file or restarting the service leaves the IDs and the token sealed.
-- **Evidence:** time, reason, program, user, process, its parents and the agent behind it, in `meltdown.log` next to `board.env` (root only) and in `docker logs`, which nothing in the container can take back.
-- **Who sees what:** the agent behind it gets a short speech (`monologue.txt` next to `board.env` replaces it), other agents are told to stop, the owner gets the facts, also on the dashboard.
-- **One list for all projects:** who is who stands in `identities.db` next to `board.env`, not in a project's board. A new ID counts in every project at once. Only root can write the list, the board's own service only reads it, agents cannot see it. An older install moves over at the next start of the service.
-- **Only the owner changes an ID:** `board agent new-id A1 --owner` asks for the owner credential; being root is not enough. It does not lock the board, and the agent goes on without noticing. If somebody changes the list or an ID file by hand, the board locks at the first change, so the evidence stays one line and not hundreds. While the board is locked no ID can be made. Root can still add a new agent (`board agent add`).
-- **A new owner credential:** `board meltdown off --owner`, `board agent new-id owner --owner`, `board meltdown on --owner`. The tripwire knows the owner by the old one, so root alone cannot replace it.
-- **Lost the owner credential?** While the board is not locked, as root: `board service stop --owner`, set `MELTDOWN=off` in `board.env`, delete `owner.pub` next to it, start the service, `board admin regen owner`, then `board meltdown on --owner`. A locked board has no way in without the credential: keep it in a password manager.
-- **Cost:** about 3% of one processor core. A board command takes as long as without it.
-- **Limits:** it is an alarm with a brake, not a wall. A process that is root for only a few milliseconds can go unseen, unless it also touches the ledger, a socket or main. A bug that only shows an agent something it should not read trips nothing. Whoever is really root in the container can still destroy the board or build a new one, but cannot continue the owner's.
+- **While locked:** every command, check, commit and push is refused, what is running is killed, and so is the intruder's program. The agents' IDs are sealed with a key that only the owner's credential can make, and the push container is told to stop: it pushes nothing until the owner unlocks (in a container made by hand the token is sealed too).
+- **Unlock, on the PC:** `docker compose run --rm setup unlock` with the owner credential. It is typed into the setup container, not into the one where somebody just broke in. Being root is not enough: deleting the lock file or restarting the service leaves the IDs sealed and the pushes stopped.
+- **Evidence:** time, reason, program, user, process, its parents and the agent behind it, in `/var/lib/dmaos-state/meltdown.log` (root only) and in `docker logs`, which nothing in the container can take back.
+- **Who sees what:** the agent behind it gets a short speech (`monologue.txt` next to that log replaces it), other agents are told to stop, the owner gets the facts, also on the dashboard.
+- **One list for all projects:** who is who stands in `/var/lib/dmaos-state/identities.db`, not in a project's board. A new ID counts in every project at once. Only root can write the list, the board's own service only reads it, agents cannot see it. An older install moves over at the next start of the service.
+- **Only the owner changes an ID:** `board agent new-id A1 --owner` asks for the owner credential; being root is not enough. It does not lock the board. The agent goes on; a command it gives at that very moment may be refused once ("unknown ID") and works when it is given again. If somebody changes the list or an ID file by hand, the board locks at the first change, so the evidence stays one line and not hundreds. While the board is locked no ID can be made. Root can still add a new agent (`board agent add`).
+- **A new owner credential:** `docker compose run --rm setup owner-id`, on the PC. From inside the board's container nobody can replace it, not even root.
+- **Lost the owner credential?** While the board is not locked, the same command makes a new one. A locked board has no way in without the credential: keep it in a password manager.
+- **A restart of the service** lets running commands finish (up to 10 seconds) and sends away who only waits for news; `board wait` finds the new service by itself. The service takes no command before the watcher has had its first look.
+- **Cost:** about 4% of one processor core. A board command takes as long as without it.
+- **Limits:** it is an alarm with a brake, not a wall.
+  - A program that is root for only a few milliseconds (one thread: a fifth of a second) can go unseen, unless it also touches the ledger, a socket or main.
+  - A bug that only shows an agent something it should not read trips nothing, and neither does an extra group.
+  - Whoever takes over the board's own process while an agent's command runs can still write in that agent's name what this command may write. The review by a second agent and the checks before main stay.
+  - What an example or a check of the form `COMMAND => RESULT` printed is compared by the board, not by the root service: a board process that was taken over could call a wrong result right.
+  - Whoever is really root in the board's container can still destroy its data, but cannot continue as the owner, get the token or change the code.
 
 ## 9. Agents: the MCP connection
 
@@ -278,13 +298,13 @@ The walls keep agents out. The tripwire is for the hole nobody knows about: it w
 
 ## 10. Several projects
 
-- **Registry:** `board project add NAME` registers a project with its own folder, database, git copy and token. `board project switch NAME` makes it active, and `board project list` shows them all.
+- **Registry:** `docker compose run --rm setup project NAME`, on the PC, registers a project with its own folder, database, git copy and token. `board project switch NAME` makes it active, and `board project list` shows them all.
 - **Paused projects are frozen:** the clock stops, the folder is read-only, and on switching back every timer moves forward by the paused time.
 - **During a switch:** board commands are held. Agents learn about the switch on their next command, without an extra turn.
 
 ## 11. Dashboard and notifications
 
-- **Dashboard:** a read-only page served by `boardsvc`. It shows:
+- **Dashboard:** a read-only page in a container of its own. The board writes the page's data into a volume (at once after a change, else every 5 seconds); the dashboard only reads it. When the board stops, the page stays up and says since when there is no news. It shows:
   - agents
   - the board's columns
   - dependencies
@@ -299,13 +319,15 @@ The walls keep agents out. The tripwire is for the hole nobody knows about: it w
   - a task reopened after inactivity
   - a project switch
   - a new agent
+  - the board stopped
 
 ## 12. Install and operations
 
-- **Install:** `docker compose up -d --build`, then `docker compose exec -it dmaos dmaos-setup` once. See the README.
-- **Every container start:** the container installs the code from the image and starts the service. Users and code live in the image; everything else lives in the volumes.
-- **Updates:** `git pull` and a rebuild. The data is kept.
-- **Backups:** the four volumes. The README has the command.
+- **Install:** `docker compose up -d --build`, then `docker compose run --rm setup` once. See the README.
+- **Every container start:** the board starts its service. Users and code are in the image and cannot change while it runs; everything else lives in the volumes.
+- **Setup commands, on the PC in the DMAOS folder:** `docker compose run --rm setup` followed by `token`, `project NAME`, `unlock`, `meltdown on|off|status` or `owner-id`.
+- **Updates:** `git pull` and a rebuild. The data is kept. An install from before the three containers also needs `docker compose run --rm setup` once: it moves the token and the switch out of the board.
+- **Backups:** the volumes. The README has the command. `dmaos-push` holds the token.
 
 ## 13. Cost and speed
 
@@ -342,7 +364,8 @@ Estimates decide three things: how hard a task looks at claim (and whether a spl
 
 ## 14. Known limits
 
-- **Root:** root in the container or on the host can bypass everything.
+- **Root:** root on the host can bypass everything. Root in the board's container can destroy the board's data and use an agent's identity until the board locks (8.7).
+- **VS Code attached to the container** has not been tested since the container is read-only and has no network.
 - **The board can't force an agent to act.** It can only refuse moves and offer the next step.
 - **The PC wall is the AI tool's.** The settings in `agent/` are enforced by Claude Code, Codex, Gemini CLI or Hermes Agent, not by DMAOS. An agent whose tool gives it a terminal on the PC could use Docker to get around the board. After an update of the tool, check which tools the agent has.
 - **Takeover is a heuristic:** a long task that changes no file and runs no command for 10 minutes is reopened.

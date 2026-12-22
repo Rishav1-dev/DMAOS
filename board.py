@@ -415,6 +415,13 @@ def live_locks(con):
 
 # ------------------------------------------------------- events and pings
 
+def last_n(con):
+    """The highest task number so far. A removed task keeps its number: a new one must not find the old one's checks."""
+    return max(con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0],
+               con.execute("SELECT COALESCE(MAX(CAST(substr(task,2) AS INTEGER)),0) FROM events WHERE kind='remove' AND "
+                           "task GLOB 'T[0-9]*' AND substr(task,2) NOT GLOB '*[^0-9]*'").fetchone()[0])
+
+
 def add_event(con, actor, kind, task="", **detail):
     con.execute("INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)",
                 (time.time(), actor, kind, task, json.dumps(detail)))
@@ -460,6 +467,8 @@ def _event_core(ev, tasks):
         return "%s changed what %s needs" % (a, tid)
     if k == "msg":
         return "%s says: %s" % (a, d.get("text", ""))
+    if k == "check":
+        return "%s changed the checks of %s after its review%s" % (a, tid, title)
     return "%s %s %s" % (a, k, tid)
 
 
@@ -648,7 +657,7 @@ def cmd_add(con, a, me):
         for d in needs:
             if d not in tasks:
                 raise Refuse("%s does not exist, so nothing can depend on it" % d)
-        n = con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0] + 1
+        n = last_n(con) + 1
         tid = "T%d" % n
         status = "todo" if (me == "owner" or a.approved) else "proposed"
         con.execute("INSERT INTO tasks(id,n,title,note,needs,files,status,created_by,created_at)"

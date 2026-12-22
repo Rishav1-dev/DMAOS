@@ -142,10 +142,11 @@
       if (brand) brand.innerHTML = '<span class="logo">&#9670;</span> DMAOS: ' + esc(s.project);
     }
     var inc = s.tasks.filter(function (t) { return t.state === 'INCOMPLETE'; });
-    set('banner', inc.length ? '<div class="banner"><b>' + inc.length + ' task' + (inc.length > 1 ? 's' : '') +
+    var gone = L.stopped(s);
+    set('banner', (gone ? '<div class="banner"><b>' + esc(gone) + '</b></div>' : '') + (inc.length ? '<div class="banner"><b>' + inc.length + ' task' + (inc.length > 1 ? 's' : '') +
       ' reopened</b> because the agent went quiet for ' + s.inactive_minutes + ' minutes: ' +
       inc.map(function (t) { return esc(t.id) + ' (left by ' + esc(t.prev_owner || '?') + ')'; }).join(', ') +
-      '. Another agent can take over.</div>' : '');
+      '. Another agent can take over.</div>' : ''));
     set('agents', renderAgents(s));
     set('summary', Object.keys(s.counts).map(function (k) {
       return '<span class="pill ' + (k === 'INCOMPLETE' ? 'warn' : '') + '">' + s.counts[k] + ' ' + esc(k.toLowerCase()) + '</span>';
@@ -161,11 +162,11 @@
     var age = L.ago(Date.now() / 1000 - fetchedAt);
     $('stamp').textContent = L.FILE_MODE
       ? 'from disk - data written ' + L.ago(Date.now() / 1000 - s.now) + ' (updates when a board command runs)'
-      : 'live - updated ' + age;
+      : (gone ? 'the board does not answer' : 'live - updated ' + age);
   }
 
   /* Owner notifications: Windows popups from this tab (it must stay open; minimized is fine). */
-  var lastId = null, lastProject, canNotify = !L.FILE_MODE && typeof Notification !== 'undefined';
+  var lastId = null, wasGone = null, lastProject, canNotify = !L.FILE_MODE && typeof Notification !== 'undefined';
   function notifyOn() {
     try { return canNotify && localStorage.dmaosNotify === '1' && Notification.permission === 'granted'; } catch (e) { return false; }
   }
@@ -178,6 +179,9 @@
   }
   function notify(s) {
     if (s.project !== lastProject) { lastProject = s.project; lastId = null; }  // a switch: the other board's ids are not new
+    var gone = L.stopped(s);
+    if (gone && wasGone === '' && notifyOn()) new Notification('DMAOS: the board has stopped', { body: gone, tag: 'dmaos-stopped' });
+    wasGone = gone;
     var r = L.notices(s.events, lastId, s.project);  // every tick, so turning it on never floods old events
     lastId = r.lastId;
     if (!notifyOn() || !(document.hidden || !document.hasFocus())) return;  // looking at the page: the feed shows it
@@ -220,7 +224,7 @@
       try { notify(s); } catch (e) { /* a browser that refuses popups must not stop the page */ }
       fetchedAt = Date.now() / 1000;
       skew = L.FILE_MODE ? 0 : s.now - Date.now() / 1000;
-      $('dot').className = 'dot ok';
+      $('dot').className = L.stopped(s) ? 'dot bad' : 'dot ok';
       render();
     }).catch(function () {
       $('dot').className = 'dot bad';

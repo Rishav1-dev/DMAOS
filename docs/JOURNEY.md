@@ -100,10 +100,11 @@ was cheaper or faster.
 - strict dependencies;
 - check disputes.
 
-**Being tested now (Dec 22):**
-- the tripwire: independent testers got 11 of 51 break-ins past it, and those gaps are being closed;
-- three containers: read-only board code, with the GitHub token and the dashboard each in a container of its own;
-- audit mode, a trial version that is not released yet.
+**New on Dec 22:**
+- the tripwire: independent testers got 11 of 51 break-ins past the first version. Those gaps are closed, and the same scripts now find none;
+- three containers: read-only board code, with the GitHub token and the dashboard each in a container of its own.
+
+**Being tested now:** audit mode, a trial version that is not released yet.
 
 **Open:**
 - how deep a peer review must be (a planted-bug run would measure it);

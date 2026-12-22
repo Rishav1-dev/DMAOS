@@ -23,7 +23,10 @@ Started by the owner as root (setup.sh start). Standard library only. Two Unix s
 The service never prints or logs an ID. Its log holds the OS user, the command name and the exit code.
 """
 import grp
+import contextlib
+import fcntl
 import json
+import mmap
 import os
 import pwd
 import re
@@ -116,6 +119,8 @@ def read_json(conn):
     req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
     if not isinstance(req, dict):
         raise ValueError("bad request")
+    if isinstance(req.get("argv"), list):  # bytes that are no text arrive as half characters, which no file can hold
+        req["argv"] = [x.encode("utf-8", "replace").decode() if isinstance(x, str) else x for x in req["argv"]]
     return req
 
 
@@ -170,6 +175,8 @@ def git_conf(a=None):
               # an older install has no such keys: never default to root
               "GIT_USER": a.get("GIT_USER", "gitsvc"), "SYNC_USER": a.get("SYNC_USER", "gitsync"),
               "BOARD_CONFIG": os.path.join(a["CODE"], "board.config.json")})
+    if a.get("PUSH_SOCKET"):  # the token is in a container of its own (pushd.py)
+        g.update(PUSH_SOCKET=a["PUSH_SOCKET"], PUSH_NAME=a.get("PROJECT_NAME") or projects.default_name(a))
     return g
 
 
@@ -217,6 +224,7 @@ def drain(conn):
 
 WHO = None       # meltdown.Who: who may run as whom
 PIPE = (-1, -1)  # what the handlers saw, for the watcher
+LOOKED = mmap.mmap(-1, 8)  # shared with the watcher: up to when it has looked at everything (0.0: not once yet)
 GUARDED = False  # can this kernel hold a program start (execguard.py)?
 PROGRAMS = ("/usr/bin/git", "/usr/local/bin/git", "/usr/bin/ctags-universal", "/usr/bin/ctags", "/usr/local/bin/ctags")
 
@@ -231,6 +239,8 @@ def tell(what, **k):
 def trip(why, sock, pid, uid, cmd="", **k):
     meltdown.trip(CONF, board_db(), why, sock, pid, uid, cmd, **k)
     log("MELTDOWN %s (uid %s, pid %s)" % (why, uid, pid))
+    if not WHO:  # the dashboard's keeper: the watcher sees the lock and stops the rest
+        return
     if not meltdown.locked(CONF):  # the lock could not be written: stop the service instead
         log("MELTDOWN could not lock the board: stopping the service")
         os.kill(os.getppid(), signal.SIGTERM)
@@ -255,7 +265,8 @@ def watch(conn, uid, sock, forged=False):
         why = "%s reached the board's inner %s socket" % (meltdown.user_of(uid), sock)
     if not why:
         return False
-    trip(why, "a call to the %s socket" % sock, pid, uid, chain=chain, agent=(WHO.behind(chain) or asker(pid) or None) if chain else None,
+    trip(why, "a call to the %s socket" % sock, pid, uid, chain=chain,
+         agent=(WHO.behind(chain) or asker(pid) or None) if chain else WHO.agent_of(uid) if WHO.is_agent(uid) else None,
          detail=meltdown.cmdline(pid)[:4])
     if chain and not forged:
         meltdown.kill_tree(pid)
@@ -273,15 +284,42 @@ def git_programs(path, argv):
                 and re.fullmatch(r"git-(upload|receive)-pack '[^']*'", argv[2]) is not None))
 
 
-def guard(uid, gid, allowed, agent=None):
-    """Holds every program start of a service user until it is checked. None while the tripwire is off."""
-    if not (GUARDED and meltdown.enabled(CONF)):
+def guard(uid, gid, allowed, agent=None, always=False):
+    """Holds every program start of a service user until it is checked. None while the tripwire is off; always: also
+    then, for a program that stays when the owner switches it on."""
+    if not (GUARDED and (always or meltdown.enabled(CONF))):
         return None
 
     def bad(pid, path, argv):
-        trip("%s was made to start a program it never starts" % meltdown.user_of(uid), "a program start", pid, uid, path,
-             agent=agent, detail=[x[:300] for x in argv])
+        if meltdown.enabled(CONF):
+            trip("%s was made to start a program it never starts" % meltdown.user_of(uid), "a program start", pid, uid, path,
+                 agent=agent, detail=[x[:300] for x in argv])
     return execguard.Guard(uid, gid, allowed, bad)
+
+
+def dashboard(pidfile, cmd):
+    """The dashboard (board.py serve) needs no other program at all, so one that it starts is a break-in. Started by
+    setup.sh. This process stays next to it, as root, to judge; it ends with it."""
+    global GUARDED
+    C.update(load_conf())
+    GUARDED = execguard.supported()
+    su, sg = ids_of(C["SERVICE_USER"])
+    held = guard(su, sg, lambda path, argv: False, always=True)
+    p = subprocess.Popen([shutil.which(cmd[0])] + cmd[1:], stdin=subprocess.DEVNULL, user=su, group=sg, close_fds=True,
+                         extra_groups=os.getgrouplist(C["SERVICE_USER"], sg), start_new_session=True,
+                         preexec_fn=held.lock if held else None)
+    meltdown.write(pidfile, "%d\n" % p.pid, 0o644)
+    signal.signal(signal.SIGTERM, lambda *_: p.terminate())
+    return p.wait()
+
+
+def confirmed():
+    """What this process has read, the watcher has looked at too, and found nothing. So work that was forged a moment
+    ago and sent off at once does not get past it. False: it does not answer, or the board is locked by now."""
+    now, end = time.monotonic(), time.monotonic() + 5
+    while struct.unpack("d", LOOKED[:8])[0] < now and time.monotonic() < end and not meltdown.locked(CONF):
+        time.sleep(0.02)
+    return struct.unpack("d", LOOKED[:8])[0] >= now and not meltdown.locked(CONF)
 
 
 def new_id(name, presented):
@@ -292,10 +330,10 @@ def new_id(name, presented):
     env = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": "/root", "PYTHONDONTWRITEBYTECODE": "1", "BOARD_DB": a["BOARD_DB"],
            "BOARD_ROOT": a["PROJECT"], "BOARD_OUT": a["BOARD_OUT"], "BOARD_ID_DIR": C["ID_DIR"], "BOARD_OWNER_ID": presented,
            "BOARD_IDENTITIES": meltdown.path(CONF, "identities.db"), "DMAOS_CONFDIR": meltdown.folder(CONF)}
-    tell("start", id=os.getpid(), who="owner", uid=0, at=time.time(), cmd="admin")
+    tell("start", id=os.getpid(), who="owner", uid=0, cmd="admin")
     p = subprocess.run([sys.executable, os.path.join(C["CODE"], "board.py"), "admin", "regen", name], env=env, text=True,
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    tell("end", id=os.getpid(), at=time.time())
+    tell("end", id=os.getpid())
     subprocess.call(["chown", "-R", "%s:" % su, os.path.dirname(a["BOARD_DB"])], stderr=subprocess.DEVNULL)
     return p.returncode, p.stdout
 
@@ -384,14 +422,15 @@ def handle_board(conn, uid):
         env["BOARD_SWITCH_NOTICE"] = a["SWITCH_NOTICE"]
     if a.get("PROJECT_NAME"):
         env["BOARD_PROJECT_NAME"] = a["PROJECT_NAME"]
+    if a.get("PUSH_SOCKET"):
+        env["BOARD_SETUP_PC"] = "1"  # the help names the setup container's commands
     cenv = req.get("env") if isinstance(req.get("env"), dict) else {}
     for k in CLIENT_ENV:
         if isinstance(cenv.get(k), str) and len(cenv[k]) < 100:
             env[k] = cenv[k]
     su, sg = ids_of(C["SERVICE_USER"])
     t0 = time.time()
-    tell("start", id=os.getpid(), who=who if uid == 0 else agent_name(user), uid=uid, at=t0,
-         cmd=(req["argv"] or ["-"])[0][:20])
+    tell("start", id=os.getpid(), who=who if uid == 0 else agent_name(user), uid=uid, cmd=(req["argv"] or ["-"])[0][:20])
     held = guard(su, sg, lambda path, argv: path in PROGRAMS, uid or None)
     p = subprocess.Popen([sys.executable, os.path.join(C["CODE"], "board.py")] + req["argv"], cwd=a["PROJECT"],
                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -427,10 +466,13 @@ def handle_board(conn, uid):
         except OSError:
             pass
     rc = p.wait()
-    tell("end", id=os.getpid(), at=time.time())
+    tell("end", id=os.getpid())
     try:
         if told or meltdown.locked(CONF):  # tripped while it ran, perhaps by this very command
             frame(conn, b"O", lock_text(uid).encode())
+            rc = 1
+        elif rc == -signal.SIGTERM and not gone:  # stop() below
+            frame(conn, b"O", b"The board's service was restarted while this ran: give the command again.\n")
             rc = 1
         frame(conn, b"X", str(rc).encode())
     except OSError:
@@ -553,7 +595,7 @@ def handle_runner(conn, uid):
         return
     xu, xg = ids_of(C["SANDBOX_USER"])
     make_subreaper()
-    p, began = None, time.time()
+    p, began = None, time.monotonic()
     home = None
     try:
         # a fresh private HOME for this one check: nothing a check writes survives to the next check, and nothing
@@ -607,9 +649,28 @@ def finish_check(conn, p, argv, timeout, t0, began):
     if meltdown.locked(CONF):
         rc, text = 126, "the board is locked"
     else:
-        tell("ran", **{"from": began, "at": time.time(), "rc": rc})  # before the answer: the ledger may name this check from now on
+        tell("ran", id=command_of(peer(conn)[0]), rc=rc, secs=time.monotonic() - began)  # before the answer: the ledger may name this check from now on
     conn.sendall(json.dumps({"rc": rc, "out": text}).encode())
     log("check as sandbox cmd=%s rc=%d secs=%.1f" % (os.path.basename(argv[0])[:20], rc, time.time() - t0))
+
+
+@contextlib.contextmanager
+def one_at_a_time(op):
+    """Two modules that pass at the same moment go to main one after the other: they share the board's copy of it."""
+    if op not in ("commit-push", "merge-local", "sync", "main-init"):
+        yield
+        return
+    with open(os.path.join(C["RUNNER_DIR"], "main.lock"), "w") as f:
+        end = time.monotonic() + 300
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise gitops.GitopsError("another module is on its way to main since minutes")
+                time.sleep(0.05)
+        yield
 
 
 def handle_git(conn, uid):
@@ -623,39 +684,73 @@ def handle_git(conn, uid):
         conn.sendall(json.dumps({"ok": False, "error": "the board is locked"}).encode())
         return
     t0 = time.time()
-    op = "?"
+    op, turn = "?", contextlib.ExitStack()
     try:
         req = read_json(conn)
         op = str(req.get("op"))[:20]
-        if op in ("commit-push", "merge-local") and meltdown.enabled(CONF) and asker(peer(conn)[0]) != 0:
-            why = meltdown.unreviewed(board_db(), str(req.get("key") or ""))
+        turn.enter_context(one_at_a_time(op))
+        if op in ("commit-push", "merge-local") and meltdown.enabled(CONF):
+            who, key, c = asker(peer(conn)[0]), str(req.get("key") or ""), git_conf()
+            files = gitops.manifest(c, key)["files"]
+            made = os.stat(os.path.join(c["HELD_DIR"], gitops.check_key(key), "manifest.json")).st_mtime
+            why = meltdown.unreviewed(board_db(), key, sorted(files), made, by_owner=who == 0)
             if why:
-                trip("work was on its way to main, but " + why, "the last step before main", peer(conn)[0], uid,
-                     agent=asker(peer(conn)[0]))
-                raise gitops.GitopsError("the board is locked")
+                trip("work was on its way to main, but " + why, "the last step before main", peer(conn)[0], uid, agent=who or None)
+            if why or not confirmed():
+                raise gitops.GitopsError("the board is locked" if meltdown.locked(CONF) else
+                                         "the tripwire's watcher does not answer, so nothing was pushed: try again")
         gitops.GUARD = lambda who: guard(who[0], who[1], git_programs, asker(peer(conn)[0]) or None)
         res = dict(gitops.dispatch(git_conf(), req), ok=True)
     except (gitops.GitopsError, ValueError, OSError, KeyError, TypeError, socket.timeout) as e:
         res = {"ok": False, "error": gitops.redact(git_conf(), str(e))}
+    finally:
+        turn.close()
     conn.sendall(json.dumps(res).encode())
     log("git op=%s ok=%s state=%s secs=%.1f" % (op, res.get("ok"), res.get("state", "-"), time.time() - t0))
 
 
+def command_of(pid):
+    """The board command (its handler) that this process belongs to: an ancestor of it. None: no board command."""
+    return next((x["pid"] for x in meltdown.lineage(pid) if CHILDREN.get(x["pid"], (False,))[0]), None)
+
+
 def asker(pid):
-    """The user whose board command this process belongs to: its handler is an ancestor. None: no board command."""
-    return next((CHILDREN[x["pid"]][1] for x in meltdown.lineage(pid) if CHILDREN.get(x["pid"], (False,))[0]), None)
+    """The user who gave the board command this process belongs to, or None."""
+    return CHILDREN.get(command_of(pid), (None, None))[1]
 
 
 def start_watcher(service):
+    """Returns after its first look: what is written from then on, it checks. Nobody can slip something in before."""
+    LOOKED[:8] = struct.pack("d", 0.0)
     pid = os.fork()
     if pid == 0:
         try:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.signal(signal.SIGINT, signal.SIG_DFL)
-            meltdown.watch(CONF, service, PIPE[0], board_db, log)
+            meltdown.watch(CONF, service, PIPE[0], board_db, log, lambda at: LOOKED.__setitem__(slice(8), struct.pack("d", at)))
         finally:
             os._exit(1)
+    end = time.monotonic() + 3
+    while LOOKED[:8] == bytes(8) and time.monotonic() < end:
+        time.sleep(0.01)
     return pid
+
+
+def winding_down(children, since):
+    """The service stops, but what runs may end first (a push above all), for a few seconds; who only waits for news is
+    sent away at once. The next service must not start before: its watcher never heard of these commands. False: done."""
+    passed = time.monotonic() - since
+    if passed > 10 or not any(on_board for on_board, _ in children.values()):
+        meltdown.halt(os.getpid())
+        return False
+    for x in [int(n) for n in os.listdir("/proc") if n.isdigit()]:
+        p = meltdown.proc(x)
+        if p and p["uid"] != 0 and p["ppid"] in children and (passed > 8 or "wait" in meltdown.cmdline(x)[2:5]):
+            try:
+                os.kill(x, signal.SIGTERM)
+            except OSError:
+                pass
+    return True
 
 
 def listen(path, group, mode):
@@ -693,37 +788,49 @@ def main():
         raise SystemExit("boardd runs as root (it drops to boardsvc and sandbox for the real work)")
     C.update(load_conf())
     projects.identities(projects.load(CONF))  # an older install: its list moves out of the project's board now
-    board = listen(os.path.join(C["RUN_DIR"], "board.sock"), C["USERS_GROUP"], 0o660)
-    svc_group = grp.getgrgid(pwd.getpwnam(C["SERVICE_USER"]).pw_gid).gr_name
-    runner = listen(os.path.join(C["RUNNER_DIR"], "runner.sock"), svc_group, 0o660)
-    gitsock = listen(os.path.join(C["RUNNER_DIR"], "git.sock"), svc_group, 0o660)
-    handlers = {board: handle_board, runner: handle_runner, gitsock: handle_git}
-    children = CHILDREN
     global WHO, PIPE, GUARDED
     GUARDED = execguard.supported()
     make_subreaper()  # a program whose parent is gone stays below the service: the tripwire sees where it belongs
     WHO = meltdown.Who(CONF, os.getpid())
     PIPE = os.pipe()
     watcher = start_watcher(os.getpid())
+    board = listen(os.path.join(C["RUN_DIR"], "board.sock"), C["USERS_GROUP"], 0o660)
+    svc_group = grp.getgrgid(pwd.getpwnam(C["SERVICE_USER"]).pw_gid).gr_name
+    runner = listen(os.path.join(C["RUNNER_DIR"], "runner.sock"), svc_group, 0o660)
+    gitsock = listen(os.path.join(C["RUNNER_DIR"], "git.sock"), svc_group, 0o660)
+    handlers = {board: handle_board, runner: handle_runner, gitsock: handle_git}
+    children = CHILDREN
+    bell, ring = os.pipe()
+    stopping = None
 
     def stop(*_):
-        os.kill(watcher, signal.SIGKILL)
-        for s in handlers:
-            try:
-                os.unlink(s.getsockname())
-            except OSError:
-                pass
-        log("stopped")
-        sys.exit(0)
+        os.write(ring, b"x")
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     log("started pid=%d%s" % (os.getpid(), "" if GUARDED else ", this kernel cannot hold program starts"))
     while True:
-        r, _, _ = select.select(list(handlers), [], [], 1)
+        r, _, _ = select.select(list(handlers) + [bell], [], [], 0.05 if stopping else 1)
+        if bell in r:
+            r.remove(bell)
+            os.read(bell, 64)
+            if not stopping:  # no new command; checks and git stay reachable for those that still run
+                stopping = time.monotonic()
+                os.unlink(board.getsockname())
+                del handlers[board]
+                r = [x for x in r if x is not board]
+                board.close()
+        if stopping and not winding_down(children, stopping):
+            os.kill(watcher, signal.SIGKILL)
+            for s in handlers:
+                os.unlink(s.getsockname())
+            log("stopped")
+            return
         if meltdown.proc(watcher, "tT") and meltdown.enabled(CONF) and not meltdown.locked(CONF):
             meltdown.trip(CONF, board_db(), "the watcher was frozen by somebody", "the service", None, None)
             log("MELTDOWN the watcher was frozen by somebody")
             os.kill(watcher, signal.SIGKILL)
+            os.waitpid(watcher, 0)  # taken away here: the loop below would report it as somebody else's work
+            watcher = start_watcher(os.getpid())
         while True:  # reap finished handlers
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -779,4 +886,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["dashboard"]:
+        sys.exit(dashboard(sys.argv[2], sys.argv[3:]))
     main()

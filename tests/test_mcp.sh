@@ -32,6 +32,7 @@ if want server; then
   ok "a notification gets no answer (two answers for two requests)" "$(printf '%s\n' "$out" | wc -l)" "^2$"
   ok "tools/list has exactly five tools" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]))')" "^\['board', 'edit_file', 'read_file', 'shell', 'write_file'\]$"
   ok "every tool has an input schema" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(all(t["inputSchema"]["type"]=="object" for t in json.load(sys.stdin)["result"]["tools"]))')" "^True$"
+  ok "a message that is no request does not end the session" "$({ printf '%s\nnull\n[]\n7\n' "$INIT"; call 3 board '{"args":"status"}'; echo; sleep 1; } | python3 $SRC/setup/mcp_server.py 2>&1)" "BOARD status"
   out=$(D "[$INIT, $INITED, {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]")
   ok "every tool asks to be shown whole from the start" "$(printf '%s\n' "$out" | tail -1 | python3 -c 'import sys,json; print(all(t["_meta"]["anthropic/alwaysLoad"] is True for t in json.load(sys.stdin)["result"]["tools"]))' 2>&1)" "^True$"
   D "[$INIT, $(call 4 write_file '{"args":"{\"path\":\"w/a.txt\",\"content\":\"wrapped\"}"}')]" >/dev/null

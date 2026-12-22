@@ -100,7 +100,7 @@ How DMAOS grew from a shared to-do list for two agents into an enforced, self-in
   - what one check left behind for the next one
   - a push that could differ from what was reviewed
 
-## Stage 10: the tripwire (Dec 22, still being tested)
+## Stage 10: the tripwire (Dec 22)
 
 - **Why:** walls only stop the attacks somebody thought of. The tripwire assumes that a wall has a hole and watches for what a break-in cannot hide.
 - **Built:**
@@ -109,11 +109,12 @@ How DMAOS grew from a shared to-do list for two agents into an enforced, self-in
   - It is on by default. Nothing is planted in the board: no bait and no fake key.
 - **Tested by independent testers:** they were told what the tripwire promises, but not how the project's own tests work.
   - Of 51 break-ins it should have noticed, it caught 40 and missed 11.
-  - The misses are being closed now, each with a test that fails first. The same break-ins are then run again, together with a separate test for false alarms.
+  - Ordinary work must never lock the board. Of 51 ordinary cases, 3 did, for two reasons: git tidying up after about 50 passes, and a restart of the service while a submit or pass ran.
+  - Each miss and each false alarm was fixed, with a test that failed first. The same scripts then ran again, with 3 more break-ins: 54 of 54 caught, 51 of 51 ordinary cases quiet.
 
 What locks the board, and its limits: [BOARD_SYSTEM.md](../BOARD_SYSTEM.md), section 8.9.
 
-## Stage 11: three containers (Dec 22, still being tested)
+## Stage 11: three containers (Dec 22)
 
 - **Read-only code:** nothing in the board's container can change the board's code, not even root.
 - **The GitHub token has a container of its own.** A break-in on the board cannot read it.

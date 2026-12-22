@@ -241,7 +241,7 @@ def _show_owner(full):
     top = os.environ.get("DMAOS_CONFDIR", "/etc/dmaos")
     if os.path.isfile(os.path.join(top, "board.env")):  # a real install: the tripwire learns who the owner is
         meltdown = _meltdown()
-        if meltdown.enabled(os.path.join(top, "board.env")):
+        if meltdown.enabled(os.path.join(top, "board.env")) or meltdown.separate(os.path.join(top, "board.env")):
             meltdown.enroll(os.path.join(top, "board.env"), full)
 
 
@@ -255,13 +255,17 @@ def _tripwire(name=None):
     """Root alone makes no new ID: not while the board is locked, not the owner's own credential while the tripwire is
     on (both would be a way around the lock, setup/meltdown.py), and an agent's only with the owner credential."""
     top = os.environ.get("DMAOS_CONFDIR", "/etc/dmaos")
-    if os.path.lexists(os.path.join(top, "LOCKDOWN")) or os.path.lexists(os.path.join(top, "sealed.json")):
-        raise core.Refuse("the board is locked: board meltdown clear --owner")
-    if name == "owner" and os.path.lexists(os.path.join(top, "owner.pub")):
-        raise core.Refuse("the tripwire is on and knows the owner by this credential. First: board meltdown off --owner")
     env = os.path.join(top, "board.env")
+    meltdown = _meltdown()
+    if meltdown.locked(env):
+        raise core.Refuse("the board is locked: %s" % meltdown.unlock_with(env))
+    if name == "owner" and meltdown.separate(env):  # compose: only the setup container, started on the PC, can write it
+        if meltdown.from_pc(env):
+            raise core.Refuse("not from in here. On your PC, in the DMAOS folder: docker compose run --rm setup owner-id")
+    elif name == "owner" and os.path.lexists(os.path.join(top, "owner.pub")):
+        raise core.Refuse("the tripwire is on and knows the owner by this credential. First: board meltdown off --owner")
     if name not in (None, "owner") and os.path.isfile(env) and \
-            _meltdown().proof(env, os.environ.get("BOARD_OWNER_ID", "")) != "owner":
+            meltdown.proof(env, os.environ.get("BOARD_OWNER_ID", "")) != "owner":
         raise core.Refuse("only the owner changes an ID, being root is not enough: board agent new-id %s --owner" % name)
 
 

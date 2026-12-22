@@ -1,0 +1,41 @@
+# Laid over compose.yaml by tests/test_containers.sh: the same containers under throwaway names, with a small git server
+# in GitHub's place.  TOOLS: an image that has the board's tools already (default: build them as usual).
+x-ca: &ca
+  volumes: ["ca:/etc/ssl/certs:ro"]
+services:
+  dmaos:
+    image: dmaos-throwaway-real:local
+    container_name: dmaos-throwaway-board
+  push:
+    <<: *ca
+    image: dmaos-throwaway-real:local
+    container_name: dmaos-throwaway-push
+    depends_on: [github]
+  dashboard:
+    image: dmaos-throwaway-real:local
+    container_name: dmaos-throwaway-dashboard
+  setup:
+    image: dmaos-throwaway-real:local
+  github:
+    image: dmaos-throwaway-real:local
+    pull_policy: never
+    container_name: dmaos-throwaway-github
+    depends_on: [dmaos]
+    init: true
+    entrypoint: ["python3", "-u", "/t/git_server.py"]
+    environment: { TEST_TOKEN: "${TEST_TOKEN:?}" }
+    networks: { github: { aliases: [git.test] } }
+    volumes: ["./tests/containers:/t:ro", "ca:/ca", "far:/far"]
+volumes:
+  workspace: { name: dmaos-throwaway-workspace }
+  board: { name: dmaos-throwaway-boarddata }
+  config: { name: dmaos-throwaway-config }
+  gitdata: { name: dmaos-throwaway-gitdata }
+  homes: { name: dmaos-throwaway-homes }
+  logs: { name: dmaos-throwaway-logs }
+  view: { name: dmaos-throwaway-view }
+  link: { name: dmaos-throwaway-link }
+  owner: { name: dmaos-throwaway-owner }
+  push: { name: dmaos-throwaway-pushdata }
+  ca: { name: dmaos-throwaway-ca }
+  far: { name: dmaos-throwaway-far }

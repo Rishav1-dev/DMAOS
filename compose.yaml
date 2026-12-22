@@ -1,36 +1,110 @@
-# DMAOS (Deterministic Multi-Agent Orchestration System): the whole board in one container.
-#   docker compose up -d --build                      build and start (again after every git pull)
-#   docker compose exec -it dmaos dmaos-setup         once: git first, then your owner credential (shown once)
+# DMAOS (Deterministic Multi-Agent Orchestration System): three small containers from one image, plus a one-time setup.
+#   docker compose up -d --build                build and start (again after every git pull)
+#   docker compose run --rm setup               once: git first, then your owner credential (shown once)
 # Then start agents with Claude Code in the agent/ folder (see README). DMAOS never handles your AI sign-in.
+#
+#   dmaos            the board and the agents.   No network, no token, code read-only even for root.
+#   dmaos-push       holds the GitHub token.     No agents, no board: one commit at a time goes out through it.
+#   dmaos-dashboard  the page on localhost:4747. Reads the data the board writes; stays up when the board stops.
+#   setup            runs only when you start it on your PC: token, meltdown switch, unlock, new owner credential.
+
+x-every: &every
+  image: dmaos:local
+  restart: unless-stopped
+  init: true
+  read_only: true                      # nothing in it can be changed while it runs: an update is a new image
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+x-small: &small
+  <<: *every
+  pull_policy: never                   # built by the service dmaos
+  depends_on: [dmaos]
+  pids_limit: 64
+x-board: &board
+  PROJECT: /workspace/project
+  BOARD_OUT: /var/lib/board/out        # the files agents may read
+  CONTAINER_NAME: dmaos
+
 services:
   dmaos:
+    <<: *every
     build:
       context: .
       args:
         EXTRA_PACKAGES: "${DMAOS_EXTRA_PACKAGES:-}"
-    image: dmaos:local
     container_name: dmaos
-    restart: unless-stopped
-    environment:
-      PROJECT: /workspace/project
-      BOARD_OUT: /var/lib/board/out
-      CONTAINER_NAME: dmaos
-    security_opt:
-      - no-new-privileges:true
-    cap_drop: [ALL]
+    environment: *board
+    network_mode: "${DMAOS_BOARD_NETWORK:-none}"   # bridge: lets the board's container out (your projects then can leave it)
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
-    init: true
     pids_limit: 512
     ulimits:
       nproc: { soft: 100, hard: 100 }
     mem_limit: 8g
-    ports:
-      - "127.0.0.1:${DMAOS_PORT:-4747}:4747"
+    tmpfs:
+      - /run:mode=755
+      - /tmp:mode=1777,size=2g,exec
     volumes:
       - workspace:/workspace
       - board:/var/lib/board
-      - config:/etc/dmaos
+      - config:/var/lib/dmaos-state
       - gitdata:/var/lib/dmaos
+      - homes:/home
+      - logs:/var/log/dmaos
+      - view:/var/lib/dmaos-view
+      - owner:/etc/dmaos:ro            # your switch and the public half of your credential
+      - link:/var/lib/dmaos-link:ro    # the socket of the push container
+
+  push:
+    <<: *small
+    container_name: dmaos-push
+    user: "2400:2400"
+    entrypoint: ["python3", "/opt/dmaos-push/pushd.py"]
+    networks: [github]
+    mem_limit: 512m
+    tmpfs: ["/tmp:mode=1777,size=64m"]
+    volumes:
+      - push:/var/lib/dmaos-push       # the token
+      - link:/var/lib/dmaos-link
+
+  dashboard:
+    <<: *small
+    container_name: dmaos-dashboard
+    user: "2100:2100"
+    entrypoint: ["python3", "/opt/dmaos-view/board_view.py", "/var/lib/dmaos-view", "4747"]
+    networks: [dashboard]
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:${DMAOS_PORT:-4747}:4747"
+    volumes:
+      - view:/var/lib/dmaos-view:ro
+
+  setup:
+    <<: *every
+    pull_policy: never
+    profiles: [setup]
+    restart: "no"
+    depends_on: [dmaos, push]
+    entrypoint: ["/usr/local/sbin/dmaos-setup"]
+    environment: *board
+    network_mode: none
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    tmpfs:
+      - /run:mode=755
+      - /tmp:mode=1777,size=256m
+    volumes:
+      - workspace:/workspace
+      - board:/var/lib/board
+      - config:/var/lib/dmaos-state
+      - gitdata:/var/lib/dmaos
+      - logs:/var/log/dmaos
+      - view:/var/lib/dmaos-view:ro
+      - owner:/etc/dmaos
+      - push:/var/lib/dmaos-push
+      - link:/var/lib/dmaos-link:ro
+
+networks:
+  github: {}
+  dashboard: {}
 
 # Fixed names, so the data never depends on the folder name (and never mixes with a hand-made container's volumes).
 volumes:
@@ -42,3 +116,15 @@ volumes:
     name: dmaos-config
   gitdata:
     name: dmaos-gitdata
+  homes:
+    name: dmaos-homes
+  logs:
+    name: dmaos-logs
+  view:
+    name: dmaos-view
+  link:
+    name: dmaos-link
+  owner:
+    name: dmaos-owner
+  push:
+    name: dmaos-push

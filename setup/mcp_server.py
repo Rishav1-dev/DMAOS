@@ -423,6 +423,8 @@ def main():
         except ValueError:
             out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
+            if not isinstance(req, dict):
+                req = {"id": None, "method": "?"}
             if "id" not in req:  # a notification: no answer
                 continue
             name, waits = lane_of(req)

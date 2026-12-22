@@ -709,6 +709,8 @@ def cmd_serve(con, a, me):
     import board_web
     board_web.core = core
     board_web.extra = sys.modules[__name__]
+    if a.view:
+        board_web.publish(a.view)
     board_web.serve(a.host, a.port)
 
 
@@ -860,6 +862,7 @@ def register(sub, cmd):
     sp = cmd("serve", cmd_serve, "run the dashboard on localhost")
     sp.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 inside Docker")
     sp.add_argument("--port", type=int, default=4747)
+    sp.add_argument("--view", default="", help="no port: write the data to this folder for the dashboard's container")
     cmd("prompt", cmd_prompt, "print the instructions to give a worker or sub-agent")
     sp = cmd("usage", cmd_usage, "characters the board printed and agents typed, per command, task and agent")
     sp.add_argument("--by", default="", help="only this agent")

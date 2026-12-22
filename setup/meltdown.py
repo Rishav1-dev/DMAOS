@@ -14,7 +14,8 @@ held. What trips it, always from the kernel or from what the root service saw it
              theirs until root allows it; anything else is refused and trips.                   execguard.py
   ledger     The root service knows who gave each command and which checks really ran. Work done in the name of
              someone who gave no command, a check result without a run, finished work without a review or without its
-             tests means the board was made to lie. So does an identity changed without the owner.  Ledger
+             tests means the board was made to lie. So does a changed old entry, and an approved check, an approved
+             plan, a rule or an identity that changes without a command of the owner.             Ledger
   owner      The owner credential is proven twice: by the board's hash and by a key only the credential can make.
              If the two disagree, somebody made themselves an owner.                            proof()
 
@@ -38,6 +39,7 @@ import select
 import signal
 import sqlite3
 import struct
+import sys
 import tempfile
 import time
 
@@ -49,7 +51,11 @@ SETTLE = 5.0                        # seconds setpriv may take to become another
 SLACK = 0.3                         # seconds of tolerance between two clock readings of one command
 WRITES = {  # what lets work through or gives powers, and the only commands that write it (all others: any command)
     "pass": ("pass", "fail"), "done": ("done", "pass", "fail", "push"), "submit": ("submit", "done"),
-    "approve": ("approve",), "plan_approved": ("plan",), "spec_set": ("plan",)}
+    "approve": ("approve",), "plan_approved": ("plan",), "spec_set": ("plan",), "check": ("check",)}
+OWNED = {"check": ("check", "plan"), "plan": ("plan",), "setting": ("setting", "plan")}  # what only the owner decides
+RULES = ("phase", "spec", "agents", "claim_unit", "cross_module", "auto_balance", "early_start", "run_test", "review_example",
+         "fresh_review", "review_again")
+LOOK_THREADS = 0.1
 HARMLESS = 1 << 10 | 1 << 13        # rights any program may hold: low ports and ping
 MONOLOGUE = """dmaos secure.
 
@@ -67,7 +73,26 @@ def folder(conf):
 
 
 def path(conf, name):
-    return os.path.join(folder(conf), name)
+    """The owner's key stands next to board.env. Everything else too, unless board.env names a STATE_DIR: with compose
+    the owner's two files are on a volume of their own, which the board's container can only read."""
+    return os.path.join(folder(conf) if name == "owner.pub" else settings(conf).get("STATE_DIR") or folder(conf), name)
+
+
+def from_pc(conf):
+    """True when nobody in this container, not even root, can write board.env and the owner's key: what changes there
+    was changed by the owner, from the PC (docker compose run --rm setup)."""
+    try:
+        return bool(os.statvfs(folder(conf)).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def separate(conf):
+    return bool(settings(conf).get("STATE_DIR"))
+
+
+def unlock_with(conf):
+    return "docker compose run --rm setup unlock     (on your PC, in the DMAOS folder)" if separate(conf) else UNLOCK
 
 
 def settings(conf):
@@ -138,19 +163,21 @@ def write(target, text, mode):
 
 # ------------------------------------------------------------------ processes: who may run as whom
 
-def proc(pid, only=None):
-    """One process as the kernel shows it, or None. only: letters of the states that count."""
+def proc(pid, only=None, tid=None):
+    """One process (or one thread of it) as the kernel shows it, or None. only: letters of the states that count. caps:
+    root's rights, also those a program only holds back and could switch on at any moment."""
+    at = "/proc/%d" % pid if tid is None else "/proc/%d/task/%d" % (pid, tid)
     try:
-        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+        with open(at + "/stat", encoding="utf-8", errors="replace") as f:
             rest = f.read().rpartition(")")[2].split()
         if rest[0] in "ZX" or (only and rest[0] not in only):  # Z, X: dead already
             return None
         start = int(rest[19])
-        with open("/proc/%d/status" % pid, encoding="utf-8", errors="replace") as f:
+        with open(at + "/status", encoding="utf-8", errors="replace") as f:
             s = dict(x.rstrip("\n").split(":\t", 1) for x in f if ":\t" in x)
         uids = [int(x) for x in s["Uid"].split()]
         return {"pid": pid, "ppid": int(s["PPid"]), "start": start, "name": s["Name"], "uid": uids[1], "uids": uids,
-                "marks": int(s.get("Seccomp_filters", 0)), "caps": int(s.get("CapEff", "0"), 16)}
+                "marks": int(s.get("Seccomp_filters", 0)), "caps": int(s.get("CapEff", "0"), 16) | int(s.get("CapPrm", "0"), 16)}
     except (OSError, ValueError, IndexError, KeyError):
         return None
 
@@ -256,7 +283,7 @@ class Breaches:
     """Looks at the processes of the container, and remembers where each one came from after its parent is gone."""
 
     def __init__(self, w):
-        self.w, self.known = w, {}
+        self.w, self.known, self.threads = w, {}, 0.0
 
     def look(self, everything):
         """-> [(reason, chain)]"""
@@ -303,8 +330,41 @@ class Breaches:
                 p["settled"] = p["uid"] != 0
             if why and not p.get("told"):
                 p["told"] = True
-                out.append((why, [{k: v for k, v in x.items() if k not in ("parent", "odd", "told", "settled")} for x in chain]))
+                out.append((why, self._plain(chain)))
+        if everything or now - self.threads >= LOOK_THREADS:
+            self.threads = now
+            for p in [x for x in self.known.values() if x.get("settled") and not x.get("told")]:
+                why = self._threads(p, everything)
+                p["split"] = p.get("split", 0) + 1 if why else 0
+                if p["split"] >= 2:  # once may be root becoming somebody else: the threads follow one after the other
+                    p["told"] = True
+                    chain = [p]
+                    while chain[-1].get("parent") and len(chain) < 40:
+                        chain.append(chain[-1]["parent"])
+                    out.append((why, self._plain(chain)))
         return out
+
+    @staticmethod
+    def _plain(chain):
+        return [{k: v for k, v in x.items() if k not in ("parent", "odd", "told", "settled", "split")} for x in chain]
+
+    def _threads(self, p, everything):
+        """The kernel changes users thread by thread, and /proc/PID shows only the first one."""
+        top = "/proc/%d/task" % p["pid"]
+        try:
+            if os.stat(top).st_nlink <= 3:  # two of its own and one per thread
+                return None
+            for tid in os.listdir(top):
+                if int(tid) == p["pid"] or not (everything or p.get("split") or os.stat(top + "/" + tid).st_uid != p["uid"]):
+                    continue
+                t = proc(p["pid"], tid=int(tid))
+                if t and t["uid"] != p["uid"]:
+                    return "a thread of a program of %s runs as %s" % (user_of(p["uid"]), user_of(t["uid"]))
+                if t and t["caps"] & ~HARMLESS & ~p["caps"]:
+                    return "a thread of a program of %s holds root's rights" % user_of(p["uid"])
+        except OSError:
+            pass
+        return None
 
     def _moved(self, pid):
         """New, or its folder in /proc no longer belongs to the user it had: one cheap question per program."""
@@ -353,11 +413,12 @@ def halt(service):
 
 def tell(pipe, what, **k):
     """From a handler of the root service to the watcher: one short line, written in one piece."""
-    os.write(pipe, (json.dumps(dict(k, what=what)) + "\n").encode())
+    os.write(pipe, (json.dumps(dict(k, what=what, now=time.monotonic())) + "\n").encode())
 
 
 class Seen:
-    """What the root service saw itself: who gave a command when, and when a check really ran."""
+    """What the root service saw itself: who gave a command when, and which check really ran for which command. All by the
+    clock nobody can set (time.monotonic)."""
 
     def __init__(self, pipe=None):
         self.pipe, self.rest, self.asked, self.ran, self.owner = pipe, b"", {}, [], None
@@ -368,25 +429,26 @@ class Seen:
         *lines, self.rest = self.rest.split(b"\n")
         for m in map(json.loads, lines):
             if m["what"] == "start":
-                self.asked[m["id"]] = [m["who"], m["uid"], m["at"], None, m["cmd"]]
+                self.asked[m["id"]] = [m["who"], m["uid"], m["now"], None, m["cmd"]]
             elif m["what"] == "end" and m["id"] in self.asked:
-                self.asked[m["id"]][3] = m["at"]
+                self.asked[m["id"]][3] = m["now"]
             elif m["what"] == "owner":  # the owner switched it on or off
                 self.owner = (m["on"], m["pub"])
             elif m["what"] == "ran":
-                self.ran.append((m["from"], m["at"], m["rc"]))
-        old = time.time() - 4000  # longer than a check may take
+                self.ran.append((m["id"], m["now"], m["rc"], m["secs"]))
+        old = time.monotonic() - 4000  # longer than a check may take
         self.asked = {k: v for k, v in self.asked.items() if v[3] is None or v[3] > old}
         self.ran = [x for x in self.ran if x[1] > old]
 
-    def active(self, a, b, slack=SLACK):
-        """Who had which command running between a and b: [(name, uid, command)]"""
-        return [(w, u, c) for w, u, s, e, c in self.asked.values() if s - slack <= b and (e is None or e + slack >= a)]
+    def active(self, since, at=None, slack=SLACK):
+        """Who had which command running after `since`, and at the moment `at`: [(name, uid, command, id)]"""
+        return [(w, u, c, i) for i, (w, u, s, e, c) in self.asked.items() if (e is None or e + slack >= since) and
+                (at is None or (s - slack <= at and (e is None or e + slack >= at)))]
 
-    def behind(self, a, b):
-        """The agent (its uid) that did what was written between a and b, when it can only be one."""
+    def behind(self, since, at=None):
+        """The agent (its uid) that did what was written then, when it can only be one."""
         for slack in (0, SLACK):
-            uids = {u for _, u, _ in self.active(a, b, slack) if u}
+            uids = {u for _, u, _, _ in self.active(since, at, slack) if u}
             if uids:
                 return uids.pop() if len(uids) == 1 else None
         return None
@@ -404,7 +466,7 @@ def gap(con, t):
         if not done:
             return "it was finished without a command"
     ok, sent = last(["pass"]), last(["submit", "claim", "again"])
-    if not ok or (sent and sent["id"] > ok["id"]):
+    if not ok or ok["actor"] in (None, "", "board") or (sent and sent["id"] > ok["id"]):
         return None if t["status"] == "done" and json.loads(t["files"] or "[]") == [] else "nobody reviewed it"
     if ok["actor"] == "owner":
         return None
@@ -412,12 +474,25 @@ def gap(con, t):
             "SELECT 1 FROM events WHERE kind='author_review' AND actor=?", (ok["actor"],)).fetchone():
         return "%s passed the own work" % ok["actor"]
     begun = last(["test"], ok["id"])
+    later = {n for r in con.execute("SELECT detail FROM events WHERE task=? AND id>? AND kind='check' AND actor='owner'",
+                                    (t["id"], ok["id"])) for n in json.loads(r["detail"]).get("n", [])}
     for r in con.execute("SELECT n FROM checks WHERE task=? AND approved=1 AND cmd != ''", (t["id"],)).fetchall():
+        if r["n"] in later:  # the owner's change came after the review
+            continue
         run = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? AND ts<=? ORDER BY id DESC LIMIT 1",
                           (t["id"], r["n"], (begun["ts"] if begun else 0) - SLACK, ok["ts"] + SLACK)).fetchone()
         if not run or run["rc"] != 0:
             return "it passed without its check %d" % r["n"]
     return None
+
+
+def wall():
+    """How far the clock on the wall (time.time) is ahead of the one nobody can set (time.monotonic)."""
+    for _ in range(20):
+        a, w, b = time.monotonic(), time.time(), time.monotonic()
+        if b - a < 0.001:  # not interrupted in between
+            break
+    return w - (a + b) / 2
 
 
 def open_db(db):
@@ -427,15 +502,24 @@ def open_db(db):
 
 
 class Ledger:
+    """What the board has written, compared with what the root service saw. It starts from what is there at that moment;
+    the service takes no command before that (boardd.start_watcher)."""
+
     def __init__(self, conf, db):
+        self.read, self.clock = time.monotonic(), wall()
         self.conf, self.db, self.con = conf, db, open_db(db)
         self.people = open_db(path(conf, "identities.db"))
         self.inodes = self.files()
-        self.version = self.people_version = self.looked = None
+        self.version = self.people_version = None
         self.ids, self.bad_id = {}, {}
-        self.ev = self._max("events")
-        self.run = self._max("check_runs")
-        self.done = self._finished()
+        self.store, self.store_at, self.odd = {}, 0.0, set()  # every file is new: it has to fit the list first
+        self.con.execute("BEGIN")
+        try:
+            self.ev, self.run, self.done = self._max("events"), self._max("check_runs"), self._finished()
+            self.tasks, self.owned = self._tasks(), self._owned()
+            self.past_to, self.past, self.past_due, self.unsure = (self.ev, self.run), self._past(self.ev, self.run), 0.0, False
+        finally:
+            self.con.execute("COMMIT")
 
     def files(self):
         return [os.stat(p).st_ino for p in (self.db, path(self.conf, "identities.db"))]
@@ -446,62 +530,152 @@ class Ledger:
     def _finished(self):
         return {r["id"]: r["status"] for r in self.con.execute("SELECT id, status FROM tasks WHERE status IN ('passed','done')")}
 
+    def _tasks(self):
+        return {r["id"] for r in self.con.execute("SELECT id FROM tasks")}
+
+    def _owned(self):
+        """What only the owner decides: the approved checks and plans, and the rules."""
+        out = {("check", r["task"], r["n"]): (r["text"], r["cmd"])
+               for r in self.con.execute("SELECT task, n, text, cmd FROM checks WHERE approved=1")}
+        out.update({("plan", r["id"], 0): r["text"] for r in self.con.execute("SELECT id, text FROM plans WHERE status='approved'")})
+        out.update({("setting", r["key"], 0): r["value"] for r in self.con.execute(
+            "SELECT key, value FROM settings WHERE key IN (%s)" % ",".join("?" * len(RULES)), RULES)})
+        return out
+
+    def _past(self, ev, run):
+        """What was written up to here, as two numbers: old entries never change. (A new task gets its final name right
+        after its "add": there the name is left out.)"""
+        return [hashlib.blake2b(("%s" % self.con.execute(
+            "SELECT group_concat(line, char(10)) FROM (SELECT %s AS line FROM %s ORDER BY id)" % (line, rows), (upto,)).fetchone()[0]).encode()).digest()
+            for line, rows, upto in (
+                ("id||' '||ts||' '||ifnull(actor,'')||' '||kind||' '||CASE kind WHEN 'add' THEN '' ELSE ifnull(task,'') END"
+                 "||CASE kind WHEN 'check' THEN detail ELSE '' END", "events WHERE id<=?", ev),
+                ("id||' '||ts||' '||task||' '||n||' '||rc||' '||ifnull(by_agent,'')", "check_runs WHERE id<=?", run))]
+
     def look(self, seen):
         """-> [(reason, uid of an agent or None)] for everything written since the last look."""
+        t = time.monotonic()  # before reading: what is written from here on is for the next look
+        clock, was = wall(), self.clock
         v = self.con.execute("PRAGMA data_version").fetchone()[0]
-        p, last, self.looked = self.people.execute("PRAGMA data_version").fetchone()[0], self.looked, time.time()
-        out = self._identities(seen, last or self.looked) if self.bad_id or (v, p) != (self.version, self.people_version) else []
+        p = self.people.execute("PRAGMA data_version").fetchone()[0]
+        out = self._identities(seen, self.read) if self.bad_id or (v, p) != (self.version, self.people_version) else []
         self.people_version = p
-        if v == self.version:
+        out = out or self._id_files(seen, t)
+        if v == self.version and not (self.unsure and t >= self.past_due):
+            self.read, self.clock = t, clock
             return out
-        began = time.time()
         self.con.execute("BEGIN")
         try:
             events = self.con.execute("SELECT id, ts, actor, kind, task FROM events WHERE id>? ORDER BY id", (self.ev,)).fetchall()
             runs = self.con.execute(
-                "SELECT id, task, n, ts, rc, secs, n=0 OR (n>0 AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.task=check_runs.task "
+                "SELECT id, task, n, ts, rc, secs, by_agent, n=0 OR (n>0 AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.task=check_runs.task "
                 "AND c.n=check_runs.n AND c.cmd LIKE '%=>%')) AS plain FROM check_runs WHERE id>? ORDER BY id", (self.run,)).fetchall()
-            now = self._finished()
-            new = [t for t in now if self.done.get(t) != now[t]]
-            gaps = [(t, gap(self.con, self.con.execute("SELECT * FROM tasks WHERE id=?", (t,)).fetchone())) for t in new]
+            now, tasks, owned = self._finished(), self._tasks(), self._owned()
+            new = [x for x in now if self.done.get(x) != now[x]]
+            gaps = [(x, gap(self.con, self.con.execute("SELECT * FROM tasks WHERE id=?", (x,)).fetchone())) for x in new]
             early = {(r["task"], r["actor"]) for r in self.con.execute("SELECT task, actor FROM events WHERE kind='written'")}
+            ev, run = max([self.ev] + [e["id"] for e in events]), max([self.run] + [r["id"] for r in runs])
+            past = None
+            if new or t >= self.past_due:  # a long history takes some ms: at most a twentieth of the time goes into it
+                begun = time.monotonic()
+                past, ahead = self._past(*self.past_to), self._past(ev, run)
+                self.past_due = t + 20 * (time.monotonic() - begun)
         finally:
             self.con.execute("COMMIT")
         seen.take()  # after the read: whoever wrote it had asked before
+        # a clock that was set between two looks says nothing about when; that the command was there still counts
+        when = (lambda ts: None) if abs(clock - was) > 0.1 else (lambda ts: ts - clock)
         for e in events:
             who = (e["actor"] or "board").split(".")[0]
-            if who == "board" or e["kind"] in ("project_paused", "project_resumed") or \
+            may = WRITES.get(e["kind"])
+            if (who == "board" and not may) or e["kind"] in ("project_paused", "project_resumed") or \
                     (e["kind"] == "submit" and (e["task"], e["actor"]) in early):  # the board submits early work itself
                 continue
-            may = WRITES.get(e["kind"])
-            if not any(w == who and (not may or c in may) for w, _, c in seen.active(e["ts"], e["ts"])):
-                out.append(("the ledger says that %s did \"%s\", but %s gave no such command" % (e["actor"], e["kind"], who), seen.behind(e["ts"], e["ts"])))
+            if not any(w == who and (not may or c in may) for w, _, c, _ in seen.active(self.read, when(e["ts"]))):
+                out.append(("the ledger says that %s did \"%s\", but %s gave no such command" % (e["actor"], e["kind"], who),
+                            seen.behind(self.read, when(e["ts"]))))
         for r in runs:
-            a, b = r["ts"] - (r["secs"] or 0) - SLACK, r["ts"] + (r["secs"] or 0) + SLACK
             if r["rc"] != 0:
                 continue
-            ran = [rc for s, e, rc in seen.ran if s <= b and e >= a]
-            if not ran or (r["plain"] and 0 not in ran):
+            secs = r["secs"] or 0
+            end, who = when(r["ts"] + (secs if r["n"] == -1 else 0)), (r["by_agent"] or "").split(".")[0]  # -1: written with its start
+            mine = {i for w, _, _, i in seen.active(self.read) if w == who}
+            ran = {}  # of each command: the run that fits this entry's time best (its neighbours only touch it)
+            for i, at, rc, took in seen.ran:
+                fits = 0.0 if end is None else min(at, end) - max(at - took, end - secs)
+                if i in mine and fits > -0.02 and (i not in ran or fits >= ran[i][0]):
+                    ran[i] = (fits, rc)
+            if not ran or (r["plain"] and 0 not in [rc for _, rc in ran.values()]):
                 out.append(("the ledger says that a check of %s passed, but %s" % (
-                    r["task"], "it failed" if ran else "no check ran"), seen.behind(r["ts"], r["ts"])))
-        for t, why in gaps:
+                    r["task"], "it failed" if ran else "no check ran"), seen.behind(self.read, end)))
+        for x, why in gaps:
             if why:
-                out.append(("%s counts as %s, but %s" % (t, now[t], why), seen.behind(began - LOOK_LEDGER, began)))
-        self.ev = max([self.ev] + [e["id"] for e in events])
-        self.run = max([self.run] + [r["id"] for r in runs])
-        self.done, self.version = now, v
+                out.append(("%s counts as %s, but %s" % (x, now[x], why), seen.behind(self.read)))
+        out += [("%s was approved or changed, but the owner gave no such command" % x, seen.behind(self.read))
+                for x in self._decided(seen, owned, tasks)]
+        if past:
+            out += [(text, seen.behind(self.read)) for text, old, is_now in zip(
+                ("an old entry of the ledger was changed", "the record of a check that ran before was changed"), self.past, past) if old != is_now]
+            self.past, self.past_to = ahead, (ev, run)
+        self.unsure = not past
+        self.ev, self.run, self.done, self.tasks, self.owned = ev, run, now, tasks, owned
+        self.version, self.read, self.clock = v, t, clock
         return out
+
+    def _decided(self, seen, owned, tasks):
+        """What changed of the owner's decisions without a command of the owner."""
+        was = self.owned
+        if owned == was or not (changed := sorted(k for k in was.keys() | owned.keys() if was.get(k) != owned.get(k))):
+            return []
+        checks = {v for k, v in was.items() if k[0] == "check"}
+        parts = {v for k, v in owned.items() if k[0] == "check" and k[1] in tasks - self.tasks}
+        cmds = {c for w, _, c, _ in seen.active(self.read) if w == "owner"}
+        out = []
+        for kind, name, n in changed:
+            old, new = was.get((kind, name, n)), owned.get((kind, name, n))
+            if kind == "check" and (new in checks if old is None else new is None and old in parts):
+                continue  # a bug's fix gets the checks of the work it repairs, a new part of a task takes its checks along
+            if name == "claim_unit" and old is None or cmds.intersection(OWNED[kind]):
+                continue  # claim_unit: an older board gets it at its first command
+            out.append({"check": "a check of %s", "plan": "a plan%.0s", "setting": "the setting %s"}[kind] % name)
+        return list(dict.fromkeys(out))
+
+    def _store(self):
+        """The IDs in the root-only folder, as hashes."""
+        top, out = settings(self.conf).get("ID_DIR", ""), {}
+        for n in os.listdir(top) if os.path.isdir(top) else []:
+            if n.endswith(".id"):
+                with contextlib.suppress(FileNotFoundError), open(os.path.join(top, n), "rb") as f:
+                    out[n] = hashlib.sha256(f.read().strip()).digest()
+        return out
+
+    def _id_files(self, seen, t):
+        if t - self.store_at < LOOK_ALL:
+            return []
+        was, now = self.store, self._store()
+        want = {"%s.id" % user: known for known, user in self.ids.values()}
+        odd = {n for n in now if n not in was and n in want and now[n].hex() != want[n]}  # new (the seal had them): not the list's
+        since, self.store, self.store_at = self.store_at, {n: now[n] for n in now if n not in odd}, t
+        bad = sorted(n[:-3] for n in {n for n in was if now.get(n) != was[n]} | (odd & self.odd))  # twice: the list may be on its way
+        self.odd = odd
+        if not bad:
+            return []
+        seen.take()
+        if locked(self.conf) or any(w == "owner" and c == "admin" for w, _, c, _ in seen.active(since)):
+            return []  # locked: the seal took them
+        return [("the ID file of %s was changed, but the owner gave no such command" % n, None) for n in bad]
 
     def _identities(self, seen, last):
         """Only the owner's command changes who is who, so root cannot do it either, not even list and ID file together.
         Also: an agent's hash must fit its ID in the root-only store, and the owner's the one the owner proved."""
         out, now, store = [], time.monotonic(), settings(self.conf).get("ID_DIR", "")
+        ours = from_pc(self.conf)  # a new owner credential comes from the PC: the list then only has to follow the key
         rows = self.people.execute("SELECT name, id_hash, os_user FROM identities").fetchall()
         seen.take()  # after the read: whoever changed it had asked before
         was, self.ids = self.ids, {r["name"]: (r["id_hash"], r["os_user"]) for r in rows}
-        if not any(w == "owner" and c == "admin" for w, _, c in seen.active(last, time.time())):
+        if not any(w == "owner" and c == "admin" for w, _, c, _ in seen.active(last)):
             out = [("the identity of %s was changed, but the owner gave no such command" % n, None)
-                   for n in was if self.ids.get(n) != was[n]]
+                   for n in was if self.ids.get(n) != was[n] and not (ours and n == "owner")]
         if out:
             return out
         for r in rows:
@@ -515,21 +689,39 @@ class Ledger:
                     continue
             if want == r["id_hash"]:
                 self.bad_id.pop(r["name"], None)
-            elif now - self.bad_id.setdefault(r["name"], now) > (0 if r["name"] == "owner" else SETTLE):
+            elif now - self.bad_id.setdefault(r["name"], now) > (0 if r["name"] == "owner" and not ours else SETTLE):
                 out.append(("the identity of %s was changed in the ledger" % r["name"], None))
         return out
 
 
-def unreviewed(db, key):
-    """Why the work waiting under this key (a module or one task) may not go to main, or None."""
+def unreviewed(db, key, held=(), held_at=0.0, by_owner=False):
+    """Why the work held under this key (a module or one task) may not go to main, or None. The last look before main,
+    also when the owner approves it: the owner sees what the board shows. held: the files on their way; held_at: when
+    their copy was made. Raises OSError when it only has to be refused."""
     try:
         with contextlib.closing(open_db(db)) as con:
             rows = con.execute("SELECT * FROM tasks WHERE (module=? OR id=?) AND status='passed'", (key, key)).fetchall()
-            if not rows:
-                return "nothing of %s passed a review" % key
-            return next(("%s: %s" % (t["id"], g) for t, g in ((t, gap(con, t)) for t in rows) if g), None)
+            if not rows and by_owner:  # board done T --no-review --owner: the owner's own work
+                rows = con.execute("SELECT * FROM tasks WHERE id=? AND status='claimed' AND owner='owner'", (key,)).fetchall()
+                took = con.execute("SELECT actor FROM events WHERE task=? AND kind='claim' ORDER BY id DESC LIMIT 1", (key,)).fetchone()
+                why = None if rows and took and took["actor"] == "owner" else "nothing of %s passed a review" % key
+                held_at = 0.0
+            else:
+                why = next(("%s: %s" % (t["id"], g) for t, g in ((t, gap(con, t)) for t in rows) if g), None) if rows else \
+                    "nothing of %s passed a review" % key
+            passes = [con.execute("SELECT ts, actor FROM events WHERE task=? AND kind='pass' ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
+                      for t in rows]
     except sqlite3.Error as e:  # no answer is not a yes, and not a break-in either
         raise OSError("the last check before main cannot read the board (%s): nothing was pushed" % e)
+    if why:
+        return why
+    ours = [x.rstrip("/") for t in rows for x in json.loads(t["files"] or "[]") + json.loads(t["changed"] or "[]")]
+    other = [f for f in held if not any(d in (f, ".") or f.startswith(d + "/") for d in ours)]
+    if other:
+        return "%s belongs to no reviewed task of %s" % (other[0], key)
+    if held_at and all(p and p["actor"] != "owner" for p in passes) and held_at > max(p["ts"] for p in passes) + SLACK:
+        raise OSError("the copy of %s that waits for main was made after its review: send it back and review it again" % key)
+    return None
 
 
 # ------------------------------------------------------------------ the owner's key: seals without a secret, opens with one
@@ -648,6 +840,14 @@ def repair(conf):
             except OSError:
                 pass
         with con:
+            known = {u for u, in con.execute("SELECT os_user FROM identities")}
+            for n in sorted(os.listdir(settings(conf).get("ID_DIR", ""))):  # an agent somebody took off the list
+                user, num = n[:-3], "".join(x for x in n[:-3] if x.isdigit())
+                if n.endswith(".id") and num and user not in known:
+                    with open(os.path.join(settings(conf)["ID_DIR"], n), encoding="utf-8") as f:
+                        full = f.read().strip()
+                    con.execute("INSERT OR IGNORE INTO identities(name,num,label,id_hash,os_user,created) VALUES(?,?,?,?,?,?)",
+                                ("A" + num, int(num), full[-2:], hashlib.sha256(full.encode()).hexdigest(), user, time.time()))
             for name, h in want.items():
                 if h:
                     con.execute("UPDATE identities SET id_hash=? WHERE name=? AND id_hash != ?", (h, name, h))
@@ -679,7 +879,7 @@ def tell_dashboard(db, e, is_locked):
     keep = {k: e.get(k) for k in ("ts", "reason", "socket", "uid", "role", "agent", "pid", "ppid", "cmd")}
     try:
         write(os.path.join(os.path.dirname(db), "meltdown.json"),
-              json.dumps(dict(keep, locked=is_locked, unlock=UNLOCK)), 0o644)
+              json.dumps(dict(keep, locked=is_locked, unlock=e.get("unlock") or UNLOCK)), 0o644)
     except OSError:
         pass
 
@@ -692,7 +892,7 @@ def trip(conf, db, reason, sock, pid, uid, cmd="", chain=None, agent=None, detai
          "agent": None if agent is None else user_of(agent), "agent_uid": agent, "pid": pid,
          "ppid": chain[0]["ppid"] if chain else None, "cmd": cmd[:60]}
     first = False
-    fd, tmp = tempfile.mkstemp(prefix=".lockdown.", dir=folder(conf))  # 0600
+    fd, tmp = tempfile.mkstemp(prefix=".lockdown.", dir=os.path.dirname(path(conf, "LOCKDOWN")))  # 0600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(e))
@@ -709,7 +909,21 @@ def trip(conf, db, reason, sock, pid, uid, cmd="", chain=None, agent=None, detai
         except (OSError, KeyError, ValueError) as err:
             note(conf, {"ts": e["ts"], "reason": "the IDs and the token could not be sealed: %s" % type(err).__name__})
         if db:
-            tell_dashboard(db, e, True)
+            tell_dashboard(db, dict(e, unlock=unlock_with(conf)), True)
+        stop_pushes(conf, reason)
+
+
+def stop_pushes(conf, reason):
+    """The container with the token: from now on it pushes nothing, whatever anybody in here asks it for. -> True when it
+    has confirmed; until then the watcher asks again (somebody may be flooding it, or it is just starting)."""
+    sock = settings(conf).get("PUSH_SOCKET")
+    if not sock:
+        return True
+    try:
+        import pushd
+        return bool(pushd.ask(sock, {"op": "halt", "reason": reason}, wait=2.0)[0].get("halted"))
+    except (OSError, ValueError):
+        return False
 
 
 def for_agent(conf, uid):
@@ -737,8 +951,8 @@ def for_owner(conf):
         what = "the lock file is gone or cannot be read, but the board was never unlocked"
     return ("MELTDOWN: the board is locked. Nothing runs, nothing is pushed%s.\n  %s\n  Evidence: %s (also in docker logs)\n"
             "  Unlock, once you know what happened: %s\n" % (
-                ", the agents' IDs and the GitHub token are sealed" if there(path(conf, "sealed.json")) else "",
-                what, path(conf, "meltdown.log"), UNLOCK))
+                "" if not there(path(conf, "sealed.json")) else ", the agents' IDs are sealed" if separate(conf) else
+                ", the agents' IDs and the GitHub token are sealed", what, path(conf, "meltdown.log"), unlock_with(conf)))
 
 
 def watching(conf):
@@ -774,6 +988,9 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
             "watching (pid %d)" % pid if pid else "but NOTHING IS WATCHING: board service restart")
     if what not in ("on", "off", "clear"):
         return 1, "REFUSED: board meltdown on|off|status|clear\n"
+    if from_pc(conf):
+        return 1, "REFUSED: not from in here. On your PC, in the DMAOS folder: docker compose run --rm setup %s\n" % (
+            "unlock" if what == "clear" else "meltdown " + what)
     if proof(conf, presented) != "owner":
         return 1, "REFUSED: this needs the owner credential, being root is not enough: board meltdown %s --owner\n" % what
     if what == "clear":
@@ -787,13 +1004,16 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
             os.unlink(path(conf, "LOCKDOWN"))
         note(conf, {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "reason": "the owner unlocked the board"})
         tell_dashboard(db, d, False)
-        return 0, "Unlocked: the agents' IDs and the GitHub token are back. The evidence stays in %s\n" % path(conf, "meltdown.log")
+        return 0, "Unlocked: %s. The evidence stays in %s\n" % (
+            "the agents' IDs are back" if separate(conf) else "the agents' IDs and the GitHub token are back", path(conf, "meltdown.log"))
     if locked(conf):
         return 1, for_owner(conf)
     if what == "on":
         if not there(path(conf, "owner.pub")):
             enroll(conf, presented)
         switch(conf, True)
+        if separate(conf):  # the setup container: the watcher is in the other one and looks twice a second
+            return 0, "Meltdown: on.\n"
         tell_watcher()
         for _ in range(60):
             if watching(conf):
@@ -801,6 +1021,8 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
             time.sleep(0.1)
         return 1, "Meltdown: on, but NOTHING IS WATCHING yet: board service restart\n"
     switch(conf, False)
+    if separate(conf):  # the owner's key stays: nobody in the board's container could change it
+        return 0, "Meltdown: off. Nothing watches for break-ins now.\n"
     if there(path(conf, "owner.pub")):
         os.unlink(path(conf, "owner.pub"))
     tell_watcher()
@@ -811,15 +1033,35 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
     return 0, "Meltdown: off. Nothing watches for break-ins now.\n"
 
 
+def main(argv):
+    """The setup container, started by the owner on the PC (docker/dmaos-setup.sh): the switch and the unlock. The
+    credential is typed there, not into the container where somebody just broke in."""
+    import getpass
+    import projects
+    conf = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
+    c = projects.load(conf)
+    rc, text = command(conf, projects.service_env(c)["BOARD_DB"], ["meltdown"] + argv,
+                       "" if argv[:1] == ["status"] else getpass.getpass("Owner credential (input hidden): "))
+    halted = os.path.join(c.get("PUSH_DIR", ""), "halted")
+    if rc == 0 and argv[:1] == ["clear"] and there(halted):
+        os.unlink(halted)
+        text += "Pushes run again.\n"
+    sys.stdout.write(text)
+    return rc
+
+
 # ------------------------------------------------------------------ the watcher: one process of the root service
 
-def watch(conf, service, pipe, db_now, log):
-    """Runs as long as the service does. db_now() names the active project's database."""
+def watch(conf, service, pipe, db_now, log, looked=lambda at: None):
+    """Runs as long as the service does. db_now() names the active project's database. looked(at): everything that was
+    written before `at` has been looked at (or there is nothing to look at: switched off, locked)."""
     w, seen = Who(conf, service), Seen(pipe)
-    on, ledger, eyes, full, read, was_locked, blind = False, None, None, 0.0, 0.0, locked(conf), 0
+    on, ledger, eyes, full, read, was_locked, blind, told = False, None, None, 0.0, 0.0, locked(conf), 0, False
     seen.owner, odd = (enabled(conf), read_json(path(conf, "owner.pub"))), 0
+    first = True  # the service waits for the first look
     while os.getppid() == service:
-        time.sleep(LOOK if on else LOOK_ALL)
+        if not first:
+            time.sleep(LOOK if on else LOOK_ALL)
         try:
             seen.take()
             now = time.monotonic()
@@ -827,7 +1069,7 @@ def watch(conf, service, pipe, db_now, log):
             if everything:
                 full = now
                 here = (enabled(conf), read_json(path(conf, "owner.pub")))
-                if here[0] and not seen.owner[1]:
+                if from_pc(conf) or here[0] and not seen.owner[1]:
                     seen.owner = here  # the owner's key is made at the owner's first command
                 odd = odd + 1 if here != seen.owner else 0
                 if odd >= 3 and seen.owner[0]:  # the service would have said so by now
@@ -846,9 +1088,12 @@ def watch(conf, service, pipe, db_now, log):
                     trip(conf, None, "the lock was deleted by hand; it is back, only the owner's credential unlocks the board", "the files", None, None)
                 if not was_locked or everything:
                     halt(service)
+                    told = told or stop_pushes(conf, facts(conf).get("reason") or "the board is locked")
                 was_locked, ledger = True, None
             elif was_locked:
-                was_locked, eyes = False, Breaches(w)  # unlocked: what is there now is known to the owner
+                was_locked, told, eyes = False, False, Breaches(w)  # unlocked: what is there now is known to the owner
+            if was_locked or not on:
+                looked(now)
             if not on:
                 continue
             if everything:
@@ -865,16 +1110,25 @@ def watch(conf, service, pipe, db_now, log):
                 if ledger is None or ledger.db != db or ledger.inodes != ledger.files():
                     before, ledger = ledger, Ledger(conf, db)
                     if before:  # another project, or another file in its place: who is who must still be the same
-                        ledger.ids, ledger.looked = before.ids, before.looked
+                        ledger.ids, ledger.read = before.ids, before.read
                 for why, agent in ledger.look(seen):
                     trip(conf, db, why, "the ledger", None, agent, agent=agent)
                     log("MELTDOWN " + why)
+                looked(ledger.read)
             if blind or not watching(conf):
                 blind = 0
                 write(path(conf, "watching"), json.dumps({"pid": os.getpid(), "start": proc(os.getpid())["start"]}), 0o600)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as e:
             blind += 1
+            if first:
+                looked(0.001)
             if blind in (1, 100):  # a busy database for a moment is normal, five seconds without sight are not
                 log("meltdown: the watcher cannot see (%s: %s)" % (type(e).__name__, str(e)[:120]))
             if blind == 100 and on:
                 trip(conf, None, "the watcher cannot see any more (%s)" % type(e).__name__, "the watcher", None, None)
+        finally:
+            first = False
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

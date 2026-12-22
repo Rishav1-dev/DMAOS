@@ -39,7 +39,7 @@ The task board hands out work with atomic claims, keeps tasks in dependency orde
 
 - **Peer review for every module.** The board runs the approved checks on a merged copy of the code first.
 - **Enforced identity.** Every agent is its own Linux user. The board learns who is calling from the kernel, and agents never hold an ID.
-- The board commits and pushes what passed, under your name, with a token only the board's git user can read.
+- The board commits and pushes what passed, under your name, with a token that sits in a container of its own, away from the agents.
 - Each terminal you start becomes an agent (A1, A2 …) by itself. If an agent drops and you open a new terminal, it comes back as the same agent with its claimed work.
 - The dashboard at `http://localhost:4747` can send optional Windows/macOS notifications for a plan waiting, a task done, a review failed or a push.
 - You can run several projects, one active at a time. A paused project stays frozen where it was.
@@ -73,7 +73,7 @@ The task board hands out work with atomic claims, keeps tasks in dependency orde
   1. GitHub → Settings → Developer settings → Fine-grained tokens → Generate new token.
   2. Repository access: **Only select repositories** → your project's repository.
   3. Permissions: **Contents → Read and write**. Nothing else.
-  4. Copy the token. You paste it once during setup, and it's kept where only the board's git user can read it.
+  4. Copy the token. You paste it once during setup. It's kept in a container of its own that no agent can reach.
 
 ## Install (exact steps)
 
@@ -99,7 +99,7 @@ cd DMAOS
 3. Extract the ZIP, for example to `C:\Users\<you>\DMAOS` or `~/DMAOS`.
 4. Open a terminal in that folder.
 
-### 2. Build and start the container
+### 2. Build and start the containers
 
 Run this in the `DMAOS` folder:
 ```
@@ -109,12 +109,12 @@ The first build takes a few minutes. To check it started:
 ```
 docker compose logs
 ```
-It should say: `dmaos: not set up yet. Run once:  docker compose exec -it dmaos dmaos-setup`.
+It should say: `dmaos: not set up yet. Run once, in the DMAOS folder:  docker compose run --rm setup`.
 
 ### 3. Set it up (once)
 
 ```
-docker compose exec -it dmaos dmaos-setup
+docker compose run --rm setup
 ```
 It asks four things, **git first**:
 1. **Repository URL:** your project's repository, e.g. `https://github.com/you/your-project.git`.
@@ -178,7 +178,7 @@ Useful ones:
 | `board plan show\|approve\|reject --owner` | the plan waiting for you |
 | `board approve ID --owner` | approve a task an agent proposed |
 | `board push list\|approve\|retry KEY --owner` | pushes waiting for you, e.g. sensitive files |
-| `board project add NAME --owner` / `board project switch NAME --owner` | several projects, one active |
+| `docker compose run --rm setup project NAME` (in the `DMAOS` folder), then `board project switch NAME --owner` | several projects, one active |
 | `board agent list` | every agent and when its ID was made |
 | `board agent new-id A3 --owner` | stop an agent's ID at once |
 | `board check-walls` | check that agents cannot read the board, the IDs or each other |
@@ -210,8 +210,9 @@ agents can write there. The steps are in [`vscode/dmaos-owner-guard/README.md`](
 Each agent is its own Linux user. The board service asks the kernel who is calling (`SO_PEERCRED`) and checks that user's hidden ID, which the agent can't read.
 
 - **Walls.** Agents can't read the board's code, its database, the IDs or each other's homes. Approved checks run as a separate `sandbox` user, in a throwaway copy of the code.
-- **Git.** Only the board's git user can read the push token. Agents never commit or push, and sensitive files (scripts, workflows) wait for your approval.
-- The container drops all capabilities except six, sets `no-new-privileges`, and has process and memory limits. The dashboard listens on `127.0.0.1` only.
+- **Git.** The push token is in a container of its own, which only takes one reviewed commit at a time. Agents never commit or push, and sensitive files (scripts, workflows) wait for your approval.
+- **Three containers.** `dmaos` (board and agents) has no network and no token. `dmaos-push` has the token and no agents. `dmaos-dashboard` has the web page on `127.0.0.1` and nothing else.
+- **Read-only.** Nothing in a running container can change the board's code, not even root. The board's container drops all capabilities except six, sets `no-new-privileges`, and has process and memory limits.
 - On your PC, the `agent/` folder's settings switch off Claude Code's own file and shell tools, so agents act only inside the container.
 
 ## Update
@@ -221,25 +222,26 @@ In the `DMAOS` folder:
 git pull
 docker compose up -d --build
 ```
-The container installs the new code at start-up and keeps your board, IDs, git settings and projects. They live in volumes.
+The new image has the new code; your board, IDs, git settings and projects live in volumes and stay. If `docker compose logs` says `not set up yet` after an update, run `docker compose run --rm setup` once: it moves your data over.
 
 ## Backup, stop and uninstall
 
 - **Stop:** `docker compose stop`. **Start again:** `docker compose start`.
-- **Remove the container but keep all data:** `docker compose down`.
+- **Remove the containers but keep all data:** `docker compose down`.
 - **Delete everything, including the board and your projects in the container:** `docker compose down -v`. This can't be undone. Push your project to GitHub first.
 - **Back up the volumes:** volumes aren't backups, and a Docker Desktop reset deletes them. Back up with:
   ```
-  docker run --rm -v dmaos-workspace:/w:ro -v dmaos-board:/b:ro -v dmaos-config:/c:ro -v dmaos-gitdata:/g:ro -v "${PWD}:/out" debian:bookworm-slim tar czf /out/dmaos-backup.tgz /w /b /c /g
+  docker run --rm -v dmaos-workspace:/w:ro -v dmaos-board:/b:ro -v dmaos-config:/c:ro -v dmaos-gitdata:/g:ro -v dmaos-owner:/o:ro -v dmaos-push:/p:ro -v "${PWD}:/out" debian:bookworm-slim tar czf /out/dmaos-backup.tgz /w /b /c /g /o /p
   ```
-  This writes `dmaos-backup.tgz` into the current folder. The four volumes always have these names (`docker volume ls`).
+  This writes `dmaos-backup.tgz` into the current folder. It contains your GitHub token: keep it private. The volumes always have these names (`docker volume ls`).
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
 | `port is already allocated` | Another program uses 4747. Start with another port: `DMAOS_PORT=4748 docker compose up -d` (PowerShell: `$env:DMAOS_PORT="4748"; docker compose up -d`). |
-| Setup says the URL or token is wrong | `docker exec -it dmaos board git setup --owner`: Enter keeps the saved answers; paste a new token. Then run `dmaos-setup` again. |
+| Setup says the URL or token is wrong | `docker compose run --rm setup token`: Enter keeps the saved answers; paste a new token. Then run `docker compose run --rm setup` again. |
+| The board is locked | The tripwire saw a break-in; the dashboard says what. Then: `docker compose run --rm setup unlock` with your owner credential. |
 | `no configuration file provided` | `docker compose` must run in the `DMAOS` folder. `docker exec -it dmaos …` works from anywhere. |
 | `/mcp` shows `dmaos` failed | Is Docker running? Is the container up (`docker ps` shows `dmaos`)? Did you start `claude` inside the `agent` folder? |
 | Claude Code says "API Usage Billing" but you have a plan | That's your Claude Code sign-in, not DMAOS. In Claude Code: `/logout`, then `/login` and choose your Claude subscription. |
@@ -274,11 +276,12 @@ real-project spec and its hidden tests are in [`tests/bench_project/`](tests/ben
 | [`docs/JOURNEY.md`](docs/JOURNEY.md) | how the project got here |
 | [`tests/benchmark_results.md`](tests/benchmark_results.md) | every benchmark run |
 
-- **Tests:** the suites in `tests/` run as root inside an installed container. They use throwaway folders under `/tmp` and never touch a live board:
+- **Tests:** the suites in `tests/` run in a throwaway container and never touch your board:
   ```
-  docker cp tests dmaos:/opt/dmaos-src/
-  docker exec dmaos sh /opt/dmaos-src/tests/test_mcp.sh
+  docker build --target tools -t dmaos-tools .
+  docker run --rm --init --network none --entrypoint sh -v "${PWD}:/src:ro" dmaos-tools -c "cp -r /src /tmp/t && cd /tmp/t && sh tests/test_v3.sh"
   ```
+  `sh tests/test_containers.sh` starts the real containers under throwaway names, attacks them as root and removes them.
 - **Without Docker,** for a quick look only: `python3 board.py --help`, the cooperative mode, with no identity enforcement.
 
 ## How it was built

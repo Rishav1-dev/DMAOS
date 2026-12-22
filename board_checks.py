@@ -109,6 +109,11 @@ def keep_check(con, a, me, tid):
 def cmd_check(con, a, me):
     tid = core.norm_id(a.task)
     core.need_task(core.all_tasks(con), tid)
+
+    def later(nums):
+        """In the transaction: the owner changed a check after the review. The tripwire (setup/meltdown.py) reads it."""
+        if me == "owner" and core.all_tasks(con)[tid]["status"] == "passed":
+            core.add_event(con, me, "check", tid, n=nums)
     if a.action == "dispute":
         return dispute_check(con, a, me, tid)
     if a.action == "keep":
@@ -133,6 +138,7 @@ def cmd_check(con, a, me):
             ok = 1 if me == "owner" else 0
             con.execute("INSERT INTO checks(task,n,text,cmd,approved,drafted_by,approved_by) VALUES(?,?,?,?,?,?,?)",
                         (tid, n, text[:300], cmdline, ok, me, "owner" if ok else None))
+            later([n])
         print("check %d added%s" % (n, "" if ok else " as a DRAFT: it runs only after the owner approves it "
                                                     "(board check approve %s %d --as owner)" % (tid, n)))
     elif a.action == "approve":
@@ -143,6 +149,7 @@ def cmd_check(con, a, me):
         with core.tx(con):
             for n in nums:
                 con.execute("UPDATE checks SET approved=1, approved_by=? WHERE task=? AND n=?", (me, tid, n))
+            later(nums)
         print("approved checks %s of %s" % (",".join(map(str, nums)), tid))
     elif a.action == "remove":
         nums = [int(x) for x in a.rest if x.isdigit()]

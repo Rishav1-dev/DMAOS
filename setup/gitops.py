@@ -9,6 +9,7 @@ Safety rules kept everywhere here:
     always with hooks off and no credential helper; the token is read only by askpass.sh as GIT_USER and never
     appears on a command line, in an error, a log or the output.
 """
+import contextlib
 import fnmatch
 import grp
 import hashlib
@@ -31,7 +32,9 @@ SENSITIVE_PATHS = [".githooks/", ".github/", ".gitattributes", ".gitmodules", "D
                    "Makefile", "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
                    "Pipfile.lock", "requirements*.txt", "Cargo.lock", "go.sum"]
 GIT = ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "core.fsmonitor=false",
-       "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"]
+       "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always",
+       # Git tidies up by itself now and then. Not in the background: there the tripwire cannot see who starts it.
+       "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
 PATTERN_RE = re.compile(r"[*?\[\]:]|^!")  # characters git would read as a pathspec pattern or magic
 KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}$")
 RUN_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -549,6 +552,8 @@ def sensitive_hits(files, patterns):
 # ------------------------------------------------------------------ commit, push, sync
 
 def auth_env(c):
+    if c.get("PUSH_SOCKET"):
+        return {}  # no token here
     ask = c.get("ASKPASS") or os.path.join(c["GIT_CONF_DIR"], "askpass.sh")
     if not os.path.isfile(ask):
         return {}
@@ -581,6 +586,22 @@ def same_repo(a, b):
     return norm(a) == norm(b)
 
 
+def near_fetch(c, br):
+    p = git(c, "fetch", "-q", "--prune", "origin", env=auth_env(c), check=False)
+    return "could not reach GitHub: %s" % err_text(c, p) if p.returncode else ""
+
+
+def near_push(c, br, remote):
+    "None (it is on GitHub), the word rejected, or a held result."
+    p = git(c, "push", "-q", "origin", "HEAD:refs/heads/%s" % br, env=auth_env(c), check=False)
+    if not p.returncode:
+        return None
+    text = err_text(c, p)
+    if "rejected]" in text or "non-fast-forward" in text or "fetch first" in text:
+        return "rejected"
+    return {"state": "held", "reason": "push failed: %s" % text}
+
+
 def shared_origin(c):
     """The shared folder's origin URL, read with an agent's rights (it is agent-writable)."""
     proj = c["PROJECT"]
@@ -590,15 +611,15 @@ def shared_origin(c):
 
 
 def attempt_push(c, key, man, s, message):
-    br, auth = s["BRANCH"], auth_env(c)
+    br, elsewhere = s["BRANCH"], bool(c.get("PUSH_SOCKET"))  # the token is in its own container
     if s.get("URL") and not same_repo(shared_origin(c), s["URL"]):  # safety guard: right folder, right repository
         return {"state": "held", "reason": "the project folder is not a clone of %s: board project add <name> "
                                            "--owner makes one" % s["URL"]}
     if s.get("URL"):
         git(c, "remote", "set-url", "origin", s["URL"], check=False)
-    p = git(c, "fetch", "-q", "--prune", "origin", env=auth, check=False)
-    if p.returncode:
-        return {"state": "held", "reason": "could not reach GitHub: %s" % err_text(c, p)}
+    bad = (far_fetch if elsewhere else near_fetch)(c, br)
+    if bad:
+        return {"state": "held", "reason": bad}
     remote = tip(c, br)
     files = man["files"]
     odd = sorted(f for f in files if PATTERN_RE.search(f))
@@ -638,14 +659,83 @@ def attempt_push(c, key, man, s, message):
     who = {"GIT_AUTHOR_NAME": s["NAME"], "GIT_AUTHOR_EMAIL": s["EMAIL"],
            "GIT_COMMITTER_NAME": s["NAME"], "GIT_COMMITTER_EMAIL": s["EMAIL"]}
     git(c, "commit", "-q", "--no-verify", "-m", message, env=who)
-    p = git(c, "push", "-q", "origin", "HEAD:refs/heads/%s" % br, env=auth, check=False)
-    if p.returncode:
-        text = err_text(c, p)
-        if "rejected]" in text or "non-fast-forward" in text or "fetch first" in text:
-            return "rejected"
-        return {"state": "held", "reason": "push failed: %s" % text}
+    res = (far_push if elsewhere else near_push)(c, br, remote)
+    if res:
+        return res
     full = git(c, "rev-parse", "HEAD").stdout.decode().strip()
     return {"state": "pushed", "hash": full[:7], "commit": full}
+
+
+def far(c, req, bundle=None, folder=None):
+    """One request to the token's container (setup/pushd.py), when the board has no token itself. -> (answer, bundle)"""
+    import pushd
+    try:
+        res, got = pushd.ask(c["PUSH_SOCKET"], dict(req, project=c["PUSH_NAME"]), bundle, folder)
+    except (OSError, ValueError) as e:
+        raise GitopsError("the container that holds the token does not answer (%s). On your PC, in the DMAOS folder: "
+                          "docker compose up -d" % e)
+    if not res.get("ok"):
+        raise GitopsError(redact(c, str(res.get("error") or "the token's container refused")))
+    return res, got
+
+
+@contextlib.contextmanager
+def handover(c):
+    """A folder for one bundle, readable by the git user."""
+    top = os.path.join(c["RUNS_DIR"], "sync-" + secrets.token_hex(8))
+    os.makedirs(top, 0o711)
+    try:
+        chown_tree(c, top, "GIT_USER")
+        yield top
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+
+
+def far_fetch(c, br):
+    """GitHub's main, brought as a bundle by the token's container -> an error text or ""."""
+    with handover(c) as top:
+        try:
+            res, bundle = far(c, {"op": "fetch", "have": tip(c, br)}, folder=top)
+            if bundle:
+                chown_tree(c, top, "GIT_USER")
+                git(c, "fetch", "-q", "--no-tags", bundle, "+refs/github/%s:refs/remotes/origin/%s" % (br, br))
+        except GitopsError as e:
+            return str(e)
+        return "" if tip(c, br) == res["tip"] else "main arrived incomplete from the token's container"
+
+
+def far_push(c, br, remote):
+    """Hands the one new commit over -> None (it is on GitHub), "rejected", or a held result."""
+    new = git(c, "rev-parse", "HEAD").stdout.decode().strip()
+    with handover(c) as top:
+        bundle = os.path.join(top, "main.bundle")
+        git(c, "bundle", "create", "-q", bundle, "refs/heads/%s" % br, *(["^" + remote] if remote else []))
+        try:
+            res, _ = far(c, {"op": "push", "tip": new}, bundle, top)
+        except GitopsError as e:
+            return {"state": "held", "reason": str(e)}
+    if res.get("state") == "rejected":
+        return "rejected"
+    if res.get("state") != "pushed":
+        return {"state": "held", "reason": redact(c, str(res.get("reason") or "the push was refused"))}
+    git(c, "update-ref", "refs/remotes/origin/%s" % br, new)
+    return None
+
+
+def first_copy(c):
+    """The board's own copy of the repository, when the token's container brings it."""
+    s = settings(c)
+    if not os.path.isdir(os.path.join(c["GIT_DIR"], ".git")):
+        os.makedirs(c["GIT_DIR"], 0o755, exist_ok=True)
+        chown_tree(c, c["GIT_DIR"], "GIT_USER")
+        git(c, "init", "-q", "-b", s["BRANCH"])
+        git(c, "remote", "add", "origin", s["URL"])
+    git(c, "remote", "set-url", "origin", s["URL"])
+    bad = far_fetch(c, s["BRANCH"])
+    if bad:
+        raise GitopsError(bad)
+    if tip(c, s["BRANCH"]):
+        git(c, "checkout", "-q", "-f", "-B", s["BRANCH"], tip(c, s["BRANCH"]))
 
 
 def sync_shared(c, commit):

@@ -7,6 +7,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; FROM="$(cd "$HERE/.." && pwd)"
 E=/etc/dmaos; DB=/var/lib/board/board.db; W=/tmp/quiet-test; F=0; G=/usr/lib/git-core/git-http-backend
 if [ "$(id -u)" != 0 ] || [ ! -e /.dockerenv ] || [ -e $E/board.env ] || [ ! -x $G ]; then echo "SKIP: needs root in a fresh throwaway container, and git"; exit 0; fi
 ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | tail -8; F=$((F+1)); fi; }
+no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | tail -8; F=$((F+1)); else echo "PASS  $1"; fi; }
 quiet() { sleep 0.7; if [ -e $E/LOCKDOWN ]; then echo "FAIL  no alarm: $1"; cat $E/LOCKDOWN; echo; F=$((F+1)); OWNER meltdown clear >/dev/null; sleep 1; else echo "PASS  no alarm: $1"; fi; }
 A() { u=$1; shift; runuser -u "$u" -- board "$@" 2>&1; }
 OWNER() { BOARD_OWNER_ID=$OWN board "$@" --as owner 2>&1; }
@@ -81,9 +82,43 @@ said=$(work one $DB /workspace/demo); sleep 2
 ok "the repository has the work" "$(git -C $W/git/alpha.git ls-tree --name-only main) $said" "one.py"
 ok "... committed under the owner's name" "$(git -C $W/git/alpha.git log -1 --format=%an main)" "^Owner$"
 quiet "claim, submit, test, pass, commit and push"
+id_of() { python3 -c "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT id FROM tasks WHERE title=? ORDER BY n DESC', (sys.argv[2],)).fetchone()[0])" "$DB" "$1"; }
+packs() { ls "$1"/objects/pack/*.pack 2>/dev/null | wc -l; }
+for g in /workspace/demo/.git /var/lib/dmaos/git/repo/.git; do  # every pass leaves a pack; above 50 git tidies up by itself
+  u=$(stat -c %U $g/objects); i=0
+  while [ "$(packs $g)" -le 52 ]; do i=$((i+1)); runuser -u "$u" -- sh -c "cd $g && echo pack-$i | git -c safe.directory='*' hash-object -w --stdin | git -c safe.directory='*' pack-objects -q objects/pack/pack" >/dev/null; done
+done; chgrp -R dmaos /workspace/demo/.git/objects; chmod -R g+rwX /workspace/demo/.git/objects
+said=$(work fifty $DB /workspace/demo | tr '\n' ' '); sleep 2
+ok "work reaches main while git tidies up after 50 passes" "$(git -C $W/git/alpha.git ls-tree --name-only main | tr '\n' ' ') $said" "fifty.py.*PUSHED"
+ok "... it did tidy up" "$([ "$(packs /workspace/demo/.git)" -lt 10 ] && echo tidy) $(packs /workspace/demo/.git)" "^tidy"
+ok "... and the shared folder follows" "$(git -c safe.directory='*' -C /workspace/demo rev-parse main)" "^$(git -C $W/git/alpha.git rev-parse main)$"; quiet "git tidies up by itself"
+OWNER add "Slow one" --files slow.py --approved >/dev/null; t=$(id_of "Slow one"); OWNER check add "$t" "slow" --cmd "sh -c 'sleep 3'" >/dev/null
+A agent1 claim "$t" >/dev/null; echo "x = 1" > /workspace/demo/slow.py; chown agent1:dmaos /workspace/demo/slow.py
+A agent1 submit "$t" --how "import it" --result "x is 1" > $W/slow.txt & sleep 1; board service restart --owner >/dev/null 2>&1; wait $!
+ok "a submit that runs while the owner restarts the service ends well" "$(cat $W/slow.txt)" "SUBMITTED\|Submitted\|submitted"; quiet "a restart during a submit"
+A agent2 test "$t" >/dev/null; A agent2 pass "$t" --close --example "import slow; print(slow.x) => 1" > $W/slow.txt & sleep 0.5; board service restart --owner >/dev/null 2>&1; wait $!
+ok "... and a pass" "$(cat $W/slow.txt)" "PUSHED"; quiet "a restart during a pass"
+OWNER module add M9 --paths nine >/dev/null; mkdir -p /workspace/demo/nine; chown agent1:dmaos /workspace/demo/nine; chmod 2775 /workspace/demo/nine
+for n in a b; do OWNER add "Nine $n" --files "nine/$n.py" --module M9 --approved >/dev/null; echo "x = 1" > "/workspace/demo/nine/$n.py"; chown agent1:dmaos "/workspace/demo/nine/$n.py"; done
+a=$(id_of "Nine a"); b=$(id_of "Nine b"); A agent1 claim "$a" >/dev/null; A agent1 submit "$a" --how "read it" --result "x is 1" >/dev/null
+A agent1 submit "$b" --how "read it" --result "x is 1" >/dev/null; A agent2 test M9 >/dev/null
+ok "one of two fails: the other one waits for it" "$(A agent2 fail M9 --tasks "$b" --reason "x must be 2" | tr '\n' ' ')" "PASSED $a"; no "... and is not on main yet" "$(git -C $W/git/alpha.git ls-tree -r --name-only main)" "nine/a.py"
+OWNER check add "$a" "later" --cmd "true" >/dev/null; quiet "the owner adds a check after the review"
+echo "x = 2" > /workspace/demo/nine/b.py; A agent1 claim "$b" >/dev/null; A agent1 submit "$b" --how "read it" --result "x is 2" >/dev/null; A agent2 test M9 >/dev/null
+A agent2 pass M9 --close --example "import nine.b; print(nine.b.x) => 2" > $W/nine.txt
+ok "... and goes to main with it" "$(git -C $W/git/alpha.git ls-tree -r --name-only main | tr '\n' ' ') $(tr '\n' ' ' < $W/nine.txt)" "nine/a.py nine/b.py.*PUSHED"; quiet "a check added after the review"
 
 echo; echo "== the owner's tools"
 ok "a third agent" "$(board agent add agent3 --owner 2>&1)$(A agent3 whoami)" "A3.*Verified"; quiet "agent add"
+for n in c d; do OWNER add "Twin $n" --files "twin$n.py" --approved >/dev/null; echo "x = 1" > "/workspace/demo/twin$n.py"; chown agent1:dmaos "/workspace/demo/twin$n.py"; done
+for n in c d; do t=$(id_of "Twin $n"); A agent1 claim "$t" >/dev/null; A agent1 submit "$t" --how "import it" --result "x is 1" >/dev/null; done
+A agent2 test "$(id_of "Twin c")" >/dev/null; A agent3 test "$(id_of "Twin d")" >/dev/null
+A agent2 pass "$(id_of "Twin c")" --close --example "import twinc; print(twinc.x) => 1" > $W/c.txt & P1=$!; A agent3 pass "$(id_of "Twin d")" --close --example "import twind; print(twind.x) => 1" > $W/d.txt; wait $P1
+ok "two reviewers pass at the same moment: both go to main" "$(git -C $W/git/alpha.git ls-tree --name-only main | tr '\n' ' ') $(cat $W/c.txt $W/d.txt | grep -c PUSHED)" "twinc.py twind.py *2$"; quiet "two passes at once"
+OWNER add "Gone soon" --files gone.py --approved >/dev/null; t=$(id_of "Gone soon"); OWNER check add "$t" "old" --cmd false >/dev/null; OWNER remove "$t" >/dev/null; OWNER add "Next one" --files next.py --approved >/dev/null
+ok "a new task never gets the number, and the checks, of a removed one" "was $t, now $(id_of "Next one"); $(OWNER check list "$(id_of "Next one")")" "No checks for"; OWNER remove "$(id_of "Next one")" >/dev/null
+printf 'hello \377\376' > $W/raw; A agent1 post "$(cat $W/raw)" >/dev/null; ok "a message with broken characters harms nothing" "$(A agent1 status)" "^[^c]*"; no_file=$(A agent2 status | grep -c "could not write"); ok "... the pages are still written" "$no_file" "^0$"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do A agent1 status > "$W/many$i.txt" & done; sleep 6; ok "too many commands at once: a clear word, no traceback" "$(cat $W/many*.txt | grep -c Traceback)" "^0$"; quiet "a bad message, a removed task, too many commands"
 ok "a new ID for A1" "$(BOARD_OWNER_ID=$OWN board agent new-id A1 --owner 2>&1)$(A agent1 whoami)" "A1.*Verified"; quiet "agent new-id"
 ok "... only with the owner credential" "$(BOARD_OWNER_ID=wrong board agent new-id A1 --owner 2>&1)$(A agent1 whoami)" "REFUSED: only the owner.*\|A1.*Verified"; quiet "a refused new-id"
 board agent list >/dev/null 2>&1; board agent failures >/dev/null 2>&1; OWNER status >/dev/null; board status >/dev/null 2>&1; OWNER plan show >/dev/null; OWNER push list >/dev/null
@@ -112,9 +147,10 @@ board service stop --owner >/dev/null 2>&1   # an install from before the shared
 python3 - $E/identities.db "$DB" <<'EOF'
 import os, sqlite3, sys
 con = sqlite3.connect(sys.argv[2]); con.execute("ATTACH ? AS ids", (sys.argv[1],))
-for t in ("identities", "issued"): con.execute("CREATE TABLE %s AS SELECT * FROM ids.%s" % (t, t))
+for t in ("identities", "issued"): con.execute("DROP TABLE IF EXISTS main.%s" % t); con.execute("CREATE TABLE main.%s AS SELECT * FROM ids.%s" % (t, t))
 con.commit(); con.close(); os.unlink(sys.argv[1])
 EOF
+ok "(the list of the newer install is really gone)" "$(ls $E/identities.db 2>&1)" "No such file"
 chown -R boardsvc:boardsvc /var/lib/board; board service start --owner >/dev/null 2>&1; sleep 1
 ok "an older install moves over at the start of the service" "$({ A agent1 whoami; A agent4 whoami; OWNER whoami; } | grep -c Verified) $(ls $E/identities.db)" "^3 $E/identities.db"; quiet "the move to one list"
 echo '# changed' >> $W/src/board_help.py

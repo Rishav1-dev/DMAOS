@@ -6,6 +6,7 @@ owner's `board project add|switch|list` run it as root (the CLI part of this fil
 
   /etc/dmaos/projects/<NAME>/project.env   PROJECT, BOARD_DB, BOARD_OUT, GIT_DIR, GIT_CONF_DIR, RUNS_DIR, HELD_DIR
   /etc/dmaos/active                         the active project's name
+(with compose: STATE_DIR in board.env instead of /etc/dmaos, and the tokens in a container of their own, pushd.py)
 Today's board becomes the default project in place (its paths do not move).
 """
 import os
@@ -33,7 +34,7 @@ def read_env(path):
 
 def load(conf_path):
     c = read_env(conf_path)
-    c["IDENTITIES"] = os.path.join(os.path.dirname(os.path.abspath(conf_path)), "identities.db")
+    c["IDENTITIES"] = os.path.join(c.get("STATE_DIR") or os.path.dirname(os.path.abspath(conf_path)), "identities.db")
     c.setdefault("PROJECTS_CONF", "/etc/dmaos/projects")
     c.setdefault("ACTIVE_FILE", "/etc/dmaos/active")
     c.setdefault("PROJECTS_DATA", "/var/lib/board/projects")
@@ -241,9 +242,45 @@ def user_ids(c, key, default):
     return p.pw_uid, p.pw_gid
 
 
-def set_group_write(path, on):
+def as_group(path, *cmd):
+    """Runs chmod as the folder's own group: the container has no CAP_FSETID, so from root alone every chmod silently takes
+    away the setgid bit, and then a new file of one agent no longer belongs to all of them."""
     import subprocess
-    subprocess.run(["chmod", "-R", "g+w" if on else "g-w", path], check=True)
+    me = ["setpriv", "--regid", str(os.stat(path).st_gid), "--clear-groups", "--"] if os.geteuid() == 0 else []
+    subprocess.run(me + list(cmd), check=True)
+
+
+def set_group_write(path, on):
+    as_group(path, "chmod", "-R", "g+w" if on else "g-w", path)
+    as_group(path, "find", path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+")  # also what lost it before
+
+
+def here_only(c, words):
+    """With compose the token is typed in the setup container, never in the board's (there this folder is empty)."""
+    if c.get("PUSH_SOCKET") and not os.path.isdir(os.path.join(c.get("PUSH_DIR", ""), "projects")):
+        raise ProjectError("not from in here, the token never comes into this container. On your PC, in the DMAOS "
+                           "folder: docker compose run --rm setup %s" % words)
+
+
+def far_conf(c, name):
+    """What gitops needs to ask the token's container about this project."""
+    return dict(c, PUSH_NAME=name, **{k: v for k, v in project(c, name).items() if k in KEYS})
+
+
+def cmd_save_token(c, a):
+    """setup.sh, in the setup container: the active project's address and, on stdin, its token (empty: keep it)."""
+    import pushd
+    pushd.save(c["PUSH_DIR"], active(c), a.name, sys.stdin.read().strip(), (user_ids(c, "GIT_USER", "gitsvc") or [None])[0])
+    return 0
+
+
+def cmd_first_copy(c, a):
+    import gitops
+    try:
+        gitops.first_copy(far_conf(c, active(c)))
+    except gitops.GitopsError as e:
+        raise ProjectError(str(e))
+    return 0
 
 
 def cmd_add(c, a):
@@ -252,6 +289,8 @@ def cmd_add(c, a):
     sys.path.insert(0, HERE)
     import gitops
     name, yes = a.name, a.yes
+    if yes:
+        here_only(c, "project " + name)
     if not valid(name):
         raise ProjectError("project names are lowercase letters, digits and -, up to 40 (not %r)" % name)
     active(c)  # migrates today's board first, so it is never lost
@@ -290,6 +329,8 @@ def cmd_add(c, a):
     try:
         add_steps(c, name, np, cur, url, token, gname, gmail, gitops)
     except BaseException as e:  # a typo in the URL or a bad token must not leave half a project behind
+        if c.get("PUSH_SOCKET"):
+            made.append(os.path.join(c["PUSH_DIR"], "projects", name))
         for d in made:
             shutil.rmtree(d, ignore_errors=True)
         raise ProjectError("nothing was added (%s)" % str(e).strip().splitlines()[-1][:300] if str(e).strip() else
@@ -306,7 +347,11 @@ def add_steps(c, name, np, cur, url, token, gname, gmail, gitops):
     os.makedirs(np["GIT_CONF_DIR"], 0o750, exist_ok=True)
     write_atomic(os.path.join(np["GIT_CONF_DIR"], "settings"),
                  "# no secrets here (the token is in ./token)\nURL=%s\nNAME=%s\nEMAIL=%s\nBRANCH=main\n" % (url, gname, gmail))
-    write_atomic(os.path.join(np["GIT_CONF_DIR"], "token"), token + "\n", 0o600)
+    if c.get("PUSH_SOCKET"):
+        import pushd
+        pushd.save(c["PUSH_DIR"], name, url, token, gitu and gitu[0])
+    else:
+        write_atomic(os.path.join(np["GIT_CONF_DIR"], "token"), token + "\n", 0o600)
     shutil.copy(os.path.join(HERE, "askpass.sh"), os.path.join(np["GIT_CONF_DIR"], "askpass.sh"))
     os.chmod(os.path.join(np["GIT_CONF_DIR"], "askpass.sh"), 0o750)
     for d, mode in ((os.path.dirname(np["GIT_DIR"]), 0o700), (np["RUNS_DIR"], 0o711), (np["HELD_DIR"], 0o700)):
@@ -314,12 +359,16 @@ def add_steps(c, name, np, cur, url, token, gname, gmail, gitops):
         os.chmod(d, mode)
     os.chmod(os.path.dirname(os.path.dirname(np["GIT_DIR"])), 0o711)
     if gitu:
-        os.chown(os.path.join(np["GIT_CONF_DIR"], "token"), gitu[0], gitu[1])
+        if not c.get("PUSH_SOCKET"):
+            os.chown(os.path.join(np["GIT_CONF_DIR"], "token"), gitu[0], gitu[1])
         os.chown(np["GIT_CONF_DIR"], 0, gitu[1])
         os.chown(os.path.join(np["GIT_CONF_DIR"], "askpass.sh"), 0, gitu[1])
         os.chown(os.path.dirname(np["GIT_DIR"]), gitu[0], gitu[1])
     gc = dict(c, **{k: np[k] for k in KEYS})
-    gitops.run(gc, "GIT_USER", gitops.GIT + ["clone", "-q", url, np["GIT_DIR"]], cwd="/", env=gitops.auth_env(gc))
+    if c.get("PUSH_SOCKET"):
+        gitops.first_copy(dict(gc, PUSH_NAME=name))
+    else:
+        gitops.run(gc, "GIT_USER", gitops.GIT + ["clone", "-q", url, np["GIT_DIR"]], cwd="/", env=gitops.auth_env(gc))
     # the shared folder: a local clone of the board's copy, origin pointing at the repository
     # git refuses to read another user's repository unless a config FILE allows it (its helper drops -c): only this one
     import tempfile
@@ -331,8 +380,7 @@ def add_steps(c, name, np, cur, url, token, gname, gmail, gitops):
     subprocess.run(["git", "-C", np["PROJECT"], "remote", "set-url", "origin", url], check=True)
     pg = c.get("PROJECT_GROUP", "dmaos")
     subprocess.run(["chgrp", "-R", pg, np["PROJECT"]], check=True)
-    subprocess.run(["chmod", "-R", "g+rX,o-rwx", np["PROJECT"]], check=True)  # sandbox (checks) must not read it
-    subprocess.run(["find", np["PROJECT"], "-type", "d", "-exec", "chmod", "g+s", "{}", "+"], check=True)
+    as_group(np["PROJECT"], "chmod", "-R", "g+rX,o-rwx", np["PROJECT"])  # sandbox (checks) must not read it
     set_group_write(np["PROJECT"], False)  # frozen until switched to
     # its board: fresh tables. Who is who stands in the one list of all projects
     os.makedirs(os.path.dirname(np["BOARD_DB"]), 0o700, exist_ok=True)
@@ -447,6 +495,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
     sub.add_parser("env")
+    sub.add_parser("first-copy")  # these two: setup.sh in the setup container
+    sub.add_parser("save-token").add_argument("name", metavar="URL")
     s = sub.add_parser("add")
     s.add_argument("name")
     s.add_argument("--url", default="")
@@ -462,7 +512,8 @@ def main(argv=None):
         return 1
     c = load(a.conf)
     try:
-        return {"list": cmd_list, "env": cmd_env, "add": cmd_add, "switch": cmd_switch}[a.cmd](c, a)
+        return {"list": cmd_list, "env": cmd_env, "add": cmd_add, "switch": cmd_switch, "first-copy": cmd_first_copy,
+                "save-token": cmd_save_token}[a.cmd](c, a)
     except Exception as e:  # noqa: BLE001  the owner gets one plain line, never a traceback
         print("REFUSED: %s" % e)
         return 1

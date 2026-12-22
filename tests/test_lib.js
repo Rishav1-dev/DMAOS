@@ -130,4 +130,11 @@ t('lockScreen: facts and the unlock command, escaped', () => {
   for (const x of ['Board locked', 'a &lt;b&gt;program', 'agent1 (uid 2001)', '7, started by 6', 'board meltdown clear --owner']) assert.ok(h.includes(x), x);
   assert.ok(!h.includes('<b>') && !h.includes('Command'));
 });
+t('stopped: silent while the board writes, else when it was last seen and what to do', () => {
+  assert.strictEqual(L.stopped({ tz_minutes: 0 }), '');                      // the board's own page (no container of its own)
+  assert.strictEqual(L.stopped({ board: { alive: true, seen: 5 } }), '');
+  assert.match(L.stopped({ tz_minutes: 0, board: { alive: false, seen: 50400 } }), /stopped.*14:00.*docker compose up -d/);
+  assert.match(L.stopped({ board: { alive: false, seen: null } }), /docker compose run --rm setup/);
+});
+
 console.log('\n' + n + ' checks passed');

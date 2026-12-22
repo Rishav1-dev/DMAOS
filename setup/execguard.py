@@ -26,7 +26,7 @@ RET_ALLOW, RET_KILL, RET_USER_NOTIF = 0x7FFF0000, 0x80000000, 0x7FC00000
 LD_W_ABS, JEQ_K, JGE_K, RET_K = 0x20, 0x15, 0x35, 0x06
 PR_SET_NO_NEW_PRIVS, SET_MODE_FILTER, NEW_LISTENER = 38, 1, 8
 NOTIF_RECV, NOTIF_SEND = 0xC0502100, 0xC0182101
-GO_ON, EPERM = 1, 1
+GO_ON, EPERM, ENOENT = 1, 1, 2
 
 
 class Fprog(ctypes.Structure):
@@ -88,30 +88,31 @@ class Guard:
                 except OSError:
                     continue  # it died while it waited
                 nid, pid, _, nr, _, _, *args = struct.unpack("=QIIiIQ6Q", buf)
-                ok = self._ask(pid, nr, args)
+                no = self._ask(pid, nr, args)
                 try:
-                    fcntl.ioctl(fd, NOTIF_SEND, struct.pack("=QqiI", nid, 0, 0 if ok else -EPERM, GO_ON if ok else 0))
+                    fcntl.ioctl(fd, NOTIF_SEND, struct.pack("=QqiI", nid, 0, -no, 0 if no else GO_ON))
                 except OSError:
                     pass
         finally:
             os.close(fd)  # without a judge every further start fails (ENOSYS)
 
     def _ask(self, pid, nr, args):
+        """0: it may start; else the error the program gets instead."""
         if not self.started:  # the service's own start: an absolute path the service wrote
             self.started = True
-            return True
+            return 0
         try:
             path, argv = self._read(pid, nr, args)
         except (OSError, ValueError):
             path, argv = "?", []
         else:
-            if path.startswith("/") and not os.path.exists(path):
-                return True  # a search along PATH: the kernel says "no such file"
+            if path.startswith("/") and not os.path.lexists(path) and not os.path.realpath(path).startswith(("/proc/", "/dev/")):
+                return ENOENT  # a search along PATH. A name in /proc or /dev means another file to that program than to us
         real = os.path.realpath(path) if path.startswith("/") else path
         if self.allowed(real, argv):
-            return True
+            return 0
         self.breach(pid, real, argv)
-        return False
+        return EPERM
 
     def _read(self, pid, nr, args):
         """The path and arguments the process passed, from its memory. As that user: root has no ptrace right here."""

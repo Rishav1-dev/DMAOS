@@ -6,6 +6,7 @@ service (setup/gitops.py over the git socket, BOARD_GIT); boardsvc never holds t
 shared folder. Tests set BOARD_GIT_LOCAL=1 (and BOARD_GIT_CONF) to run gitops in this process instead.
 """
 import argparse
+import board_help
 import json
 import os
 import re
@@ -244,7 +245,7 @@ def notice(argv_cmd):
             return None
     except core.Refuse:
         return None
-    return "Git is not set up: board git setup --owner (until then the board merges reviewed work into its own main copy; nothing reaches GitHub)"
+    return "Git is not set up: " + board_help.on_pc("board git setup --owner") + " (until then the board merges reviewed work into its own main copy; nothing reaches GitHub)"
 
 
 def merge_local(con, me, ids, mod, close=None):
@@ -368,7 +369,7 @@ def cmd_push(con, a, me):
 def banner(con):
     """First lines of board status for the owner."""
     if os.environ.get("BOARD_HARDENED") == "1" and not enabled():
-        return ["Git is not set up: board git setup --owner"]
+        return ["Git is not set up: " + board_help.on_pc("board git setup --owner")]
     return []
 
 

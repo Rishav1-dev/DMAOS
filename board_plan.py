@@ -901,7 +901,7 @@ def cmd_split(con, a, me):
         to = core.norm_id(a.to) if a.to else (idle_agents(con, me) or [None])[0] or soonest_free(con, me)
         if not to or to == me:
             raise core.Refuse("no other agent is here; name one with --to A2")
-        n = con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0]
+        n = core.last_n(con)
         made = []
         parts = _give(con, t, pieces) if planned(t) else [(t["brief"] or "", t["spec"] or "", None)] * len(pieces)
         for p, (text, spec, inner) in zip(pieces[1:], parts[1:]):

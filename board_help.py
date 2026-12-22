@@ -4,7 +4,21 @@ One table per audience, so the owner never has to remember a command. The owner 
 update, check-walls) are run by the board client (/usr/local/bin/board) as root in the Docker Desktop Exec tab; the
 board only knows their names, so it can list them and refuse them anywhere else.
 """
+import os
+
 core = None  # the running board module (board.py)
+
+# With compose these run in the setup container: the board's own one can write neither the token nor the switch nor code.
+SETUP = {"board git setup --owner": "token", "board project add NAME --owner": "project NAME",
+         "board meltdown on|off --owner": "meltdown on|off", "board meltdown clear --owner": "unlock"}
+ON_PC = "docker compose run --rm setup "
+
+
+def on_pc(command):
+    """The command as this install knows it: a container made by hand has no setup container."""
+    if command in SETUP and os.environ.get("BOARD_SETUP_PC") == "1":
+        return ON_PC + SETUP[command]
+    return command
 
 OWNER_CMDS = ("agent", "service", "update", "check-walls", "git", "project")
 REFUSAL = "owner command: run it as root in the Docker Desktop Exec tab"
@@ -117,6 +131,10 @@ def cmd_help(con, a, me):
         print("board help --agent   commands for agents")
         return
     head, rows = (OWNER_HEAD, OWNER_HELP) if owner else (AGENT_HEAD, AGENT_HELP)
+    rows = [(on_pc(c), what) for c, what in rows if not (c == "board update --owner" and on_pc("board git setup --owner").startswith(ON_PC))]
+    if owner and any(c.startswith(ON_PC) for c, _ in rows):
+        rows += [(ON_PC + "owner-id", "a new owner credential (the old one stops working at once)")]
+        head += "\nThe lines with docker compose: on your PC, in the DMAOS folder. Update: git pull; docker compose up -d --build"
     print(head)
     width = max(len(c) for c, _ in rows)
     for c, what in rows:

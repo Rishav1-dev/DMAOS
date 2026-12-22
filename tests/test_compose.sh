@@ -1,6 +1,7 @@
 #!/bin/sh
 # Tests for the one-command install: compose.yaml, Dockerfile, .dockerignore, docker/entrypoint.sh,
-# docker/dmaos-setup.sh and setup.sh project-clone. Throwaway folders under /tmp only; nothing is built or started.
+# docker/dmaos-setup.sh and setup.sh project-clone. Throwaway folders under /tmp only; nothing is built or started
+# (tests/test_containers.sh does that, on the PC).
 #   sh tests/test_compose.sh [files|entry|clone]
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -14,36 +15,51 @@ want() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
 
 if want files; then
   echo "== files: compose.yaml, Dockerfile, .dockerignore"
+  # one service's own lines, with the shared ones it takes over
   Y=$(cat $SRC/compose.yaml 2>&1)
-  ok "one service, dmaos" "$Y" "^  dmaos:$"
-  ok "... named dmaos (agent/.mcp.json points at it)" "$Y" "container_name: dmaos$"
-  ok "... restarts with Docker" "$Y" "restart: unless-stopped"
-  ok "no new privileges" "$Y" "no-new-privileges:true"
-  ok "all capabilities dropped" "$Y" "cap_drop: \[ALL\]"
-  ok "only the six the board needs" "$Y" "cap_add: \[CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL\]"
-  ok "process limit" "$Y" "pids_limit: 512"
-  ok "memory limit" "$Y" "mem_limit: 8g"
-  ok "dashboard only on this PC, port changeable" "$Y" '"127.0.0.1:${DMAOS_PORT:-4747}:4747"'
-  for v in workspace:/workspace board:/var/lib/board config:/etc/dmaos gitdata:/var/lib/dmaos; do
-    ok "volume $v" "$Y" "      - $v$"
+  svc() { sed -n '/^x-every/,/^x-small/p' $SRC/compose.yaml; sed -n "/^  $1:\$/,/^  [a-z]*:\$/p" $SRC/compose.yaml; }
+  B=$(svc dmaos); P=$(svc push); D=$(svc dashboard); U=$(svc setup)
+  for x in "read_only: true" "cap_drop: \[ALL\]" "no-new-privileges:true" "init: true" "restart: unless-stopped"; do ok "every container: $x" "$(sed -n '/^x-every/,/^x-small/p' $SRC/compose.yaml)" "$x"; done
+  ok "... and every service takes that over" "$(grep -c '<<: \*every\|<<: \*small' $SRC/compose.yaml)" "^5$"
+  ok "the board is named dmaos (agent/.mcp.json points at it)" "$B" "container_name: dmaos$"
+  ok "the board has no network" "$B" 'network_mode: "${DMAOS_BOARD_NETWORK:-none}"'
+  no "... and no port" "$B" "ports:"
+  no "... and nothing of the token's volume" "$B" "push:/"
+  ok "... your switch and key: read only" "$B" "owner:/etc/dmaos:ro"
+  ok "... only the six rights it needs" "$B" "cap_add: \[CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL\]"
+  ok "... process limit" "$B" "pids_limit: 512"
+  ok "... memory limit" "$B" "mem_limit: 8g"
+  ok "... per-user process cap: nproc 100 (an agent cannot fork-bomb the container)" "$B" "nproc: { soft: 100, hard: 100 }"
+  for v in workspace:/workspace board:/var/lib/board config:/var/lib/dmaos-state gitdata:/var/lib/dmaos homes:/home logs:/var/log/dmaos view:/var/lib/dmaos-view; do
+    ok "volume $v" "$B" "      - $v$"
   done
-  for v in workspace board config gitdata; do
+  ok "the push container holds the token, not as root" "$P" 'user: "2400:2400"'
+  ok "... in its own volume" "$P" "push:/var/lib/dmaos-push"
+  for x in workspace: board: config: owner: view: ports:; do no "... and gets no $x" "$P" "      - $x\|^    $x"; done
+  ok "the dashboard is only on this PC, port changeable" "$D" '"127.0.0.1:${DMAOS_PORT:-4747}:4747"'
+  ok "... reads the board's data and cannot write it, not as root" "$D" "view:/var/lib/dmaos-view:ro"
+  ok "... as an ordinary user" "$D" 'user: "2100:2100"'
+  for x in workspace: board: config: owner: push: link:; do no "... and gets no $x" "$D" "      - $x"; done
+  no "neither has any right of root" "$P$D" "cap_add"
+  ok "the two are on networks of their own" "$P" "networks: \[github\]"
+  ok "... each" "$D" "networks: \[dashboard\]"
+  ok "the setup runs only when the owner starts it" "$U" 'profiles: \[setup\]'
+  ok "... and has no network either" "$U" "network_mode: none"
+  for v in workspace board config gitdata homes logs view link owner push; do
     ok "volume $v has a fixed name, dmaos-$v (never the folder-based dmaos_$v of a hand-made container)" "$Y" "^    name: dmaos-$v$"
   done
-  ok "an init process reaps zombies (pid 1 is docker-init)" "$Y" "^    init: true$"
-  ok "per-user process cap: nproc 100 (an agent cannot fork-bomb the container)" "$Y" "nproc: { soft: 100, hard: 100 }"
   ok "the project folder for a fresh install" "$Y" "PROJECT: /workspace/project"
   ok "the dashboard files outside the project" "$Y" "BOARD_OUT: /var/lib/board/out"
   ok "the container name for the help text" "$Y" "CONTAINER_NAME: dmaos"
-  no "no Docker socket in the container" "$Y" "docker.sock"
+  no "no Docker socket in any container" "$Y" "docker.sock"
   no "not privileged" "$Y" "privileged: true"
   D=$(cat $SRC/Dockerfile 2>&1)
   ok "Debian 12 slim" "$D" "^FROM debian:bookworm-slim"
   ok "the board's tools" "$D" "python3 git ca-certificates procps passwd util-linux"
   ok "Node for JavaScript projects, more by build argument" "$D" 'nodejs npm $EXTRA_PACKAGES'
-  ok "the board code in the image is root only (agents cannot read it)" "$D" "chmod -R go-rwx /opt/dmaos-src"
+  ok "users and code become part of the image" "$D" "setup/setup.sh image"
   ok "the start-up script" "$D" 'ENTRYPOINT \["/usr/local/sbin/dmaos-entrypoint"\]'
-  ok "the one-time setup command" "$D" "/usr/local/sbin/dmaos-setup"
+  ok "the setup command" "$D" "/usr/local/sbin/dmaos-setup"
   no "no desktop-commander (agents use DMAOS's own MCP server)" "$D" "desktop-commander"
   I=$(cat $SRC/.dockerignore 2>&1)
   for x in "tests/" "docs/" "vscode/" "agent/" "state.json" "board.html" "TASKS.md" "\.git" "__pycache__"; do
@@ -54,24 +70,22 @@ if want files; then
 fi
 
 if want entry; then
-  echo "== entry: what the container does at every start"
-  rm -rf $T; mkdir -p $T/src/setup $T/etc $T/code
-  printf '#!/bin/sh\necho "SETUP $* PROJECT=$PROJECT AGENTS=${AGENTS:-}" >> %s/calls\n' $T > $T/src/setup/setup.sh
-  E() { env DMAOS_CONFDIR=$T/etc DMAOS_SRC=$T/src DMAOS_ENTRY_WAIT=0 PROJECT=/workspace/project sh $SRC/docker/entrypoint.sh 2>&1; }
+  echo "== entry: what the board's container does at every start, and the setup command"
+  rm -rf $T; mkdir -p $T/code/setup $T/etc
+  printf '#!/bin/sh\necho "SETUP $*" >> %s/calls\n' $T > $T/code/setup/setup.sh
+  E() { env DMAOS_CONFDIR=$T/etc DMAOS_SETUP=$T/code/setup/setup.sh DMAOS_ENTRY_WAIT=0 sh $SRC/docker/entrypoint.sh 2>&1; }
   out=$(E)
-  ok "not set up yet: it says the one command to run" "$out" "docker compose exec -it dmaos dmaos-setup"
-  ok "... and changes nothing" "$(cat $T/calls 2>&1)" "No such file"
-  printf 'PROJECT=/workspace/project\nCODE=%s/code\nAGENTS=agent1 agent2 agent3\n' $T > $T/etc/board.env
+  ok "not set up yet: it says the one command to run" "$out" "docker compose run --rm setup"
+  ok "... and starts nothing" "$(cat $T/calls 2>&1)" "No such file"
+  : > $T/etc/ready
   E >/dev/null
-  ok "set up, code installed: it refreshes the code from the image, then starts" "$(cat $T/calls)" "SETUP update --yes.*
-SETUP start --yes"
-  rm -f $T/calls; rm -rf $T/code
-  E >/dev/null
-  ok "set up, container recreated: it reinstalls from the volumes, then starts" "$(cat $T/calls)" "SETUP install --yes.*
-SETUP start --yes"
-  ok "... keeping every agent it had" "$(head -1 $T/calls)" "AGENTS=agent1 agent2 agent3"
-  S=$(cat $SRC/docker/dmaos-setup.sh 2>&1)
-  ok "dmaos-setup installs and clones the project folder in one go (the owner credential comes last)" "$S" 'CLONE_PROJECT=1 sh "$SRC/setup/setup.sh" install --yes'
+  ok "set up: it only starts the service (the code is in the image)" "$(cat $T/calls)" "^SETUP start --yes$"
+  U() { rm -f $T/calls; env DMAOS_CODE=$T/code sh $SRC/docker/dmaos-setup.sh "$@" 2>&1; cat $T/calls 2>/dev/null; }
+  ok "setup: the first install" "$(U)" "SETUP install --yes"
+  ok "setup token" "$(U token)" "SETUP git-setup --yes"
+  ok "setup owner-id" "$(U owner-id)" "SETUP regen owner --yes"
+  ok "setup project without a name" "$(U project)" "usage: .*project NAME"
+  ok "anything else: the list of commands" "$(U nonsense)" "unlock  *after a meltdown"
 fi
 
 if want clone; then

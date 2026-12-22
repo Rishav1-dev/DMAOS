@@ -26,10 +26,13 @@ agent session (Claude Code, as Linux user agent2)
 - **Who the caller is comes from the kernel.** An agent never sees or types its ID. A flag like `--as A1` can't
   change who an agent is.
 - **The owner is root plus a credential.** The owner runs `docker exec ... board ... --owner` as root, and the
-  client asks for the owner credential without showing it.
+  client asks for the owner credential without showing it. Token, unlock, switch and a new credential go through the
+  setup container (`docker compose run --rm setup ...`), because the board's container cannot write them.
 - **Agent code never runs with the board's rights.** Checks run as `sandbox`, which can't read the board, the
   IDs, the token or the project folder.
-- **Only `gitsvc` can read the push token**, and only `gitops.py` runs as `gitsvc`.
+- **The push token is not in the board's container.** `setup/pushd.py` holds it in the container `dmaos-push` and takes
+  one kind of push: exactly one commit on top of main. `gitops.py` hands it over as a bundle on a socket only root reaches.
+- **Nothing in a running container can change the code**, root included: the file systems are read-only.
 
 ## 2. The board files and how they fit together
 
@@ -62,7 +65,9 @@ change what runs.
 | `board_git.py` | ~370 | Board side of git: held bytes, merge into the board's main copy, push policy, gated pushes |
 | `board_help.py` | ~130 | `board help --agent` / `--owner`, "did you mean" for mistyped commands |
 | `board_switch.py` | | Several projects: pause, resume, switch notice |
-| `board_web.py`, `dashboard/` | | Read-only dashboard on port 4747 |
+| `board_web.py` | | Collects the dashboard's data; with compose it writes them to a volume (`serve --view`) |
+| `board_view.py`, `dashboard/` | | The web page on port 4747: reads that volume, imports nothing of the board |
+| `setup/pushd.py` | | The push container's program: fetch main, push one commit, halt |
 
 **Load order** (set in `board_v3.register`, called from `board.py` through `board_extra`):
 
@@ -90,11 +95,14 @@ function. Only `board_who` is imported by name (`from board_who import trunc`), 
 |---|---|---|
 | `/var/lib/board/board.db` | SQLite (WAL), see the tables below | `boardsvc` |
 | `/var/lib/board/backup/` | signed state copy; refills an emptied board (`restore()`) | `boardsvc` |
-| `/etc/dmaos/` | config (`board.env`), hidden IDs, git settings, project registry | root, some files `gitsvc` |
+| `/var/lib/dmaos-state/` | hidden IDs, `identities.db`, the lock and its evidence, git settings, project registry | root, some files `boardsvc` or `gitsvc` |
+| `/etc/dmaos/` | config and switch (`board.env`), the public half of the owner's key; read-only here | written only by the setup container |
+| `/var/lib/dmaos-push/` | the token per project, GitHub's main, `push.log` | only in the push container (`gitsvc`) |
 | `/var/lib/dmaos/` | the board's main copy, test copies (`runs/`), held bytes (`held/`) | `boardsvc`, `gitsvc` |
 | `/workspace/<project>` | the shared project folder (`drwxrws---`, group `dmaos`) | agents and the owner; not `sandbox` |
 
-With compose, each of these is a named Docker volume. Recreating the container loses nothing.
+Each of these is a named Docker volume. Recreating the containers loses nothing. A container made by hand has no
+`STATE_DIR` in `board.env`: everything of the first three rows after the database is then under `/etc/dmaos/`.
 
 **Tables:**
 
@@ -118,8 +126,16 @@ With compose, each of these is a named Docker volume. Recreating the container l
 
 ## 4. Tests
 
-Every suite is a shell script, run as `sh tests/test_X.sh`. It uses a temporary board and never touches an
-installed one. Run them as root inside an installed container, as the README's "For developers" section shows.
+Every suite is a shell script. It uses a temporary board and never touches an installed one. Run it as root in a
+throwaway container, on a copy of the repository:
+
+```
+docker build --target tools -t dmaos-tools .
+docker run --rm --init --network none --entrypoint sh -v "${PWD}:/src:ro" dmaos-tools -c "cp -r /src /tmp/t && cd /tmp/t && sh tests/test_v3.sh"
+```
+
+`test_containers.sh` is the one that runs on the PC: it starts the real containers under throwaway names and volumes,
+with a stand-in for GitHub, attacks them as root and removes them again.
 
 | Suite | Covers |
 |---|---|
@@ -133,6 +149,7 @@ installed one. Run them as root inside an installed container, as the README's "
 | `test_owner_cmds.sh` | Help, the client's root commands, `setup.sh` checks (3 checks need an installed throwaway) |
 | `test_projects.sh` | Several projects and switching |
 | `test_compose.sh` | The one-command install files |
+| `test_containers.sh` | The three containers for real: setup, work up to the push, root's limits, a break-in, the unlock from the PC |
 | `test_web.sh`, `test_usage.sh`, `test_guard.sh`, `test_hook.sh` | Dashboard diffs, the usage log, the commit guard, the pre-commit hook |
 
 **The real-project benchmark** (`tests/bench_project/dungeon2/`) is a spec and 52 hidden acceptance tests. Agents
@@ -148,4 +165,6 @@ build the project on a separate test install, then the hidden tests score it. Th
 | `setup/setup.sh start` / `restart` | Start the service. Also closes the project folder to other users |
 | `board check-walls` | Checks every wall (agents can't read the board, the IDs or each other; `sandbox` can't read the project). `0 failed` is the goal |
 
-The code runs from `/opt/dmaos`. Its source is the root-only volume `/opt/dmaos-src`. Agents can't read or change either.
+With compose the image is built with `setup/setup.sh image`, and an update is a new image; `update` refuses there. The code
+runs from `/opt/dmaos`. Agents can't read it, and in the compose containers nobody can change it.
+In a container made by hand its source is the root-only folder `/opt/dmaos-src`.

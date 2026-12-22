@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 CONF = os.environ.get("DMAOS_CONF", "/etc/dmaos/board.env")
 OWNER_CMDS = ("agent", "service", "update", "check-walls", "git", "project")  # = board_help.OWNER_CMDS
@@ -73,7 +74,7 @@ def run_admin(argv, c):
     """board admin ... locally as root (identities live in the root-only store)."""
     env = dict(os.environ, BOARD_DB=c["BOARD_DB"], BOARD_ROOT=c["PROJECT"], BOARD_OUT=c["BOARD_OUT"],
                BOARD_ID_DIR=c["ID_DIR"], PYTHONDONTWRITEBYTECODE="1")
-    ids = os.path.join(os.path.dirname(CONF), "identities.db")
+    ids = os.path.join(c.get("STATE_DIR") or os.path.dirname(CONF), "identities.db")
     if os.path.isfile(ids):  # the service makes it at its first start
         env["BOARD_IDENTITIES"] = ids
     for k in ("BOARD_HARDENED", "BOARD_PEER_USER", "BOARD_PRESENTED_ID", "BOARD_RUNNER", "BOARD_OWNER_ID"):
@@ -200,12 +201,18 @@ def ask(argv, c, as_owner):
     if as_owner:
         req["id"] = os.environ.get("BOARD_OWNER_ID") or getpass.getpass("Owner credential (input hidden): ")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.connect(os.path.join(c["RUN_DIR"], "board.sock"))
-    except OSError:
-        sys.stderr.write("board: the board service is not running. The owner starts it in the Docker Desktop Exec "
-                         "tab: sh %s/setup/setup.sh start\n" % c.get("CODE", "/opt/dmaos"))
-        return 3
+    end = time.monotonic() + (15 if argv[:1] == ["wait"] else 0)
+    while True:
+        try:
+            s.connect(os.path.join(c["RUN_DIR"], "board.sock"))
+            break
+        except OSError:
+            if time.monotonic() < end:  # a restart takes a few seconds
+                time.sleep(0.5)
+                continue
+            sys.stderr.write("board: the board service is not running. The owner starts it in the Docker Desktop Exec "
+                             "tab: sh %s/setup/setup.sh start\n" % c.get("CODE", "/opt/dmaos"))
+            return 3
     try:
         s.sendall((json.dumps(req) + "\n").encode())
         req.pop("id", None)
@@ -224,6 +231,9 @@ def ask(argv, c, as_owner):
                 return int(body or b"1")
     except KeyboardInterrupt:
         return 130
+    except OSError:
+        sys.stderr.write("board: the service did not take the command. Too many at once? One user may have 6 running.\n")
+        return 1
     finally:
         s.close()
 

@@ -1403,7 +1403,7 @@ def cmd_bug(con, a, me):
         for x in con.execute("SELECT id, planned FROM tasks WHERE module IS ?", (t["module"],)):
             ids = [x["id"]] + [p["id"] for p in json.loads(x["planned"] or "[]") if isinstance(p, dict) and "id" in p]
             top = max([top] + [task_parts(i)[1] for i in ids if task_parts(i)])
-        n = con.execute("SELECT COALESCE(MAX(n),0) FROM tasks").fetchone()[0] + 1
+        n = core.last_n(con) + 1
         new = "T%s%d" % (t["module"], top + 1) if t["module"] and top else "T%d" % n
         con.execute("INSERT INTO tasks(id,n,title,note,needs,files,status,created_by,created_at,module,brief,ctx,size,spec)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",

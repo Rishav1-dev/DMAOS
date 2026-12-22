@@ -5,15 +5,14 @@ board). The same data is also written to dashboard/data/*.js after every board c
 opened straight from disk (file://) without any server.
 """
 import json
-import mimetypes
 import os
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from http.server import ThreadingHTTPServer
 
 import board_again
+import board_view
 
 core = None   # set by board_extra: the running board module
 extra = None  # set by board_extra: board_extra itself
@@ -164,73 +163,68 @@ def write_static(con):
 
 # ------------------------------------------------------------------- server
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "AgentBoard"
+class Handler(board_view.Handler):
+    folder = property(lambda self: dash_dir())
 
-    def log_message(self, *args):
-        pass
-
-    def _send(self, code, body, ctype):
-        data = body if isinstance(body, bytes) else body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def host_ok(self):
-        """DNS-rebinding guard: only the loopback names (with or without a port) may address the dashboard."""
-        host = (self.headers.get("Host") or "").strip().lower()
-        if host.startswith("["):
-            name, _, rest = host.partition("]")
-            name, port = name + "]", rest[1:] if rest.startswith(":") else (rest and "x")
-        else:
-            name, _, port = host.partition(":")
-        return name in ("localhost", "127.0.0.1", "[::1]") and (not port or port.isdigit())
-
-    def do_GET(self):
-        if not self.host_ok():
-            return self._send(421, "misdirected request", "text/plain; charset=utf-8")
-        path = unquote(urlparse(self.path).path)
-        try:
-            if path.startswith("/api/"):
-                return self.api(path)
-            return self.static(path)
-        except Exception as e:  # keep serving; report the problem to the page
-            self._send(500, json.dumps({"error": str(e)}), "application/json; charset=utf-8")
-
-    def api(self, path):
+    def data(self, path):
         con = core.connect()
         try:
             if path == "/api/state":
-                obj = state_dict(con)
-                obj["meltdown"] = meltdown_state()  # only here: the written copy can be read by agents
-            elif path == "/api/diffs":
-                obj = diffs_index(con)
-            elif path.startswith("/api/diff/"):
-                obj = diff_task(con, core.norm_id(path[len("/api/diff/"):]))
-            else:
-                return self._send(404, '{"error":"not found"}', "application/json; charset=utf-8")
+                return dict(state_dict(con), meltdown=meltdown_state())  # only here: the written copy can be read by agents
+            if path == "/api/diffs":
+                return diffs_index(con)
+            if path.startswith("/api/diff/"):
+                return diff_task(con, core.norm_id(path[len("/api/diff/"):]))
         finally:
             con.close()
-        self._send(200, json.dumps(obj), "application/json; charset=utf-8")
 
-    def static(self, path):
-        if path in ("/", ""):
-            path = "/index.html"
-        elif path == "/diffs":
-            path = "/diffs.html"
-        base = os.path.normpath(dash_dir())
-        full = os.path.normpath(os.path.join(base, path.lstrip("/")))
-        if not full.startswith(base + os.sep) or not os.path.isfile(full):
-            return self._send(404, "not found", "text/plain; charset=utf-8")
-        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-            ctype += "; charset=utf-8"
-        with open(full, "rb") as f:
-            self._send(200, f.read(), ctype)
+
+def chores():
+    """Every half minute, with or without a port: give up what was left behind, write the log and the pages' data."""
+    while True:
+        time.sleep(30)
+        try:
+            con = core.connect()
+            extra.sweep(con, None)
+            core.flush_log()
+            write_static(con)
+            con.close()
+        except Exception as e:
+            print("(background sweep failed: %s)" % e, file=sys.stderr)
+
+
+def publish(folder):
+    """board serve --view: no port here. The pages' data goes to a folder that the dashboard's own container reads
+    (board_view.py): what it shows is all it gets."""
+    threading.Thread(target=chores, daemon=True).start()
+    con, seen, last, diffs = None, None, 0.0, {}
+    for name in os.listdir(folder):  # another project's, from before a switch
+        if name.startswith("diff"):
+            os.unlink(os.path.join(folder, name))
+    print("Writing the dashboard's data to %s. Ctrl+C stops it." % folder)
+    sys.stdout.flush()
+
+    def put(name, obj):
+        core.write_atomic(os.path.join(folder, name), json.dumps(obj, separators=(",", ":")))
+    while True:
+        try:
+            con = con or core.connect()
+            lock = meltdown_state()
+            now = (con.execute("PRAGMA data_version").fetchone()[0], lock)
+            if now != seen or time.time() - last >= 5:  # a change at once; else a sign of life
+                put("state.json", dict(state_dict(con), meltdown=lock))
+                if now != seen:
+                    idx = diffs_index(con)
+                    put("diffs.json", idx)
+                    for t in idx["tasks"]:
+                        if t["files"] and diffs.get(t["id"]) != t["files"]:
+                            put("diff-%s.json" % t["id"], diff_task(con, t["id"]))
+                            diffs[t["id"]] = t["files"]
+                seen, last = now, time.time()
+        except Exception as e:
+            print("(dashboard data not written: %s)" % e, file=sys.stderr)
+            con = None
+        time.sleep(1)
 
 
 def serve(host, port):
@@ -239,19 +233,7 @@ def serve(host, port):
     except OSError as e:
         raise core.Refuse("cannot listen on %s:%d (%s)" % (host, port, e))
 
-    def loop():
-        while True:
-            time.sleep(30)
-            try:
-                con = core.connect()
-                extra.sweep(con, None)
-                core.flush_log()
-                write_static(con)
-                con.close()
-            except Exception as e:
-                print("(background sweep failed: %s)" % e, file=sys.stderr)
-
-    threading.Thread(target=loop, daemon=True).start()
+    threading.Thread(target=chores, daemon=True).start()
     shown = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
     print("Dashboard running: http://%s:%d  (Board)  and  http://%s:%d/diffs  (Diffs).  Ctrl+C stops it."
           % (shown, port, shown, port))

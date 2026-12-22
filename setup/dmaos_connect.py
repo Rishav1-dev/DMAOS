@@ -182,7 +182,10 @@ def main(argv):
             return True
         except KeyError:
             return False
-    agents = [u for u in c.get("AGENTS", "").split() if AGENT_RE.match(u) and exists(u)]
+    named = c.get("AGENTS", "").split()
+    if c.get("STATE_DIR"):  # with compose board.env is fixed and the image has all nine users: an ID says who joined
+        named += ["agent%d" % n for n in range(1, 10) if os.path.isfile(os.path.join(c["ID_DIR"], "agent%d.id" % n))]
+    agents = [u for u in sorted(set(named)) if AGENT_RE.match(u) and exists(u)]
     folder = os.path.join(c.get("RUN_DIR", "/run/dmaos"), "sessions")
     os.makedirs(folder, mode=0o700, exist_ok=True)
     lock = open(os.path.join(folder, ".lock"), "w")
@@ -192,7 +195,7 @@ def main(argv):
     if user is None:
         die("%s is connected already (another session is that agent)" % want_label if how == "busy"
             else "all %d agent slots are in use (MAX_AGENTS)" % cap)
-    if not exists(user):
+    if user not in agents:
         cmd = shlex.split(c["ADD_AGENT_CMD"]) if c.get("ADD_AGENT_CMD") else \
             ["sh", os.path.join(c["CODE"], "setup", "setup.sh"), "add-agent", user, "--yes"]
         if subprocess.call(cmd + ([user] if c.get("ADD_AGENT_CMD") else []), stdout=sys.stderr) != 0:

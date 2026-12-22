@@ -209,10 +209,17 @@
       ['Process', m.pid && m.pid + ', started by ' + m.ppid], ['Seen in', m.socket], ['Program', m.cmd]];
     return '<h1>Board locked</h1><p>Nothing runs and nothing is pushed until you unlock it.</p><dl>' +
       rows.filter(function (r) { return r[1]; }).map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join('') +
-      '</dl><p>Know what happened? Unlock it as root in the container:</p><code>' + esc(m.unlock) + '</code>';
+      '</dl><p>Know what happened? Unlock it:</p><code>' + esc(m.unlock) + '</code>';
   }
 
-  var api = { lockScreen: lockScreen, esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
+  // The dashboard in its own container outlives the board: say so, instead of showing old data as if it were live.
+  function stopped(s) {
+    if (!s || !s.board || s.board.alive) return '';
+    if (!s.board.seen) return 'The board is not set up yet, or starts just now. Setup, once, in the DMAOS folder: docker compose run --rm setup';
+    return 'The board has stopped: no news since ' + clock(s.board.seen, s.tz_minutes) + '. Below is its last state. Start it in the DMAOS folder: docker compose up -d';
+  }
+
+  var api = { stopped: stopped, lockScreen: lockScreen, esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
     layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, notices: notices, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.BoardLib = api;

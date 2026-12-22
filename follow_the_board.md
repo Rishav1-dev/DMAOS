@@ -59,13 +59,13 @@ cd DMAOS
 docker compose up -d --build
 ```
 
-What happened: Docker built a sealed box (a **container** called `dmaos`) with the board inside it. The first time
-takes a few minutes.
+What happened: Docker built three sealed boxes (**containers**): `dmaos` with the board and the agents, `dmaos-push`
+with your GitHub token, and `dmaos-dashboard` with the web page. The first time takes a few minutes.
 
 Now set it up:
 
 ```powershell
-docker compose exec -it dmaos dmaos-setup
+docker compose run --rm setup
 ```
 
 It asks four questions:
@@ -283,17 +283,31 @@ never touch git.
 If git isn't set up, **every board command starts with this line:**
 
 ```
-Git is not set up: board git setup --owner (until then the board merges reviewed work into its own main copy; nothing reaches GitHub)
+Git is not set up: docker compose run --rm setup token, on your PC in the DMAOS folder (until then the board merges reviewed work into its own main copy; nothing reaches GitHub)
 ```
 
 The work is still reviewed and merged into the board's main copy. It doesn't reach GitHub. To fix that:
 
 ```powershell
-board git setup --owner
+docker compose run --rm setup token
 ```
+
+This and the other setup commands run in the `DMAOS` folder, not with `board ...`: the token never enters the board's
+container.
 
 It asks for the repository, your name, your email and the token (hidden). Press Enter to keep an answer it already
 has. Check it with `board git status`.
+
+## If the board locks itself
+
+The board has a tripwire: when it sees a break-in, for example an agent that became another user, everything stops and
+nothing is pushed. The dashboard says what happened. Read it first. Then unlock it, in the `DMAOS` folder:
+
+```powershell
+docker compose run --rm setup unlock
+```
+
+It asks for your owner credential.
 
 ## Part 11: when something goes wrong
 
@@ -324,7 +338,7 @@ It should end with `0 failed`.
 |---|---|
 | Stop everything | `docker compose stop` |
 | Start again | `docker compose start` |
-| Get the newest DMAOS | `git pull`, then `docker compose up -d --build` |
+| Get the newest DMAOS | `git pull`, then `docker compose up -d --build`. If the board then says `not set up yet`: `docker compose run --rm setup` once; your data moves over |
 
 Your board, plans, IDs and project are kept in Docker **volumes**, so stopping and updating don't lose them.
 **`docker compose down -v` deletes all of it.** Don't type that unless you mean it.
@@ -346,7 +360,9 @@ Your board, plans, IDs and project are kept in Docker **volumes**, so stopping a
 | `board check approve TASK N --owner` | Approve a drafted check. |
 | `board check keep TASK N --owner` | Keep a check an agent disputed (it was right). |
 | `board push list --owner` | Pushes waiting for your yes. |
-| `board git setup --owner` / `board git status` | Set up / see git. |
+| `board git status` | See the git setup. |
+| `docker compose run --rm setup token` | Change the repository or the token (in the `DMAOS` folder). |
+| `docker compose run --rm setup project NAME` | Add a project (in the `DMAOS` folder). |
 | `board setting claim_unit task --owner` | Agents take single tasks instead of whole modules. |
 | `board agent list` | Your agents and their labels. |
 | `board check-walls` | Check the safety walls (`0 failed` is good). |

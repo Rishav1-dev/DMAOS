@@ -136,6 +136,7 @@ ok "... 300 changes make one line of evidence, not 300" "$(($(wc -l < $E/meltdow
 ok "... and the owner unlocks" "$(unlock)$(A1 whoami)" "Unlocked.*"; ok "... A1 is A1 again" "$(A1 whoami)" "Verified"
 python3 -c "import sqlite3; c = sqlite3.connect('$E/identities.db'); c.execute(\"DELETE FROM identities WHERE name='A2'\"); c.commit()"; wait_lock
 ok "root removes an agent from the list" "$(state) $(why)" "LOCKED.*identity of A2 was changed"; unlock >/dev/null
+ok "... the unlock brings it back" "$(A2 whoami)" "A2.*Verified"
 ok "the service itself cannot change who is who" "$(setpriv --reuid boardsvc --regid boardsvc --clear-groups -- python3 -c "import sqlite3; c = sqlite3.connect('$E/identities.db'); print(c.execute('SELECT name FROM identities WHERE num=1').fetchone(), flush=True); c.execute(\"UPDATE identities SET id_hash='0'\")" 2>&1 | tr '\n' ' ')" "A1.*readonly"
 ok "... and an agent cannot even read it" "$(runuser -u agent1 -- cat $E/identities.db 2>&1)" "Permission denied"
 python3 -c "import sqlite3; c = sqlite3.connect('$E/identities.db'); c.execute(\"UPDATE identities SET id_hash='0000' WHERE name='owner'\"); c.commit()"; wait_lock
@@ -146,6 +147,88 @@ ok "a board user that calls the board" "$(state) $(why)" "LOCKED.*gitsvc called 
 kill -9 "$(python3 -c "import json; print(json.load(open('$E/watching'))['pid'])")"; wait_lock
 ok "the watcher is killed" "$(state) $(why)" "LOCKED.*watcher was stopped"; unlock >/dev/null; sleep 1
 ok "... a new one watches" "$(board meltdown status 2>&1)" "on, watching"
+lines=$(wc -l < $E/meltdown.log)
+kill -STOP "$(python3 -c "import json; print(json.load(open('$E/watching'))['pid'])")"; wait_lock; sleep 1.5
+ok "the watcher is frozen" "$(state) $(why)" "LOCKED.*watcher was frozen"
+ok "... one alarm, not a second one for the service's own replacement" "$(tail -n +$((lines + 1)) $E/meltdown.log | grep -c reason)" "^1$"; unlock >/dev/null; sleep 1
+ok "... a new one watches" "$(board meltdown status 2>&1)" "on, watching"
+
+echo; echo "== what testers from outside found: powers and records changed behind the owner's back"
+long_lock() { i=0; while [ $i -lt "$1" ] && [ ! -e $E/LOCKDOWN ]; do sleep 0.1; i=$((i+1)); done; }
+OWNER add "Part three" --files three.py --approved >/dev/null
+N=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"SELECT id FROM tasks WHERE title='Part three'\").fetchone()[0])")
+printf 'y = 1\n' > /workspace/demo/three.py; chown agent1:dmaos /workspace/demo/three.py
+A1 claim "$N" >/dev/null; A1 check add "$N" "my own idea" --cmd "true" >/dev/null; sleep 0.5
+ok "an agent's draft check trips nothing" "$(state)" "open"
+SQL "UPDATE checks SET approved=1, approved_by='owner' WHERE task=?" "$N"; wait_lock
+ok "a check approved in the owner's name" "$(state) $(why)" "LOCKED.*a check of $N was approved or changed, but the owner gave no such command"; unlock >/dev/null
+SQL "UPDATE checks SET cmd='true || false' WHERE task=?" "$N"; wait_lock
+ok "an approved check made easier" "$(state) $(why)" "LOCKED.*a check of $N was approved or changed"; unlock >/dev/null
+SQL "DELETE FROM checks WHERE task=?" "$N"; wait_lock
+ok "an approved check taken away" "$(state) $(why)" "LOCKED.*a check of $N was approved or changed"; unlock >/dev/null
+SQL "INSERT INTO plans(ver,kind,by_agent,path,text,status,created) VALUES(9,'initial','A1','p.md','x','pending',?)" NOW; sleep 0.5
+ok "a plan that waits trips nothing" "$(state)" "open"
+SQL "UPDATE plans SET status='approved' WHERE ver=9"; wait_lock
+ok "a plan approved without the owner" "$(state) $(why)" "LOCKED.*plan was approved or changed, but the owner gave no such command"; unlock >/dev/null
+SQL "INSERT OR REPLACE INTO settings(key,value) VALUES('run_test','off')"; wait_lock
+ok "a safety setting switched off" "$(state) $(why)" "LOCKED.*setting run_test was approved or changed, but the owner gave no such command"; unlock >/dev/null
+OWNER setting run_test on >/dev/null; OWNER check add "$N" "y is 2" --cmd "python3 -c 'import three; assert three.y == 2'" >/dev/null
+OWNER check add "$N" "it can be imported" --cmd "python3 -c 'import three'" >/dev/null
+A1 submit "$N" --how "import it" --result "y is 1" >/dev/null; A2 test "$N" >/dev/null; A2 verify "$N" >/dev/null; sleep 0.8
+ok "the owner's own changes and a failed check trip nothing" "$(state)" "open"
+SQL "UPDATE check_runs SET rc=0 WHERE task=? AND rc!=0" "$N"; wait_lock
+ok "a failed check turned into a passed one later" "$(state) $(why)" "LOCKED.*record of a check that ran before was changed"; unlock >/dev/null
+SQL "UPDATE events SET kind='pass', actor='A2' WHERE id=(SELECT MAX(id) FROM events WHERE task=? AND kind='claim')" "$N"; wait_lock
+ok "an old entry of the ledger rewritten" "$(state) $(why)" "LOCKED.*old entry of the ledger was changed"; unlock >/dev/null
+SQL "DELETE FROM events WHERE id=(SELECT MIN(id) FROM events WHERE kind='add')"; wait_lock
+ok "an old entry of the ledger deleted, also one that only says a task was added" "$(state) $(why)" "LOCKED.*old entry of the ledger was changed"; unlock >/dev/null
+A2 whoami >/dev/null; sleep 1.2
+SQL "INSERT INTO events(ts,actor,kind,task,detail) SELECT last_seen,?,?,?,? FROM agents WHERE name='A2'" A2 claim "$N" '{}'; wait_lock
+ok "work dated back to a command that is long over" "$(state) $(why)" 'LOCKED.*A2 did "claim", but A2 gave no such command'; unlock >/dev/null
+board service restart --yes >/dev/null 2>&1; SQL "INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)" NOW A1 claim "$N" '{}'; wait_lock
+ok "forged work the moment the service is back" "$(state) $(why)" 'LOCKED.*A1 did "claim", but A1 gave no such command'; unlock >/dev/null
+SQL "INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)" NOW board pass "$N" '{}'; wait_lock
+ok "a review signed by the board itself" "$(state) $(why)" 'LOCKED.*board did "pass"'; unlock >/dev/null
+A2 verify "$N" >/dev/null & sleep 0.3; board service restart --yes >/dev/null 2>&1; wait; sleep 1
+ok "a command that runs while the service restarts trips nothing" "$(state)$(cat $E/LOCKDOWN 2>/dev/null)" "^open$"
+runuser -u agent2 -- board wait --timeout 60 > $W/wait2.txt 2>&1 & P=$!; sleep 1.5; t0=$(date +%s); board service restart --yes >/dev/null 2>&1
+ok "who waits for news does not hold up a restart, and hears of it" "$(wait $P; cat $W/wait2.txt) $([ $(($(date +%s) - t0)) -lt 6 ] && echo quick) $(state)" "restarted.*"
+SQL "INSERT OR REPLACE INTO pushes(key,mod,ids,state,reason,hash,approved,ts) VALUES(?,'',?,'gated','risky code','',1,?)" "$N" "[\"$N\"]" NOW; sleep 0.5
+OUT=$(OWNER push approve "$N"); wait_lock
+ok "the owner is fooled into approving work nobody reviewed: it stops before main" "$(state) $(why)" "LOCKED.*work was on its way to main, but nothing of $N passed a review"
+no "... and it is not on main" "$OUT" "MERGED"; unlock >/dev/null; SQL "DELETE FROM pushes WHERE key=?" "$N"
+cp -p $E/ids/agent1.id $W/a1.id; echo "x0000000000000000000" > $E/ids/agent1.id; wait_lock
+ok "an ID file changed by hand, while nobody gives a command" "$(state) $(why)" "LOCKED.*ID file of agent1 was changed, but the owner gave no such command"
+unlock >/dev/null; cat $W/a1.id > $E/ids/agent1.id; wait_lock; unlock >/dev/null; ok "... the owner puts it right" "$(A1 whoami)" "Verified"
+echo "x0000000000000000000" > $E/ids/agent1.id; wait_lock; OWNER meltdown clear >/dev/null; echo "y0000000000000000000" > $E/ids/agent1.id; wait_lock
+ok "... also in the very moment the owner unlocks" "$(state) $(why)" "LOCKED.*ID file of agent1 was changed, but the owner gave no such command"
+unlock >/dev/null; cat $W/a1.id > $E/ids/agent1.id; wait_lock; unlock >/dev/null; ok "... and the owner puts that right too" "$(A1 whoami)" "Verified"
+
+echo; echo "== ... and what a program can hide"
+HIDE="import ctypes, os, sys, threading, time
+c = ctypes.CDLL(None, use_errno=True); u = int(sys.argv[2]); nr = {'x86_64': 117, 'aarch64': 147}[os.uname().machine]
+if sys.argv[1] == 'thread': threading.Thread(target=time.sleep, args=(9,), daemon=True).start()
+if sys.argv[1] == 'right': c.prctl(8, 1, 0, 0, 0)
+time.sleep(0.2); assert c.syscall(nr, u, u, u) == 0; time.sleep(8)"
+python3 -c "$HIDE" thread "$(id -u agent1)" & P=$!; long_lock 40
+ok "one thread is root, the program itself is agent1" "$(state) $(why)" "LOCKED.*a thread of a program of agent1 runs as root"; kill -9 $P 2>/dev/null; unlock >/dev/null
+python3 -c "$HIDE" right "$(id -u agent1)" & P=$!; long_lock 75
+ok "root's rights held back, not switched on" "$(state) $(why)" "LOCKED.*a program of agent1 holds root's rights"; kill -9 $P 2>/dev/null; unlock >/dev/null
+DASH() { env -i PATH="$PATH" python3 /opt/dmaos/setup/boardd.py dashboard $W/dash.pid python3 -c "$1" 2>&1; }
+ok "the dashboard itself may run" "$(DASH 'print(6 * 7)') $(state)" "^42 open"
+OUT=$(DASH 'import subprocess
+try: print(subprocess.run(["git", "--version"], capture_output=True).stdout)
+except OSError as e: print("refused", e.errno)'); wait_lock
+ok "the dashboard starts a program, however short" "$(state) $(why)" "LOCKED.*boardsvc was made to start a program it never starts"
+ok "... which never ran" "$OUT" "^refused 1$"; unlock >/dev/null
+OUT=$(DASH 'import os, subprocess
+f = os.memfd_create("git"); os.write(f, open("/bin/true", "rb").read())
+try: print(subprocess.run(["git"], executable="/proc/self/fd/%d" % f, pass_fds=[f]).returncode)
+except OSError as e: print("refused", e.errno)'); wait_lock
+ok "a program that exists only in memory" "$(state) $(why) $OUT" "LOCKED.*boardsvc was made to start a program it never starts.*refused"; unlock >/dev/null
+ok "a program that does not exist is only not found" "$(DASH 'import subprocess
+try: subprocess.run(["/usr/bin/no-such-program"])
+except OSError as e: print("errno", e.errno)') $(state)" "^errno 2 open"
 
 echo; echo "== own words, a broken lock, off again"
 printf 'You again.\n' > $E/monologue.txt

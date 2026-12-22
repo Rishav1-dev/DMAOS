@@ -10,6 +10,7 @@ all of them again on the main copy. One that comes out differently now sends its
 
 `board setting review_again on|off` (owner). Without a setting: on with module claims, off with task claims.
 """
+import concurrent.futures
 import json
 import time
 
@@ -159,18 +160,20 @@ def differs(con, rows):
     if gitmod.enabled():
         gitmod.ensure_main(con)
         run_id = gitmod.call("prepare-test", files=[])["run"]
+
+    def once(r):
+        if time.time() > end:
+            return []
+        rc, out = board_checks.execute(board_runtest.example_argv(r["cmd"]), 20, run_id)
+        wrong, told = (0, []) if rc in (124, 126) else board_checks.judge(r["want"], rc, out)
+        return (told or ["exit %s" % rc]) if wrong else []
     try:
-        for r in rows:
-            argv = board_runtest.example_argv(r["cmd"])
-            for _ in (1, 2):
-                if time.time() > end:
-                    return bad
-                rc, out = board_checks.execute(argv, 20, run_id)
-                wrong, told = (0, []) if rc in (124, 126) else board_checks.judge(r["want"], rc, out)
-                if not wrong:
-                    break
-            else:
-                bad.setdefault(r["task"], []).extend([r["cmd"][:300]] + ["  " + x for x in told or ["exit %s" % rc]])
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:  # each in its own copy: after 45 modules this took 10 s
+            first = list(pool.map(once, rows))
+        for r, told in zip(rows, first):
+            told = told and once(r)  # again, and alone this time
+            if told:
+                bad.setdefault(r["task"], []).extend([r["cmd"][:300]] + ["  " + x for x in told])
     finally:
         if run_id:
             gitmod.call("end-test", run=run_id)

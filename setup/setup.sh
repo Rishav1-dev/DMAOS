@@ -16,6 +16,7 @@
 #   sh setup.sh git-setup [--yes]      the repository, your git name and email, the push token (asked once)
 #   sh setup.sh git-status             the git settings (never the token) and the board copy's last commit
 #   sh setup.sh project-clone [--yes]  compose: make the empty project folder a clone of the repository
+#   sh setup.sh image                  compose: what the Dockerfile runs. Users and code become part of the image
 #   sh setup.sh uninstall [--yes]      undo: stop the service, give the database back to root, restore the old link
 #
 # Identity, in short: agents never see, hold or type an ID. Each agent's ID sits in /etc/dmaos/ids (root only).
@@ -41,16 +42,23 @@ CODE=${CODE:-/opt/dmaos}
 DBDIR=/var/lib/board
 BOARD_OUT=${BOARD_OUT:-$DBDIR/out}         # never the source folder: the board writes here, and root installs from there
 CONFDIR=${DMAOS_CONFDIR:-/etc/dmaos}
-GITCONF=$CONFDIR/git                  # settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
+# Compose: users and code are in the image, which not even root can change while it runs. $CONFDIR holds the owner's two
+# files (board.env, owner.pub), read-only for the board's container; what the board itself writes is in $STATE.
+IMAGE=0; STATE=$CONFDIR
+if [ -f "$ME/IMAGE" ]; then IMAGE=1; STATE=/var/lib/dmaos-state; fi
+PUSHDIR=/var/lib/dmaos-push           # the token's container and the setup container only
+PUSHSOCK=/var/lib/dmaos-link/push.sock
+VIEWDIR=/var/lib/dmaos-view           # what the dashboard's container shows
+GITCONF=$STATE/git                  # settings (0644), token (gitsvc 0600), askpass.sh (root:gitsvc 0750)
 GITTOP=/var/lib/dmaos
 GITDIR=$GITTOP/git/repo               # the board's own copy of the repository (gitsvc 0700)
-IDDIR=$CONFDIR/ids
-PEOPLE=$CONFDIR/identities.db
+IDDIR=$STATE/ids
+PEOPLE=$STATE/identities.db
 RUNDIR=/run/dmaos
 RUNNERDIR=/run/dmaos-runner
 LOGDIR=/var/log/dmaos
 PIDFILE=$RUNDIR/boardd.pid
-DASHPID=$DBDIR/dashboard.pid          # written by the dashboard itself (boardsvc cannot write /run/dmaos)
+DASHPID=$DBDIR/dashboard.pid
 DASH_PORT=${DASH_PORT:-4747}
 DC_VERSION=${DC_VERSION:-0.3.1}
 CLIENT=/usr/local/bin/board
@@ -76,7 +84,7 @@ fi
 # Several projects (board project ...): the paths of the ACTIVE one. Read line by line, never eval'd. Without the
 # registry (one project, as before) nothing changes; this never creates the registry.
 ACTIVE_NAME=""
-if [ -f "$CONFDIR/active" ] && [ -f "$ME/projects.py" ] && [ "$CMD" != install ] && [ "$CMD" != update ]; then
+if [ -f "$STATE/active" ] && [ -f "$ME/projects.py" ] && [ "$CMD" != install ] && [ "$CMD" != update ]; then
   envout=$(python3 "$ME/projects.py" --conf "$CONFDIR/board.env" env 2>/dev/null) || envout=""
   while IFS='=' read -r k v; do
     case "$k" in
@@ -91,6 +99,12 @@ if [ -f "$CONFDIR/active" ] && [ -f "$ME/projects.py" ] && [ "$CMD" != install ]
   done <<EOF
 $envout
 EOF
+fi
+if [ $IMAGE = 1 ]; then  # board.env is fixed there: an ID on file says who joined later
+  for f in "$IDDIR"/agent[1-9].id; do
+    a=$(basename "$f" .id)
+    case " $AGENTS " in *" $a "*) ;; *) if [ -f "$f" ]; then AGENTS="$AGENTS $a"; fi ;; esac
+  done
 fi
 YES=0; INSTALL_DC=0; FULL=0; ARG=""
 for x in "$@"; do
@@ -109,9 +123,16 @@ run()  { plan "$*"; if [ $YES = 1 ]; then "$@"; fi; }   # a failing step stops t
 warn() { say "  WARNING: $*"; }
 die()  { say "STOP: $*" >&2; exit 1; }
 
+on_pc() {  # what a hijacked board must not reach is done in the setup container, which only the owner can start
+  if [ $IMAGE = 1 ] && [ ! -w "$CONFDIR" ]; then
+    die "not from in here. On your PC, in the DMAOS folder: docker compose run --rm setup $1"
+  fi
+}
+
 need_root() { [ "$(id -u)" = 0 ] || die "run as root from the Docker Desktop Exec tab"; }
 
 check_src() {  # root copies SRC into the installed code: it must not be a place an agent can write
+  [ "${IMAGE:-0}" = 0 ] || return 0
   why=""
   rs=$(cd "$SRC" 2>/dev/null && pwd -P) || rs=$SRC
   proj=$PROJECT   # an update: the installed project, not the one guessed from where SRC is
@@ -176,6 +197,7 @@ ensure_user() {  # name uid home shell groups(comma, or - for none but its own)
 agent_num() { echo "$1" | sed -n 's/^agent\([1-9]\)$/\1/p'; }
 
 users() {
+  [ $IMAGE = 0 ] || return 0
   say "Users and groups (no passwords, no sudo):"
   ensure_group dmaos $GID_DMAOS
   ensure_group boardusers $GID_USERS
@@ -210,7 +232,7 @@ users() {
 
 # ------------------------------------------------------------------ code, database, config
 
-CODE_FILES="board.py board_extra.py board_git.py board_switch.py board_v3.py board_who.py board_backup.py board_status.py board_flow.py board_checks.py board_review.py board_rounds.py board_early.py board_runtest.py board_fresh.py board_again.py board_map.py board_langs.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
+CODE_FILES="board.py board_view.py board_extra.py board_git.py board_switch.py board_v3.py board_who.py board_backup.py board_status.py board_flow.py board_checks.py board_review.py board_rounds.py board_early.py board_runtest.py board_fresh.py board_again.py board_map.py board_langs.py board_plan.py board_project.py board_help.py board_identity.py board_web.py board.config.json LICENSE"
 
 stage_code() {  # dest
   mkdir -p "$1/setup" "$1/dashboard"
@@ -218,11 +240,12 @@ stage_code() {  # dest
   for f in "$SRC"/dashboard/*; do [ -f "$f" ] && cp "$f" "$1/dashboard/"; done
   cp "$SRC/setup/boardd.py" "$SRC/setup/board_client.py" "$SRC/setup/setup.sh" "$SRC/setup/gitops.py" \
      "$SRC/setup/askpass.sh" "$SRC/setup/projects.py" "$SRC/setup/dmaos_connect.py" "$SRC/setup/mcp_server.py" \
-     "$SRC/setup/netguard.py" "$SRC/setup/meltdown.py" "$SRC/setup/execguard.py" "$SRC/setup/commands.py" \
+     "$SRC/setup/netguard.py" "$SRC/setup/pushd.py" "$SRC/setup/meltdown.py" "$SRC/setup/execguard.py" "$SRC/setup/commands.py" \
      "$1/setup/"  # from SRC, never run
 }
 
 install_code() {
+  [ $IMAGE = 0 ] || return 0
   say "Board code -> $CODE (root:boardsvc 0750/0640; agents cannot read it, boardsvc cannot change it):"
   if [ -d "$CODE" ] && [ $YES = 1 ] && [ "$CMD" != update ]; then
     say "  $CODE exists: use 'setup.sh update' to see the diff before replacing code."
@@ -284,6 +307,8 @@ GIT_USER=gitsvc
 SYNC_USER=gitsync
 CONTAINER_NAME=${CONTAINER_NAME:-dmaos}
 EOF
+    [ $IMAGE = 0 ] || printf '%s\n' "STATE_DIR=$STATE" "PROJECTS_CONF=$STATE/projects" "ACTIVE_FILE=$STATE/active" \
+      "PUSH_DIR=$PUSHDIR" "PUSH_SOCKET=$PUSHSOCK" >> "$CONFDIR/board.env.tmp"
     [ ! -f "$CONFDIR/board.env" ] || sed -n "/^MELTDOWN/p" "$CONFDIR/board.env" >> "$CONFDIR/board.env.tmp"  # the owner's setting
     chmod 0644 "$CONFDIR/board.env.tmp"; mv "$CONFDIR/board.env.tmp" "$CONFDIR/board.env"
   fi
@@ -311,12 +336,19 @@ git_dirs() {
     run chmod 0700 "$GITTOP/git"
     run chown root:gitsvc "$GITCONF"
     run chmod 0750 "$GITCONF"
+    [ $IMAGE = 0 ] || return 0
     run cp "$ME/askpass.sh" "$GITCONF/askpass.sh"
     run chown root:gitsvc "$GITCONF/askpass.sh"
     run chmod 0750 "$GITCONF/askpass.sh"
     if [ -f "$GITCONF/token" ]; then run chown gitsvc:gitsvc "$GITCONF/token"; run chmod 0600 "$GITCONF/token"; fi
   fi
 }
+
+push_name() { echo "${ACTIVE_NAME:-$(basename "$PROJECT")}"; }
+
+have_token() { if [ $IMAGE = 1 ]; then [ -f "$PUSHDIR/projects/$(push_name)/token" ]; else [ -f "$GITCONF/token" ]; fi; }
+
+projects_py() { PYTHONDONTWRITEBYTECODE=1 python3 "$ME/projects.py" --conf "$CONFDIR/board.env" "$@"; }
 
 git_val() { if [ -f "$GITCONF/settings" ]; then sed -n "s/^$1=//p" "$GITCONF/settings" | head -1; fi; return 0; }
 
@@ -331,12 +363,12 @@ git_ask() {  # asks the questions; the answers stay in shell variables until git
   printf '  Repository URL (https://github.com/OWNER/REPO.git) [%s]: ' "$GQ_URL"; read -r x; GQ_URL=${x:-$GQ_URL}
   printf '  Your git name, commits are made under it [%s]: ' "$GQ_NAME"; read -r x; GQ_NAME=${x:-$GQ_NAME}
   printf '  Your git email [%s]: ' "$GQ_EMAIL"; read -r x; GQ_EMAIL=${x:-$GQ_EMAIL}
-  if [ -f "$GITCONF/token" ]; then printf '  Push token (hidden; Enter keeps the saved one): '
+  if have_token; then printf '  Push token (hidden; Enter keeps the saved one): '
   else printf '  Push token (hidden; a fine-grained token for this repository only, Contents: read and write): '; fi
   stty -echo 2>/dev/null || true; read -r GQ_TOKEN; stty echo 2>/dev/null || true; echo
   case "$GQ_URL" in https://*) ;; *) die "the repository URL must start with https://" ;; esac
   [ -n "$GQ_NAME" ] && [ -n "$GQ_EMAIL" ] || die "your git name and email are needed"
-  [ -n "$GQ_TOKEN" ] || [ -f "$GITCONF/token" ] || die "a push token is needed"
+  [ -n "$GQ_TOKEN" ] || have_token || die "a push token is needed"
   GQ_SKIP=0
 }
 
@@ -346,6 +378,12 @@ git_store() {
   printf '# written by setup.sh %s; no secrets here (the token is in ./token)\nURL=%s\nNAME=%s\nEMAIL=%s\nBRANCH=main\n' \
     "$(date '+%Y-%m-%d %H:%M')" "$GQ_URL" "$GQ_NAME" "$GQ_EMAIL" > "$GITCONF/settings.tmp"
   chmod 0644 "$GITCONF/settings.tmp"; mv "$GITCONF/settings.tmp" "$GITCONF/settings"
+  if [ $IMAGE = 1 ]; then
+    printf '%s\n' "$GQ_TOKEN" | projects_py save-token "$GQ_URL"
+    GQ_TOKEN=""
+    say "  saved. The token is in the push container's own volume: the board has no way to it"
+    return 0
+  fi
   if [ -n "$GQ_TOKEN" ]; then
     (umask 077; printf '%s\n' "$GQ_TOKEN" > "$GITCONF/token.tmp")
     chown gitsvc:gitsvc "$GITCONF/token.tmp"; mv "$GITCONF/token.tmp" "$GITCONF/token"
@@ -363,18 +401,23 @@ as_gitsvc() {
 git_clone() {
   if [ $YES = 0 ] || [ ! -f "$GITCONF/settings" ]; then return 0; fi
   url=$(git_val URL)
-  if [ -d "$GITDIR/.git" ]; then as_gitsvc -C "$GITDIR" remote set-url origin "$url"
+  if [ $IMAGE = 1 ]; then
+    projects_py first-copy || die "could not get $url: the URL or the token is wrong, or the push container is not running (docker compose up -d).
+  Type them again with: docker compose run --rm setup token"
+    say "  the push container reached GitHub with the token, and the board has its copy"
+  elif [ -d "$GITDIR/.git" ]; then as_gitsvc -C "$GITDIR" remote set-url origin "$url"
   else as_gitsvc clone -q "$url" "$GITDIR" || die "could not clone $url as gitsvc: the URL or the token is wrong. Type them
   again with: board git setup --owner   (compose: docker exec -it dmaos board git setup --owner), then run the setup again"; fi
-  if as_gitsvc -C "$GITDIR" ls-remote -q origin >/dev/null 2>&1; then say "  login to GitHub works (tested as gitsvc)"
+  if [ $IMAGE = 1 ]; then :
+  elif as_gitsvc -C "$GITDIR" ls-remote -q origin >/dev/null 2>&1; then say "  login to GitHub works (tested as gitsvc)"
   else warn "GitHub refused the login: check the token (board git setup --owner asks again)"; fi
   say "  On GitHub, protect main (Settings, Branches or Rules): block force pushes and block deletions."
   say "  Do not require pull requests: the board pushes straight to main."
-  say "  Then load it: board service restart --owner"
+  [ $IMAGE = 1 ] || say "  Then load it: board service restart --owner"
 }
 
 git_setup() {
-  need_root
+  need_root; on_pc token
   git_ask
   if [ $YES = 0 ]; then
     plan "store them in $GITCONF (token readable only by gitsvc) and clone the repository into $GITDIR as gitsvc"
@@ -420,6 +463,7 @@ close_project() {  # existing installs: checks run as sandbox (not in dmaos); it
 }
 
 install_client() {
+  [ $IMAGE = 0 ] || return 0
   say "Client $CLIENT (relays commands; holds no secret):"
   if [ -L "$CLIENT" ]; then
     plan "remember the old link target in $CONFDIR/board.previous-link"
@@ -432,6 +476,7 @@ install_client() {
 }
 
 install_connect() {
+  [ $IMAGE = 0 ] || return 0
   say "Agent connection: $CONNECT (root only) and the MCP server $MCPSERVER (agents run it as themselves):"
   run cp "$CODE/setup/dmaos_connect.py" "$CONNECT"
   run chown root:root "$CONNECT"
@@ -466,6 +511,27 @@ try:
 except sqlite3.OperationalError:
     sys.exit(1)
 EOF
+}
+
+move_in() {  # an install from before the board had its own containers: everything was in one volume, now $STATE
+  [ -f "$STATE/board.env" ] && [ ! -f "$CONFDIR/board.env" ] || return 0
+  if [ -e "$STATE/LOCKDOWN" ] || [ -e "$STATE/sealed.json" ]; then
+    die "this board is locked. Unlock it first with the version you had (git checkout it, docker compose up -d --build)"
+  fi
+  say "An install from before: the token moves to the push container's volume, the owner's files to their own"
+  AGENTS=$(sed -n 's/^AGENTS=//p' "$STATE/board.env")
+  sed -n '/^MELTDOWN/p' "$STATE/board.env" > "$CONFDIR/board.env"   # the rest is written new below
+  if [ -f "$STATE/owner.pub" ]; then mv "$STATE/owner.pub" "$CONFDIR/owner.pub"; fi
+  for f in "$STATE"/projects/*/project.env; do if [ -f "$f" ]; then sed -i "s|=$CONFDIR/|=$STATE/|" "$f"; fi; done
+  for d in "$GITCONF" "$STATE"/projects/*/git; do
+    [ -f "$d/token" ] || continue
+    n=$(basename "$(dirname "$d")"); [ "$d" != "$GITCONF" ] || n=$(basename "$PROJECT")
+    mkdir -p "$PUSHDIR/projects/$n"
+    printf 'URL=%s\nBRANCH=main\n' "$(sed -n 's/^URL=//p' "$d/settings" | head -1)" > "$PUSHDIR/projects/$n/settings"
+    mv "$d/token" "$PUSHDIR/projects/$n/token"
+    chmod -R go-rwx "$PUSHDIR/projects"; chown -R gitsvc:gitsvc "$PUSHDIR/projects"
+  done
+  mv "$STATE/board.env" "$STATE/board.env.moved"
 }
 
 OWNER_BOX=""
@@ -516,7 +582,10 @@ start_service() {
 }
 
 stop_service() {
-  if running; then run kill "$(cat "$PIDFILE")"; else say "Service: not running"; fi
+  if running; then
+    run kill "$(cat "$PIDFILE")"   # it lets the commands that run finish, for a few seconds
+    i=0; while [ $YES = 1 ] && running && [ $i -lt 60 ]; do sleep 0.2; i=$((i + 1)); done
+  else say "Service: not running"; fi
   [ $YES = 1 ] && rm -f "$PIDFILE"
   stop_dashboard
   return 0
@@ -528,7 +597,7 @@ dash_running() {
   [ -f "$DASHPID" ] || return 1
   dpid=$(cat "$DASHPID" 2>/dev/null) || return 1
   [ -n "$dpid" ] && [ -r "/proc/$dpid/cmdline" ] || return 1   # the process has gone: no error, just "not running"
-  tr '\0' ' ' < "/proc/$dpid/cmdline" 2>/dev/null | grep -q "board.py serve"
+  cat "/proc/$dpid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q "board.py serve"
 }
 
 port_holder() {  # port: who listens on it now ("user (pid N: command)"), empty when nobody does
@@ -544,7 +613,7 @@ port_holder() {  # port: who listens on it now ("user (pid N: command)"), empty 
     if [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$hi]" ]; then hp=${fd#/proc/}; hp=${hp%%/*}; break; fi
   done
   hn=$(getent passwd "$hu" 2>/dev/null | cut -d: -f1); hn=${hn:-uid $hu}
-  if [ -n "$hp" ]; then echo "$hn (pid $hp: $(tr '\0' ' ' < "/proc/$hp/cmdline" 2>/dev/null | cut -c1-80))"
+  if [ -n "$hp" ]; then echo "$hn (pid $hp: $(cat "/proc/$hp/cmdline" 2>/dev/null | tr '\0' ' ' | cut -c1-80))"
   else echo "$hn"; fi
 }
 
@@ -556,17 +625,19 @@ dashboard_taken() {  # the port is held by something that is not the dashboard: 
 
 start_dashboard() {
   if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"; return 0; fi
+  set -- --host 0.0.0.0 --port "$DASH_PORT"
+  if [ $IMAGE = 1 ]; then set -- --view "$VIEWDIR"; fi   # the page itself comes from the dashboard's own container
   plan "start the dashboard (read-only, as boardsvc) on port $DASH_PORT"
   if [ $YES = 1 ]; then
-    dashboard_taken || true
-    runuser -u boardsvc -- sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$DASHPID" \
-      env -i PATH="$PATH" LANG=C.UTF-8 HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
-      BOARD_PROJECT_NAME="$ACTIVE_NAME" \
-      setsid python3 "$CODE/board.py" serve --host 0.0.0.0 --port "$DASH_PORT" </dev/null >>"$LOGDIR/dashboard.out" 2>&1 &
+    [ $IMAGE = 1 ] || dashboard_taken || true
+    # boardd.py dashboard starts it as boardsvc and stays next to it: a program that the dashboard starts is a break-in
+    env -i PATH="$PATH" LANG=C.UTF-8 HOME="$DBDIR" BOARD_DB="$DBDIR/board.db" BOARD_ROOT="$PROJECT" BOARD_OUT="$BOARD_OUT" PYTHONDONTWRITEBYTECODE=1 \
+      BOARD_PROJECT_NAME="$ACTIVE_NAME" DMAOS_CONF="$CONFDIR/board.env" \
+      setsid python3 "$CODE/setup/boardd.py" dashboard "$DASHPID" python3 "$CODE/board.py" serve "$@" </dev/null >>"$LOGDIR/dashboard.out" 2>&1 &
     i=0; while [ $i -lt 15 ] && ! dash_running; do sleep 0.2; i=$((i + 1)); done
     if dash_running; then say "Dashboard: http://localhost:$DASH_PORT"
     else
-      dashboard_taken || true
+      [ $IMAGE = 1 ] || dashboard_taken || true
       die "the dashboard did not start; see $LOGDIR/dashboard.out"
     fi
   fi
@@ -600,6 +671,20 @@ smoke() {
 }
 
 final_notes() {
+  if [ $IMAGE = 1 ]; then
+    cat <<NOTES
+
+Next steps:
+ 1. Your commands, from your PC:  docker exec -it dmaos board status --owner   (it asks for your owner credential, hidden)
+    Token, new project, meltdown switch, unlock, new owner credential: docker compose run --rm setup help
+ 2. Start agents on your PC: open a terminal in the agent folder of the DMAOS repository and run  claude
+    One terminal = one agent; the board names them A1, A2 ... by itself. DMAOS never asks for your AI sign-in:
+    you sign in to Claude Code yourself. More: docker exec -it dmaos board agent add help
+ 3. On GitHub, protect main of your project (block force pushes and deletions; no required pull requests).
+ 4. Check the walls:  docker exec dmaos board check-walls
+NOTES
+    return 0
+  fi
   cat <<EOF
 
 Next steps (nothing below was changed by this script):
@@ -652,6 +737,13 @@ verify() {
     try_as "$a-run" no  "cannot read the board code"                cat "$CODE/board.py"
     try_as "$a-run" yes "can write the project"                     test -w "$PROJECT"
   done
+  if [ $IMAGE = 1 ]; then  # writes nothing: opening for writing already fails
+    for p in "$CODE/board.py" "$CODE/setup/boardd.py" "$CLIENT" "$CONNECT" "$MCPSERVER" /etc/passwd "$CONFDIR/board.env" "$CONFDIR/owner.pub"; do
+      if (: >> "$p") 2>/dev/null; then say "  FAIL  root can change $p"; FAILS=$((FAILS + 1)); else say "  ok    not even root can change $p"; fi
+    done
+    if [ -e "$PUSHDIR/projects" ]; then say "  FAIL  the push token's folder is in this container"; FAILS=$((FAILS + 1)); else say "  ok    no push token in this container"; fi
+    if [ "$(ls /sys/class/net)" = lo ]; then say "  ok    this container has no network"; else say "  note  this container has a network (DMAOS_BOARD_NETWORK)"; fi
+  fi
   set -- $AGENTS
   if [ $# -ge 2 ]; then try_as "$1" no "cannot list another agent's home" ls "/home/$2"; fi
   # VS Code (attached as owner) opens local sockets; none may be usable by an agent
@@ -690,16 +782,44 @@ verify() {
 # ------------------------------------------------------------------ commands
 
 case "$CMD" in
+  image)  # the Dockerfile: everything that must not change while the board runs
+    need_root
+    YES=1; AGENTS="agent1 agent2 agent3 agent4 agent5 agent6 agent7 agent8 agent9"
+    mkdir -p "$DBDIR" "$CONFDIR" /workspace/project
+    users; install_code; install_client; install_connect
+    : > "$CODE/setup/IMAGE"
+    python3 -m compileall -q "$CODE"   # nothing can write them later: without them every board command compiles the board again
+    chown -R root:boardsvc "$CODE/__pycache__"
+    # the two small containers get only their own program (they do not run as root)
+    mkdir -p "$CODE-push" "$CODE-view"
+    cp "$CODE/setup/pushd.py" "$CODE/setup/gitops.py" "$CODE/setup/askpass.sh" "$CODE-push/"
+    cp -r "$CODE/board_view.py" "$CODE/setup/netguard.py" "$CODE/dashboard" "$CODE-view/"
+    chown -R root:gitsvc "$CODE-push"; chmod 0750 "$CODE-push" "$CODE-push/askpass.sh"; chmod 0640 "$CODE-push"/*.py
+    chown -R root:boardsvc "$CODE-view"; chmod -R u=rwX,g=rX,o= "$CODE-view"
+    # a new volume starts as the folder it is mounted on: owner and rights are set here
+    mkdir -p "$LOGDIR" "$GITTOP" "$PUSHDIR" "$(dirname "$PUSHSOCK")" "$VIEWDIR" /var/lib/dmaos-state
+    chmod 0700 "$LOGDIR" "$PUSHDIR" "$VIEWDIR" "$DBDIR"; chmod 0711 "$(dirname "$PUSHSOCK")"
+    chown boardsvc:boardsvc "$VIEWDIR" "$DBDIR"; chown gitsvc:gitsvc "$PUSHDIR" "$(dirname "$PUSHSOCK")"
+    ;;
   install)
+    on_pc ""
     preflight
-    if [ ! -f "$GITCONF/settings" ]; then
+    if [ $IMAGE = 1 ]; then move_in; fi
+    if [ ! -f "$GITCONF/settings" ] || { [ $IMAGE = 1 ] && ! have_token; }; then
       say "Git first: the board commits and pushes what passed review, so it asks for that before anything else."
       plan "ask the git details and the token first (the same questions as: board git setup --owner)"
       if [ $YES = 1 ]; then git_ask; fi
     fi
     users; write_conf; run_dirs; install_code; move_db; project_perms; install_client; install_connect; desktop_commander
     git_store; git_clone
-    if [ $YES = 1 ]; then
+    if [ $YES = 1 ] && [ $IMAGE = 1 ]; then  # the setup container: the board starts by itself in its own one
+      identities; sh "$0" project-clone --yes
+      : > "$CONFDIR/ready"
+      i=0; while [ $i -lt 30 ] && [ -z "$(find "$VIEWDIR" -name state.json -newer "$CONFDIR/ready" 2>/dev/null)" ]; do sleep 1; i=$((i + 1)); done
+      if [ $i -lt 30 ]; then say "The board is running. Dashboard: http://localhost:$DASH_PORT"
+      else warn "the board has not answered yet: docker compose up -d, then docker compose logs"; fi
+      final_notes
+    elif [ $YES = 1 ]; then
       identities; start_service; smoke
       if [ "${CLONE_PROJECT:-0}" = 1 ]; then sh "$0" project-clone --yes; fi   # dmaos-setup: before the credential
       final_notes
@@ -781,7 +901,8 @@ case "$CMD" in
     if [ ! -f "$GITCONF/settings" ]; then say "Git is not set up: board git setup --owner"; exit 0; fi
     say "Repository: $(git_val URL)"
     say "Commits as: $(git_val NAME) <$(git_val EMAIL)>, branch $(git_val BRANCH)"
-    if [ -f "$GITCONF/token" ]; then say "Token:      saved ($(stat -c '%U %a' "$GITCONF/token"); never shown)"
+    if [ $IMAGE = 1 ]; then say "Token:      in the push container (docker logs dmaos-push shows every push)"
+    elif [ -f "$GITCONF/token" ]; then say "Token:      saved ($(stat -c '%U %a' "$GITCONF/token"); never shown)"
     else say "Token:      MISSING: board git setup --owner"; fi
     if [ -d "$GITDIR/.git" ]; then say "Board copy: $(as_gitsvc -C "$GITDIR" log -1 --format='%h %s' 2>/dev/null || echo 'no commit yet')"
     else say "Board copy: not cloned yet: board git setup --owner"; fi
@@ -790,17 +911,19 @@ case "$CMD" in
   add-agent)
     need_root
     n=$(agent_num "$ARG"); [ -n "$n" ] || die "usage: setup.sh add-agent agentN   (N = 1 to 9)"
-    if [ "$n" -gt 1 ] && ! id "agent$((n - 1))" >/dev/null 2>&1; then die "add agent$((n - 1)) first (labels follow the order)"; fi
+    if [ "$n" -gt 1 ] && ! printf ' %s ' "$AGENTS" | grep -q " agent$((n - 1)) "; then die "add agent$((n - 1)) first (labels follow the order)"; fi
     case " $AGENTS " in *" $ARG "*) ;; *) AGENTS="$AGENTS $ARG" ;; esac
     users
-    # only this line: the source folder, the container name and the first project's paths stay as the install wrote them
-    if [ -f "$CONFDIR/board.env" ]; then run sed -i "s|^AGENTS=.*|AGENTS=$AGENTS|" "$CONFDIR/board.env"; else write_conf; fi
+    # only this line (with compose none: the ID below is the record): the source folder, the container name and the first project's paths stay as the install wrote them
+    if [ $IMAGE = 1 ]; then :
+    elif [ -f "$CONFDIR/board.env" ]; then run sed -i "s|^AGENTS=.*|AGENTS=$AGENTS|" "$CONFDIR/board.env"; else write_conf; fi
     if [ $YES = 1 ]; then identities; else plan "issue the ID for A$n into $IDDIR/$ARG.id"; fi
     say "Agents connect by themselves: board agent add help"
     ;;
   regen)
     need_root
     [ -n "$ARG" ] || die "usage: setup.sh regen A1|A2|...|owner"
+    case "$ARG" in [Oo]wner) on_pc owner-id ;; esac
     plan "board admin regen $ARG (the old ID stops working at once)"
     if [ $YES = 1 ]; then
       case "$ARG" in [Oo]wner) admin regen owner ;; *) "$CLIENT" agent new-id "$ARG" --yes ;; esac  # the service asks for the owner credential
@@ -808,6 +931,7 @@ case "$CMD" in
     ;;
   update)
     need_root
+    [ $IMAGE = 0 ] || die "the code is part of the image, so nothing in here can change it. On your PC, in the DMAOS folder: git pull; docker compose up -d --build"
     [ -d "$CODE" ] || die "not installed"
     check_src
     tmp=$(mktemp -d); stage_code "$tmp"
@@ -824,6 +948,7 @@ case "$CMD" in
     ;;
   uninstall)
     need_root
+    [ $IMAGE = 0 ] || die "on your PC, in the DMAOS folder: docker compose down   (with -v it deletes the board and all data too)"
     stop_service
     if [ -f "$CONFDIR/board.previous-link" ]; then
       run rm -f "$CLIENT"
