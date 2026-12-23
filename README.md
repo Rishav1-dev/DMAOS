@@ -7,21 +7,60 @@ board pushes only what passed review. Plain rules in Python and SQLite, no AI in
 
 ![Two agents are refused by the board, then pass its check gate one at a time](docs/demo.gif)
 
+**Hackathon judges:** [what is new](#for-the-hackathon-judges) · [try it in one command](#try-the-tripwire-in-one-command) · the audit phase is on the branch [`audit-mode`](https://github.com/Rishav1-dev/DMAOS/tree/audit-mode)
+
+**The real board in one minute:** real commands and real answers, waiting time cut.
+
+<!-- VIDEO 1: drop dmaos-board-readme.mp4 here -->
+
+**The story behind it**, in under two minutes. Security voice: elevenlabs.io
+
+<!-- VIDEO 2: drop dmaos-story-readme.mp4 here -->
+
 | | |
 |---|---|
-| **52 of 52** hidden acceptance tests passed | a real project built from a written spec by three agents, in 287 s for $1.87 |
-| **0.6 to 0.85×** the time | two agents on the board against one agent alone, on ten library reimplementations |
+| **52 of 52** hidden acceptance tests passed | a real project built from a written spec by three agents, in 287 s for $1.87 (best of five runs) |
+| **0.6 to 0.85×** the time, **1.3 to 1.5×** the cost | two agents on the board against one agent alone, on ten separate library reimplementations |
+| **About the same** time, **2.6×** the cost | the same comparison on a larger, connected project (newest run) |
 | **0 collisions** | atomic claims, dependency order, file ownership and review are enforced by the board, not asked of the agents |
 
 - **Every module is reviewed by another agent** before it counts, and the board runs your checks on the merged code first.
 - **Agents can't cheat.** Each agent is its own Linux user; the board learns who is calling from the kernel, so no agent can act as another, approve its own work or touch the token.
 - **You stay in charge.** An agent proposes a plan, you approve it; the dashboard at `localhost:4747` shows everything live.
 
-Honest trade-off: the board buys speed, review and enforced rules, not savings. Two agents cost 1.3 to 1.5× what one does.
+Honest trade-off: the board buys review, enforced rules and evidence, not savings. It cost more than one agent alone in every comparison we ran, and it was faster only on separate tasks ([numbers](#benchmarks)).
 
-**We do not recommend using DMAOS when dealing with small tasks**, because the overhead in price and time dominates and can worsen your workflow. The board's main characteristic is its ability to save time while keeping costs manageable under heavy and long task burdens.
+**We do not recommend using DMAOS when dealing with small tasks**, because the overhead in price and time dominates and can worsen your workflow. Use it when it matters that a second agent reviews every module, that the board enforces the rules, and that you can see afterwards who did what.
 
 **Works with Claude Code** over MCP. DMAOS never asks for, sees or stores your AI sign-in or API key.
+
+## For the hackathon judges
+
+DMAOS is older than this hackathon. This is what is new, and what is not.
+
+**Before** (November to 20 December 2026, up to commit `5b35b98`): the board with its plans, claims, reviews and checks, a Linux user for each agent, the owner credential, commits and pushes by the board, the dashboard, and all benchmarks below.
+
+**New** (since 22 December 2026):
+
+- **The tripwire.** Every record on the board has to match a command somebody really gave. One that does not locks the board. Only the owner's credential unlocks it; being root is not enough.
+- **Three containers instead of one.** The GitHub token and the dashboard each have a container of their own. The board's container has no network by default.
+- **Read-only board code.** Nothing in a running container can change it, not even root.
+- **The alarm on the dashboard.** It says what happened and shows the command that unlocks the board. The sound is off until you switch it on.
+- **An optional audit phase**, on the branch [`audit-mode`](https://github.com/Rishav1-dev/DMAOS/tree/audit-mode). Fresh AI auditors read a read-only copy of the finished code, in a container without a network, and grade what is wrong. The board runs their examples itself: a finding is proven or refused, and after the fix it is proven fixed. A finding without an example only counts as seen.
+
+**Not covered.** The tripwire notices a break-in, it does not make one impossible, and a very short one can go unseen ([limits](BOARD_SYSTEM.md#89-meltdown-the-tripwire-on-by-default)). An audit is only as good as its auditors: finding nothing does not prove that there is nothing. What agents and auditors read goes to your AI provider, as in every Claude Code session.
+
+### Try the tripwire in one command
+
+![Somebody with root writes a fake review. The board locks, root cannot open it, the owner can](docs/tripwire.gif)
+
+No AI, no key, no GitHub account. You need Docker and Git. On Windows, use Git Bash:
+```
+git clone https://github.com/Rishav1-dev/DMAOS.git && cd DMAOS && sh demo/tripwire_demo.sh
+```
+It takes about a minute. The first time takes some minutes more, because Docker builds the image. It runs in a throwaway container without a network and does not touch your board.
+
+Two scripted agents work on a real board. There is no known way in, so the script opens one by hand: as root, it writes a review that nobody gave. You see the board lock, root fail to unlock it, and the owner's credential open it again. It shows only the tripwire, not the three containers.
 
 ## Start here
 
@@ -256,15 +295,18 @@ Every number below comes from a real run: provider cost, wall-clock time, and co
 
 | Benchmark | What was measured | Result |
 |---|---|---|
-| **A real project from a written spec** (Dungeon Engine) | An agent plans it, the plan is approved, three agents build it; a feature request arrives mid-run; 52 hidden acceptance tests score the result | **14 of 14 tasks, 52 of 52 hidden tests passed**, in 287 s for $1.87 (best of five runs) |
+| **A real project from a written spec** (Dungeon Engine) | An agent plans it, the plan is approved, three agents build it; a feature request arrives mid-run; 52 hidden acceptance tests score the result | **14 of 14 tasks, 52 of 52 hidden tests passed**, in 287 s for $1.87 (best of five runs). In a later comparison one agent alone also passed 52 of 52, in 123 s for $0.43; two agents on the board took 254 s and $1.31 |
 | **Ten library reimplementations** | Two agents on the board against one agent alone, each result checked against the real library | **0.6 to 0.85x the time** at **1.3 to 1.5x the cost** |
+| **A larger, connected project** (LedgerLite, bookkeeping, about 3,000 lines) | Same comparison; 175 hidden acceptance tests score the result | **About the same time** (476 s against 481 s) at **2.6x the cost** ($3.70 against $1.42), 175 of 175 passed. This is the newest run. Six runs on earlier versions of the board took 465 to 648 s and $2.82 to $4.50, and passed 173 to 175. One agent: mean of two runs, 174 and 175 passed |
 | **Long single tasks** (14 tasks) | Same comparison | No time gain (0.98x), 1.57x the cost |
-| **Effort estimates** (100-task calibration run) | How far the board's estimate is from the real time | Typical miss down from **3.4x to 1.18x** |
+| **Effort estimates** (100-task calibration run) | How far the board's estimate is from the real time | Typical miss down from **3.4x to 1.18x**, replayed afterwards on the data of that run |
 
-The board buys speed, review and enforced rules, not savings: every board call is another model turn. The hidden
-tests were checked first against a reference implementation and against planted bugs (every planted bug was caught).
-Every run, with its setup and its failures, is in [`tests/benchmark_results.md`](tests/benchmark_results.md). The
-real-project spec and its hidden tests are in [`tests/bench_project/`](tests/bench_project/), so you can rerun it.
+The board buys review, enforced rules and evidence, not savings: every board call is another model turn. Most numbers
+are one run each, so small differences are noise. The hidden tests of the Dungeon Engine were checked first against a
+reference implementation and against planted bugs (every planted bug was caught). The runs, with their setup and their
+failures, are in [`tests/benchmark_results.md`](tests/benchmark_results.md); the LedgerLite runs and the later Dungeon
+Engine comparison are not in it yet. The Dungeon Engine spec and its hidden tests are in
+[`tests/bench_project/`](tests/bench_project/), so you can rerun it.
 
 ## For developers
 
