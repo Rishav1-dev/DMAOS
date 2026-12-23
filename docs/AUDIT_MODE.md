@@ -48,13 +48,17 @@ The board trusts none of it. It looks up the quoted line, and it **runs the exam
 
 - **proven:** the wrong result really came out.
 - **refused:** something else came out. The auditor gets the real output and can correct the report. You are not bothered with it.
-- **seen:** there is no example, because some things cannot be shown with one (a password in the code, a rare timing problem). The board only checked that the line is there.
+- **seen:** there is no example, because some things cannot be shown with one (a password in the code, a rare timing problem). The board only checked that the line is there. An example that cannot be run at all counts as seen too, and `show` says why.
+
+Two auditors found something in the same place? That is one finding, and `show` prints what each of them wrote (`also: ...`). Two issues of one auditor stay two findings, and nothing is added to a finding you have already decided on.
 
 When everything is in main again, the board runs the examples on the new version. A proven finding is **FIXED, proven** only when "should be" comes out. Otherwise it says STILL THERE, also when the code was changed. Only files that changed have to be reviewed again; `board audit start --all --owner` gives out all of them.
 
 ## Not reviewed is said
 
-A file counts as reviewed only when an auditor has read it completely and sent its report. All others are listed as **NOT REVIEWED**. That matters because an AI auditor can stop early, or be stopped by its model's own safety filter. An auditor that was stopped is not started again with other words: its files stay on the list, and you can see it.
+A file counts as reviewed only when an auditor has read it completely and sent its report after that. All others are listed as **NOT REVIEWED**. That matters because an AI auditor can stop early, or be stopped by its model's own safety filter. An auditor that was stopped is not started again with other words: its files stay on the list, and you can see it.
+
+To go on with the files that are left, begin with `board audit start --owner` again, then steps 2 and 3. The new start gives out only those files; without it the auditors get the old list, and you pay for some files twice.
 
 ## Limits
 

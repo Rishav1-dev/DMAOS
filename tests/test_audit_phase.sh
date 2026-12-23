@@ -100,7 +100,7 @@ ok "the owner sees them, the worst first, with the real line" "$out" "auditor1 h
 M 3002 'start {"part":1,"of":1}' 'read {"paths":["lib/d.py"]}' "report {\"issues\":[$(issue "Also seen" critical lib/c.py 1 "C = 1"),$(issue "Third" low lib/d.py 1 "V = 'Third'")]}" >/dev/null
 out=$($B audit --as owner; $B audit show F1 --as owner)
 ok "all files are reviewed" "$out" "5 of 5 files are reviewed"
-ok "two auditors, one place: one finding with the higher grade" "$out" "critical *seen *waits for you *Second is wrong.*found by auditor1 and auditor2"
+ok "two auditors, one place: one finding with the higher grade, and with both texts" "$out" "critical *seen *waits for you *Second is wrong.*found by auditor1 and auditor2.*also: Also seen: It is wrong"
 M 3003 'start {"part":1,"of":1}' 'report {"issues":[]}' >/dev/null
 ok "an empty report is a report" "$($B audit --as owner)" "auditor3 has read 0 file(s) and sent the report"
 ok "the owner's status points there" "$($B status --as owner)" "3 audit findings wait for you: board audit --owner"
@@ -139,6 +139,10 @@ no "a file that another user wrote in an auditor's name does not count" "$($B au
 ln -s $T/conf $T/found/3-auditor6.json; no "a link is not followed" "$($B audit --as owner)" "auditor6"
 
 echo "== around it"
+M 3001 'start {"part":1,"of":1}' 'read {"paths":["lib/a.py","lib/c.py"]}' 'report {"issues":[]}' >/dev/null
+ok "right after a report, --all still gives out every file" "$($B audit start --all --as owner; $B audit --as owner)" "version 4.*5 file(s) to review.*0 of 5 files"
+ok "... to the auditors too" "$(M 3001 'start {"part":1,"of":1}' 'read {"paths":["lib/a.py"]}' 'report {"issues":[]}' | sed -n '/^YOUR FILES/,/^$/p'; $B audit --as owner)" "lib/a.py.*lib/c.py.*1 of 5 files"
+ok "... and a normal start after it only what is left" "$($B audit start --as owner)" "version 5.*4 file(s) to review"
 ok "no" "$($B audit skip --as owner)" "stop auditors.*NO AUDIT"
 sed -i '/AUDIT_DIR/d' $T/conf
 ok "without the compose setup the owner is told what is missing" "$($B audit start --as owner 2>&1)" "needs DMAOS started from compose.yaml"
@@ -155,4 +159,36 @@ print("PASS  quotes are found, spaces and empty lines aside" if [c.find(t, "y = 
 X
 out=$(python3 /tmp/parts.py "$SRC" 2>&1); echo "$out"
 case "$out" in *FAIL*|*rror*) FAILS=$((FAILS + 1));; esac
+echo "== a file counts when the report comes after it"
+fresh; $B audit start --as owner >/dev/null   # two files: go.sh and lib/a.py
+ALL='read {"paths":["go.sh","lib/a.py"]}'; ONE='start {"part":1,"of":1}'; NONE='report {"issues":[]}'
+given() { M "$1" "$ONE" | sed -n '/^YOUR FILES/,/^$/p'; }
+M 3001 "$ONE" "$NONE" "$ALL" >/dev/null
+ok "read after the report: not reviewed" "$($B audit --as owner)" "0 of 2 files.*NOT REVIEWED: go.sh, lib/a.py"
+out=$(M 3001 "$ONE" "$NONE")
+ok "started again, an empty report: what the one before had read is not in it" "$out $($B audit --as owner)" "They count as not reviewed: go.sh, lib/a.py.*0 of 2 files"
+bad4() { printf '%s' "$1" > $T/found/1-auditor4.json; chown 3004 $T/found/1-auditor4.json; $B audit --as owner 2>&1; }
+for x in '7' '{"go.sh":1}' '[1,null,"../x",["go.sh"],{"a":1}]' '"go.sh"'; do
+  ok "nonsense about what was reported: $x" "$(bad4 "{\"read\":[\"go.sh\"],\"reports\":1,\"reported\":$x,\"findings\":[]}")" "AUDIT, version 1.*0 of 2 files"; done
+
+echo "== going on gives out only what is left"
+M 3001 "$ONE" 'read {"paths":["go.sh"]}' "$NONE" >/dev/null
+$B audit start --as owner >/dev/null   # nobody has looked at that report before
+ok "a new start knows every report" "$(given 3002)" "YOUR FILES, part 1 of 1: lib/a.py (1 lines) *$"
+ok "the advice begins with the new start" "$($B audit --as owner)" "1 of 2 files.*Go on: board audit start --owner, then docker compose --profile audit up -d --build, then in audit/agent: start 3 auditors"
+
+echo "== two issues on one line"
+A() { issue "$1" "$2" lib/a.py 1 "A = 1"; }
+M 3001 "$ONE" "report {\"issues\":[$(A "SQL injection" high),$(A "Never closed" medium)]}" >/dev/null
+ok "one auditor, two issues: two findings" "$($B audit --as owner)" "F1 *high *seen *waits for you *SQL injection .*F2 *medium *seen *waits for you *Never closed "
+$B audit dismiss F1 F2 --as owner >/dev/null
+M 3002 "$ONE" "report {\"issues\":[$(A "Password in the log" critical)]}" >/dev/null
+ok "a dismissed finding takes no new one in" "$($B audit --as owner)" "F3 *critical *seen *waits for you *Password in the log "
+M 3003 "$ONE" "report {\"issues\":[$(A "Other words" high)]}" >/dev/null
+out=$($B audit --as owner; $B audit show F3 --as owner)
+ok "another auditor: one finding, and nothing of it is lost" "$out" "Password in the log (+1 more).*found by auditor2 and auditor3.*Problem: It is wrong.*also: Other words: It is wrong"
+no "... not two" "$out" "F4 "
+ok "... the agent who plans the fix gets both" "$($B audit accept F3 --as owner; $B plan requests --as owner)" "Password in the log.*Also: Other words"
+M 3004 "$ONE" "report {\"issues\":[$(A "Later" low)]}" >/dev/null
+ok "an accepted finding takes no new one in" "$($B audit --as owner)" "F4 *low *seen *waits for you *Later "
 echo "$FAILS failed"; [ $FAILS = 0 ]

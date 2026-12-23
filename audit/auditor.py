@@ -47,13 +47,13 @@ class Project:
         self.files, self.left = code.files(self.top)
         old = self.order.get("reviewed") or {}
         self.todo = {p: t for p, t in self.files.items() if old.get(p) != code.mark(t)}
-        self.mine, self.seen = [], {}
+        self.mine, self.seen, self.whole = [], {}, set()
         self.path = os.path.join(REPORTS, "%d-auditor%d.json" % (self.n, WHO))
         try:
             with open(self.path, encoding="utf-8") as f:
                 self.state = json.load(f)
         except (OSError, ValueError):
-            self.state = {"n": self.n, "read": [], "reports": 0, "findings": []}
+            self.state = {"n": self.n, "read": [], "reported": [], "reports": 0, "findings": []}
 
     def save(self):
         tmp = self.path + ".new"
@@ -63,7 +63,7 @@ class Project:
         os.replace(tmp, self.path)
 
     def unread(self):
-        return [p for p in self.mine if p not in self.state["read"]]
+        return [p for p in self.mine if p not in self.state["reported"]]
 
 
 P = None
@@ -118,9 +118,11 @@ def read(paths, first=1):
         out += got
         done = p.seen.setdefault(path, set())
         done.update(range(begin, at))
-        if len(done) >= len(lines) and path not in p.state["read"]:
-            p.state["read"].append(path)
-            p.save()
+        if len(done) >= len(lines):
+            p.whole.add(path)
+            if path not in p.state["read"]:
+                p.state["read"].append(path)
+                p.save()
         if at <= len(lines):
             out.append("== stopped here: read %s again with first=%d; the files after it were not opened" % (path, at))
             break
@@ -212,6 +214,7 @@ def report(issues):
             asked["%d-auditor%d-%d" % (p.n, WHO, known.index(same(f)))] = i
         good += 1
     p.state["reports"] += 1
+    p.state["reported"] = sorted(p.whole.union(p.state.get("reported") or []))  # read since start: a report speaks for nothing else
     p.save()
     said = answers(p, asked)
     for k, i in asked.items():

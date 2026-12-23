@@ -34,6 +34,7 @@ SEVERITIES = ("critical", "high", "medium", "low")
 OPEN = ("waits for you", "STILL THERE")
 HIDDEN = ("refused", "same")  # an example that came out differently; the same thing told twice
 EACH = 30  # seconds for one example
+TRIES = 3  # for an example that cannot be run, although the sandbox works
 
 
 # ------------------------------------------------------------------ what is known
@@ -132,9 +133,10 @@ def take(st):
         if files is None:
             continue
         sent = number(x.get("reports")) > 0
-        read = [p for p in (x.get("read") if isinstance(x.get("read"), list) else [])[:5000] if isinstance(p, str) and p in files]
-        if sent:
-            reviewed.update({p: code.mark(files[p]) for p in read})
+        read, told = [[p for p in (x.get(k) if isinstance(x.get(k), list) else [])[:5000] if isinstance(p, str) and p in files]
+                      for k in ("read", "reported")]
+        if sent and n >= st.get("since", 0):  # what was read after the last report is in no report
+            reviewed.update({p: code.mark(files[p]) for p in told})
         if n == st.get("n"):
             at_work[who] = {"read": len(read), "sent": sent}
         for i, f in enumerate(dicts(x.get("findings"))[:500]):
@@ -152,7 +154,7 @@ def take(st):
             new = {"id": len(found) + 1, "keys": [key], "n": n, "who": [who], "severity": f["severity"], "file": path, "line": line,
                           "code": quote, "title": clean(f.get("title"), 140), "problem": clean(f.get("problem"), 1500), "fix": clean(f.get("fix"), 1500), **ex}
             same = twin(found, new)
-            if same and (not ex or same.get("run") == ex["run"]):
+            if same:
                 join(same, new)
             else:
                 found.append(new)
@@ -163,11 +165,20 @@ def take(st):
 
 
 def twin(found, f):
-    """Another finding about the same place: two auditors saw it."""
-    return next((o for o in found if o is not f and o.get("mark") not in HIDDEN and (o["n"], o["file"], o["line"]) == (f["n"], f["file"], f["line"])), None)
+    """A finding of another auditor about the same place, not decided yet: most likely the same thing. One auditor's two
+    issues stay two. An example speaks for its own issue only: both have the same one, or one is proven and the other has none."""
+    for o in found:
+        if o is f or o.get("mark") or o.get("fixed") or set(o["who"]) & set(f["who"]) or (o["n"], o["file"], o["line"]) != (f["n"], f["file"], f["line"]):
+            continue
+        bare, other = (o, f) if f.get("run") else (f, o)
+        if all(o.get(k) == f.get(k) for k in ("run", "now", "should_be")) or not bare.get("run") and other.get("proof") == "proven":
+            return o
 
 
 def join(old, new):
+    """One finding out of two. It may be something else after all, so what the other auditor wrote stays in it."""
+    known = [[old["title"], old["problem"]]] + old.get("also", [])
+    old["also"] = known[1:] + [x for x in [[new["title"], new["problem"]]] + new.get("also", []) if x not in known]
     old["keys"] += new["keys"]
     old["who"] = sorted(set(old["who"]) | set(new["who"]))
     old["severity"] = min(old["severity"], new["severity"], key=SEVERITIES.index)
@@ -182,7 +193,8 @@ def due(st):
 
 
 def check(con, limit=20.0):
-    """Runs the examples that are due, for about this long -> False: the sandbox did not answer."""
+    """Runs the examples that are due, for about this long -> False: the sandbox did not answer. One that cannot be run
+    goes behind the others."""
     end, copies = time.monotonic() + limit, {}
     try:
         while time.monotonic() < end:
@@ -190,7 +202,7 @@ def check(con, limit=20.0):
             todo = due(st) if st.get("choice") == "started" else []
             if not todo:
                 return True
-            f = todo[0]
+            f = min(todo, key=lambda f: f.get("tries", 0))
             n = st["n"] if f.get("proof") else f["n"]
             try:
                 if n not in copies:
@@ -201,8 +213,11 @@ def check(con, limit=20.0):
                 rc, out = None, "this version is not kept any more"
             else:
                 rc, out = try_it(f["run"], copies[n])
-                if rc == 126:  # the machine, not the code
-                    return False
+                if rc == 126:  # it was not run. The machine or this example? A program that always works tells
+                    if try_it("python3 -c pass", copies[n])[0] != 0:
+                        return False
+                    if tried(con, f["id"]) < TRIES:
+                        continue
             settle(con, f["id"], n, rc, out)
         return True
     finally:
@@ -223,6 +238,16 @@ def try_it(cmd, run):
     return board_checks.execute(words, EACH, run)
 
 
+def tried(con, fid):
+    """One more try that did not run -> how many there were."""
+    with core.tx(con):
+        st = state(con)
+        f = next((x for x in st.get("findings") or [] if x["id"] == fid), {})
+        f["tries"] = f.get("tries", 0) + 1
+        save(con, st)
+    return f["tries"]
+
+
 def settle(con, fid, n, rc, out):
     """Writes down what came out of one example, and tells the auditor."""
     import board_checks
@@ -232,15 +257,18 @@ def settle(con, fid, n, rc, out):
         f = next((x for x in st.get("findings") or [] if x["id"] == fid), None)
         if f is None or f not in due(st):
             return  # another process was faster
+        f.pop("tries", None)
         f["ran"], f["got"] = n, "".join(c if c.isprintable() or c == "\n" else " " for c in out[-600:]).strip()
         if f.get("proof"):
             f["fixed"] = fits(f["should_be"])
-        elif rc is None:
+        elif rc in (None, 126):  # it could not be run
             f["proof"] = "seen"
         elif fits(f["now"]) and not fits(f["should_be"]):
             f["proof"] = "proven"
             same = twin(st["findings"], f)
-            if same and not same.get("run"):  # seen by one, proven by another: one finding
+            if same:  # seen by one, proven by another: one finding, told by the one who proved it
+                for k in ("title", "problem", "fix"):
+                    same[k], f[k] = f[k], same[k]
                 join(same, f)
                 same.update({k: f[k] for k in ("run", "now", "should_be", "proof", "ran", "got")})
                 f["mark"] = "same"
@@ -323,10 +351,12 @@ def after_done(con, me):
             print("Note for the owner: the audit did not get the new version: %s" % e)
 
 
-def export(con, st):
+def export(con, st, again=False):
     seen = st.get("reviewed") or {}
     got = gitmod.call("export-audit", about={"project": name(), "note": st.get("note") or "", "reviewed": seen if len(seen) <= 2000 else {}})
     st = dict(st, choice="started", n=got["n"], first=st.get("first") or got["n"], commit=got["commit"], at=time.time())
+    if again:  # every file once more: the reports up to now do not count for that
+        st["since"] = got["n"]
     with core.tx(con):
         save(con, st)
     return sync(con)
@@ -358,8 +388,8 @@ def view(con):
 # ------------------------------------------------------------------ the owner's commands
 
 def start(con, a):
-    st = state(con)
-    st = export(con, dict(st, note=(a.note or st.get("note") or "").strip()[:1000], reviewed={} if a.all else st.get("reviewed") or {}))
+    st = sync(con)  # with the last reports: what they cover is not given out again
+    st = export(con, dict(st, note=(a.note or st.get("note") or "").strip()[:1000], reviewed={} if a.all else st.get("reviewed") or {}), a.all)
     with core.tx(con):
         core.add_event(con, "owner", "audit_started", "", n=st["n"])
     left = con.execute("SELECT COUNT(*) FROM tasks WHERE status != 'done'").fetchone()[0]
@@ -408,6 +438,8 @@ def show(con, a):
                                                           f["here"] or f["line"], " and ".join(f["who"])))
         print("\n".join("    | " + "".join(c if c.isprintable() or c == "\t" else " " for c in x)[:200] for x in f["code"].splitlines()))
         print("  Problem: %s" % f["problem"])
+        for title, problem in f.get("also") or []:
+            print("  also: %s: %s" % (title, problem))
         if f.get("proof") == "proven":
             print("  PROVEN, run by the board:\n    run:       %s\n    it printed: %s\n    should be: %s" % (
                 f["run"].replace("\n", "\n               "), f["now"], f["should_be"]))
@@ -415,6 +447,8 @@ def show(con, a):
                 print("    version %d: %s" % (f["ran"], f["got"] or "nothing"))
         elif not f.get("run") or f.get("proof"):
             print("  Seen in the code, not proven: the board only checked that these lines are there.")
+            if f.get("run"):
+                print("  Its example could not be run: %s\n    run: %s" % (clean(f["got"], 600) or "no reason given", clean(f["run"], 600)))
         if f["fix"]:
             print("  Fix: %s" % f["fix"])
         for t in core.sorted_tasks(core.all_tasks(con)):
@@ -450,6 +484,8 @@ def decide(con, a):
                                                                       f["problem"][:500], f["fix"][:300])
         if f is not None and f.get("proof") == "proven" and len(f["run"] + f["should_be"]) < 600:
             more += " It is fixed when this comes out: %s => %s" % (f["run"], f["should_be"])
+        if f is not None:
+            more += "".join(" Also: %s. %s" % (t, p[:300]) for t, p in f.get("also") or [])[:max(0, 1700 - len(more))]
         if ids and (f is None or len(text) + len(more) > 1700):
             project.file_request(con, argparse.Namespace(path="Audit findings. Check each one in the code first, then fix the cause:" + text), "owner")
             remember(con, ids, mark="accepted", request=con.execute("SELECT MAX(id) FROM plan_requests").fetchone()[0])
@@ -475,10 +511,13 @@ def status(con):
     if left:
         print("  NOT REVIEWED: %s%s" % (", ".join(left[:20]), " and %d more" % (len(left) - 20) if len(left) > 20 else ""))
         print("    An auditor that was stopped or gave up sends no report: its files stay here.\n"
-              "    Go on: %s, then in audit/agent: start 3 auditors" % UP)
+              "    Go on: board audit start --owner, then %s, then in audit/agent: start 3 auditors" % UP)
     for f in ranked(st):
         print("    F%-3d %-8s  %-6s  %-18s  %s   (%s:%d)" % (f["id"], f["severity"], "proven" if f.get("proof") == "proven" else "seen", word(con, f),
-                                                       f["title"], f["file"], f["here"] or f["line"]))
+                                                       f["title"] + (" (+%d more)" % len(f["also"]) if f.get("also") else ""), f["file"], f["here"] or f["line"]))
+    for f in ranked(st):
+        if f.get("run") and f.get("proof") == "seen" and not f.get("mark"):
+            print("  F%d: its example could not be run, so nothing is proven. Why: board audit show F%d --owner" % (f["id"], f["id"]))
     if any(f.get("proof") != "proven" for f in ranked(st)):
         print("  proven: the board ran the auditor's example and got the wrong result. seen: only seen in the code.")
     no = sum(f.get("mark") == "refused" for f in st.get("findings") or [])

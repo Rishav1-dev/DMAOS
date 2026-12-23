@@ -149,10 +149,11 @@ After the last module the board asks the owner once: `ALL MODULES COMPLETED. PRO
 - **The way out:** `board audit start --owner` writes a clean copy of main into the volume `dmaos-audit-in`. The auditors' container (`dmaos-auditors`, compose profile `audit`, no network, no rights) mounts it read-only.
 - **Fresh eyes:** an auditor gets the code and its task, nothing of the board or of the agents who wrote it.
 - **The way back:** each auditor writes one file into `dmaos-audit-out`, which the board mounts read-only and treats as untrusted. The kernel says who wrote it, every field is checked, and text loses its control characters.
-- **Examples are run by the board:** `run`, `now` and `should be`, in the same sandbox as every check, on a copy of the version that was read. Another result than `now`: refused, and the auditor hears the real one (`answers.json`, next to the copies). No example: "seen in the code", never "proven".
+- **Examples are run by the board:** `run`, `now` and `should be`, in the same sandbox as every check, on a copy of the version that was read. Another result than `now`: refused, and the auditor hears the real one (`answers.json`, next to the copies). No example, or one that cannot be run after three tries: "seen in the code", never "proven".
+- **One place, two auditors:** one finding with both texts. Never two issues of one auditor, and never into a finding the owner has decided on.
 - **The owner decides** on each finding. `accept` makes an owner request (section 5), so a fix is planned, approved, built and reviewed like all work.
 - **Fixed means proven:** when everything is in main again, the board takes the new version by itself and runs the examples on it. Only `should be` counts.
-- **Not reviewed is said:** a file counts only when an auditor read all of it and sent a report. A changed file has to be reviewed again.
+- **Not reviewed is said:** a file counts only when an auditor read all of it and sent a report after that. A changed file has to be reviewed again. `board audit start --owner` gives out only what is left.
 - Agents cannot start, skip or read an audit. Their own `board audit [--minutes N]` is something else: files changed outside the running tasks.
 
 ## 7. Git: the board commits and pushes

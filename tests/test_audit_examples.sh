@@ -103,4 +103,41 @@ printf 'def total(price, amount):\n    return price * amount\n\n\ndef first(item
 out=$($B audit --as owner)
 ok "fixed now" "$out" "version 3.*F2 *high *proven *FIXED, proven (R1)"
 ok "a fix that got lost again is noticed" "$out" "F1 *high *proven *STILL THERE"
+
+echo "== an example that cannot be run"
+cat > /tmp/sandbox.py <<'X2'
+import sys; sys.path.insert(0, sys.argv[1])   # sandbox.py SRC down|shaky: the examples, with a sandbox that does not work
+import board; board.ext()
+import board_audit, board_checks
+real, runs = board_checks.execute, []
+def execute(cmd, limit, run):
+    mine = "len(first" in str(cmd)
+    runs.append(mine)
+    return (126, "no answer") if sys.argv[2] == "down" or mine and sum(runs) < 3 else real(cmd, limit, run)
+board_checks.execute = execute
+con = board.connect()
+said = [board_audit.check(con) for _ in range(5)]
+print("said", said[0], "|", *["%s: %s |" % (f["title"], f.get("proof") or "open") for f in board_audit.ranked(board_audit.state(con))])
+X2
+export AUDIT_WAIT=0
+stuck=$(I "Never runs" lib/a.py "A = 1" "sh -c './lib/a.py'" "1" "2")
+next=$(I "Waits behind it" lib/orders.py "def first(items):" "from lib.orders import first; print(len(first(['a'])))" "1" "2")
+M 3004 'start {"part":1,"of":1}' "report {\"issues\":[$stuck,$next]}" >/dev/null
+out=$(python3 /tmp/sandbox.py "$SRC" down 2>&1)
+ok "no sandbox: nothing is decided" "$out" "said False.*Never runs: open |.*Waits behind it: open |"
+out=$(python3 /tmp/sandbox.py "$SRC" shaky 2>&1; $B audit --as owner)
+ok "it does not stop the ones behind it, and two bad moments decide nothing" "$out" "proven *waits for you *Waits behind it"
+ok "the owner is told" "$out" "seen *waits for you *Never runs.*F[0-9]*: its example could not be run"
+id=$(printf '%s' "$out" | grep -o 'F[0-9]*: its example' | cut -d: -f1)
+ok "... and why" "$($B audit show "$id" --as owner 2>&1)" "Seen in the code, not proven.*Its example could not be run.*lib/a.py.*ermission denied"
+
+echo "== examples and other auditors"
+M 3005 'start {"part":1,"of":1}' "report {\"issues\":[$(I "Wrong example" lib/orders.py 'KEY = "abc"' "print(5)" "6" "7"),$(I "With proof" lib/orders.py "return price * amount" "from lib.orders import total; print(total(1, -1))" "-1" "!ValueError")]}" >/dev/null
+M 3006 'start {"part":1,"of":1}' "report {\"issues\":[$(I "Seen there" lib/orders.py 'KEY = "abc"'),$(I "Seen by me" lib/orders.py "return price * amount")]}" >/dev/null
+out=$($B audit --as owner)
+ok "a refused example takes no other auditor's issue with it" "$out" "seen *waits for you *Seen there "
+ok "seen by one, proven by another: one finding" "$out" "proven *waits for you *With proof (+1 more)"
+no "... not two" "$out" "Seen by me"
+id=$(printf '%s' "$out" | grep "With proof" | grep -o 'F[0-9]*' | head -1)
+ok "... with what the other one said" "$($B audit show "$id" --as owner)" "found by auditor5 and auditor6.*Problem: It is wrong.*also: Seen by me: It is wrong.*PROVEN"
 echo "$FAILS failed"; [ $FAILS = 0 ]
