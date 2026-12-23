@@ -34,7 +34,7 @@ ok "the setup cannot be done inside the board's container" "$(docker exec $B dma
 
 echo "== the setup, as the owner does it"
 ANSWERS="https://git.test/owner/repo.git\nTest Owner\nowner@example.com\nwrong_token_123\n"
-ok "a wrong token is noticed at once" "$(typed "" "$@")" "the URL or the token is wrong"
+ok "a wrong token is noticed at once" "$(typed "" "$@")" "The URL or the token is wrong"
 ANSWERS="\n\n\n$TEST_TOKEN\n"
 out=$(typed token "$@"); printf '%s' "$out" > "$W/token"
 ok "typed again: it works" "$out" "the push container reached GitHub with the token"

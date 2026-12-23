@@ -174,7 +174,7 @@ def cmd_verify(con, a, me):
         key = gitmod.key_for([tid], t["module"])
         man = gitmod.call("held", key=key)["manifest"]
         if man is not None:
-            source, files = "held:%s" % key, sorted(man)
+            source, files = "held:%s" % key, sorted(man["files"])
     failed, total, lines = run_checks(con, tid, me, a.timeout, source=source, files=files)
     for line in lines:
         print(line)
@@ -331,7 +331,7 @@ def checks_in(con, tid, me, rows, timeout, run_id):
         excerpt = ("; ".join(told) or board_flow.tail_excerpt(out)) if rc else ""
         with core.tx(con):
             con.execute("INSERT INTO check_runs(task,n,ts,rc,secs,excerpt,file,line,by_agent) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (tid, r["n"], time.time(), rc, secs, excerpt, file, line, me))
+                        (tid, r["n"], t0 + secs, rc, secs, excerpt, file, line, me))
         if rc:
             failed += 1
             lines.append("check %d FAIL (exit %d, %.1fs)%s %s" % (

@@ -9,6 +9,7 @@ T=/tmp/board-projects-tests
 PART=${1:-all}
 FAILS=0
 ok() { if printf '%s' "$2" | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); fi; }
+nil() { if [ -z "$2" ]; then echo "PASS  $1"; else echo "FAIL  $1   (expected nothing)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); fi; }
 no() { if printf '%s' "$2" | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | head -8; FAILS=$((FAILS+1)); else echo "PASS  $1"; fi; }
 want() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
 P() { python3 -c "import sys, json; sys.path.insert(0, '$SRC/setup'); import projects as p; c = p.load('$T/board.env'); $1" 2>&1; }
@@ -93,6 +94,9 @@ if want board; then
   SQL $BOARD_DB "update settings set value='$OLD' where key='paused_at'" >/dev/null
   touch -d "@${OLD%.*}" $T/proj/a.py   # the task's file too: activity counts file changes
   cp $BOARD_DB $T/db/control.db
+  cp $BOARD_DB $T/db/review.db; SQL $T/db/review.db "update tasks set status='testing', reviewer='A2', stage_at=1000 where id='T1'" >/dev/null
+  BOARD_DB=$T/db/review.db $B admin resume >/dev/null 2>&1
+  ok "a review keeps its start: the checks that ran before the switch still count" "$(SQL $T/db/review.db "select stage_at from tasks where id='T1'")" "(1000.0,)"
   ok "resume shifts by the paused time" "$($B admin resume 2>&1)" "moved every timer forward by 2:00"
   $B status --as A2 >/dev/null 2>&1
   ok "after a 2-hour pause the task is still A1's (no takeover)" "$(SQL $BOARD_DB "select status, owner from tasks where id='T1'")" "('claimed', 'A1')"
@@ -165,6 +169,17 @@ p.register(c, 'beta', dict(p.project(c, 'alpha'), PROJECT='$S/beta', BOARD_DB='$
     wait $WPID
     ok "a wait started during the switch returns with work in the new project" "$(cat $S/wait.out)" "Scrap task"
     ok "after the switch the service uses the new project" "$(AS status)" "Scrap task"
+    (AS claim T1 >/dev/null; AS release T1 >/dev/null) ; BOARD_DB=$S/dbb/b.db BOARD_OUT=$S/outb BOARD_ROOT=$S/beta $B remove T1 --as owner >/dev/null 2>&1
+    BOARD_DB=$S/dba/b.db BOARD_OUT=$S/outa BOARD_ROOT=$S/alpha $B add "Alpha work" --files al.py --approved --as owner >/dev/null 2>&1
+    BOARD_DB=$S/dbb/b.db BOARD_OUT=$S/outb BOARD_ROOT=$S/beta sh -c "$B add Later --files later.py --as owner; $B claim T2 --as A2" >/dev/null 2>&1  # another agent has it: nothing for A1
+    (AS wait --timeout 25 > $S/wait2.out) & WPID=$!
+    i=0; while [ $i -lt 40 ] && ! pgrep -f "board.py wait --timeout 25" >/dev/null; do sleep 0.1; i=$((i+1)); done; sleep 1
+    ok "(an agent waits for work)" "$(pgrep -f 'board.py wait --timeout 25')" "[0-9]"
+    touch $S/run/switching; sleep 2.5
+    nil "a waiting agent makes room for a switch" "$(python3 -c "import sys; sys.path.insert(0, '$SRC/setup'); import projects as p; print(' '.join(p.busy_commands(p.load('$S/board.env'))))")"
+    printf 'alpha\n' > $S/etc/active; rm -f $S/run/switching; wait $WPID
+    ok "... and goes on waiting in the other project, without a new command" "$(cat $S/wait2.out)" "Alpha work"
+    printf 'beta\n' > $S/etc/active
     printf '{"from": "alpha", "to": "beta", "at": 5, "held": {}}\n' > $S/notice.json
     ok "the service passes the notice on" "$(AS status | head -1)" "^The owner switched to project beta"
     kill $DPID 2>/dev/null; wait $DPID 2>/dev/null

@@ -43,6 +43,7 @@ The task board hands out work with atomic claims, keeps tasks in dependency orde
 - Each terminal you start becomes an agent (A1, A2 …) by itself. If an agent drops and you open a new terminal, it comes back as the same agent with its claimed work.
 - The dashboard at `http://localhost:4747` can send optional Windows/macOS notifications for a plan waiting, a task done, a review failed or a push.
 - You can run several projects, one active at a time. A paused project stays frozen where it was.
+- **A tripwire behind the walls.** Every record on the board has to match a command somebody really gave. One that does not locks everything, and only you can unlock it. See it in a minute, without AI: `sh demo/tripwire_demo.sh`
 
 ## How it works
 

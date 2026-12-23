@@ -402,8 +402,10 @@ git_clone() {
   if [ $YES = 0 ] || [ ! -f "$GITCONF/settings" ]; then return 0; fi
   url=$(git_val URL)
   if [ $IMAGE = 1 ]; then
-    projects_py first-copy || die "could not get $url: the URL or the token is wrong, or the push container is not running (docker compose up -d).
-  Type them again with: docker compose run --rm setup token"
+    projects_py first-copy || die "could not get $url. The line above says why.
+  No internet, or GitHub is away: run the same command again later.
+  The URL or the token is wrong: docker compose run --rm setup token
+  The push container is not running: docker compose up -d"
     say "  the push container reached GitHub with the token, and the board has its copy"
   elif [ -d "$GITDIR/.git" ]; then as_gitsvc -C "$GITDIR" remote set-url origin "$url"
   else as_gitsvc clone -q "$url" "$GITDIR" || die "could not clone $url as gitsvc: the URL or the token is wrong. Type them
@@ -425,6 +427,9 @@ git_setup() {
   fi
   [ "$GQ_SKIP" = 0 ] || exit 1
   git_store; git_clone
+  [ $IMAGE = 1 ] || return 0
+  if [ -f "$CONFDIR/ready" ]; then say "  Pushes that waited for this: board push list --owner, then board push retry ... --owner"
+  else say "The setup is not finished yet. Now run: docker compose run --rm setup"; fi
 }
 
 setgid_dirs() {  # dir: every folder keeps group dmaos for new files. Run as group dmaos: the container has no
@@ -572,6 +577,7 @@ start_service() {
   if running; then say "Service: already running (pid $(cat "$PIDFILE"))"; start_dashboard; return 0; fi
   plan "start $CODE/setup/boardd.py as root (it runs the board as boardsvc and checks as sandbox)"
   if [ $YES = 1 ]; then
+    [ -d "$LOGDIR" ] || mkdir -m 0700 -p "$LOGDIR"  # somebody tidied it away
     setsid python3 "$CODE/setup/boardd.py" </dev/null >>"$LOGDIR/boardd.out" 2>&1 &
     echo $! > "$PIDFILE"
     i=0; while [ $i -lt 20 ] && [ ! -S "$RUNDIR/board.sock" ]; do sleep 0.2; i=$((i + 1)); done

@@ -184,7 +184,9 @@ def pass_many(con, a, me, ids, mod, close):
             raise core.Refuse("; ".join(probs))
     board_runtest.prove(con, me, ids, mod, getattr(a, "example", None))
     for tid in ids:
-        quiet(core.cmd_pass, con, argparse.Namespace(id=tid, force=False, note=getattr(a, "note", "") or ""), me)
+        quiet(core.cmd_pass, con, argparse.Namespace(
+            id=tid, force=False, note=getattr(a, "note", "") or "",
+            missing=lambda t: board_review.pass_problems(con, t, att[t["id"]], mod is None)), me)
     print("PASSED %s%s." % (("module %s: " % mod) if mod else "", ", ".join(ids)))
     if gitmod.enabled():
         if mod:  # tasks of the module passed earlier (a partial fail) go out with it
@@ -265,8 +267,10 @@ def waits_for(t, tasks):
 
 def parked(t, tasks):
     """2026-12-17 (bench run 9): a passed task waiting for its module is not its reviewer's current work. Counting it
-    kept the reviewer from reviewing the module again, and the only way out, board done, closed it unshipped."""
-    return bool(waits_for(t, tasks))
+    kept the reviewer from reviewing the module again, and the only way out, board done, closed it unshipped.
+    2026-12-22: the same for one whose push waits for the owner. The board pushes inside the pass itself, so after it a
+    passed task is nobody's current work."""
+    return gitmod.enabled() and t["status"] == "passed"
 
 
 def wrap_done(orig):
@@ -277,6 +281,10 @@ def wrap_done(orig):
         if not mod and tid in tasks and waits_for(tasks[tid], tasks):
             raise core.Refuse("%s passed review and goes to the main copy with module %s at the module's next pass: "
                               "nothing to finish now (board wait)" % (tid, tasks[tid]["module"]))
+        if gitmod.enabled() and me != "owner" and (tasks[tid]["status"] == "passed" if tid in tasks else any(
+                t["module"] == mod and t["status"] == "passed" for t in tasks.values())):  # done here: never on GitHub
+            raise core.Refuse("%s passed, and its push waits for the owner (board push list). The board finishes it after "
+                              "the push: nothing to do for you (board wait)" % (tid if tid in tasks else mod))
         if not mod and gitmod.enabled() and getattr(a, "no_review", False) and tid in tasks \
                 and tasks[tid]["status"] == "claimed" and tasks[tid]["owner"] == me:
             if me != "owner":

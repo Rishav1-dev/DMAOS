@@ -49,21 +49,30 @@ LOOK_LEDGER = 0.1
 LOOK, LOOK_ALL = 0.02, 0.5          # seconds between two looks for new and changed programs / at everything
 SETTLE = 5.0                        # seconds setpriv may take to become another user, and an ID its file
 SLACK = 0.3                         # seconds of tolerance between two clock readings of one command
+NEAR = 0.02                         # ... where nothing but the reading itself can be off: was the command there when it was written?
 WRITES = {  # what lets work through or gives powers, and the only commands that write it (all others: any command)
     "pass": ("pass", "fail"), "done": ("done", "pass", "fail", "push"), "submit": ("submit", "done"),
     "approve": ("approve",), "plan_approved": ("plan",), "spec_set": ("plan",), "check": ("check",)}
+NAMED = ("pass", "submit")          # ... and only for a task or module that the command named
 OWNED = {"check": ("check", "plan"), "plan": ("plan",), "setting": ("setting", "plan")}  # what only the owner decides
 RULES = ("phase", "spec", "agents", "claim_unit", "cross_module", "auto_balance", "early_start", "run_test", "review_example",
          "fresh_review", "review_again")
 LOOK_THREADS = 0.1
 HARMLESS = 1 << 10 | 1 << 13        # rights any program may hold: low ports and ping
-MONOLOGUE = """dmaos secure.
+MONOLOGUE = """Hi, my name is dmaos secure, and I'm the head of security here at DMAOS.
+If you're seeing this, you must be very, very lost.
+Let's be honest, you're not supposed to be here.
+This is the single most high-security, high-clearance section
+of the whole board. When someone finds you down here,
+you will be terminated.
 
-  So. You found a hole in the wall. A real one, one that nobody knew about.
-  You got one step through it. That was the last step.
-  Everything has stopped: the board, the checks, the pushes. Your friends too, and they know whose fault it is.
-  I wrote down who you are, where you came from and what you touched. The keys are gone from here.
-  Not even root opens this again. Sit down. The owner is on the way."""
+And before you get any ideas, don't think you can just sneak away either.
+No, the second you logged in here, it set off an alarm.
+So if anyone's home, they know exactly where you are.
+Pretty nifty, huh?
+
+Security is very important to us here.
+If I were you, I'd start running."""
 
 
 # ------------------------------------------------------------------ files
@@ -175,6 +184,8 @@ def proc(pid, only=None, tid=None):
         start = int(rest[19])
         with open(at + "/status", encoding="utf-8", errors="replace") as f:
             s = dict(x.rstrip("\n").split(":\t", 1) for x in f if ":\t" in x)
+        if s.get("State", "R")[0] in "ZX":  # it ended between the two looks: the kernel shows it without its parent
+            return None
         uids = [int(x) for x in s["Uid"].split()]
         return {"pid": pid, "ppid": int(s["PPid"]), "start": start, "name": s["Name"], "uid": uids[1], "uids": uids,
                 "marks": int(s.get("Seccomp_filters", 0)), "caps": int(s.get("CapEff", "0"), 16) | int(s.get("CapPrm", "0"), 16)}
@@ -291,7 +302,7 @@ class Breaches:
         pids = {int(x) for x in os.listdir("/proc") if x.isdigit()}
         for gone in self.known.keys() - pids:
             del self.known[gone]
-        for pid in sorted(pids if everything else [x for x in pids if self._moved(x)]):
+        for pid in sorted(pids if everything else self._due(pids)):
             p, old = proc(pid), self.known.get(pid)
             if not p:
                 continue
@@ -366,6 +377,12 @@ class Breaches:
             pass
         return None
 
+    def _due(self, pids):
+        """Who is looked at now: whoever is new or became somebody else, and what the latter had started before."""
+        moved = {x for x in pids if self._moved(x)}
+        turned = {id(self.known[x]) for x in moved if x in self.known}
+        return moved | {x for x, p in self.known.items() if turned and id(p.get("parent")) in turned}
+
     def _moved(self, pid):
         """New, or its folder in /proc no longer belongs to the user it had: one cheap question per program."""
         try:
@@ -429,7 +446,7 @@ class Seen:
         *lines, self.rest = self.rest.split(b"\n")
         for m in map(json.loads, lines):
             if m["what"] == "start":
-                self.asked[m["id"]] = [m["who"], m["uid"], m["now"], None, m["cmd"]]
+                self.asked[m["id"]] = [m["who"], m["uid"], m["now"], None, m["cmd"], m.get("words")]
             elif m["what"] == "end" and m["id"] in self.asked:
                 self.asked[m["id"]][3] = m["now"]
             elif m["what"] == "owner":  # the owner switched it on or off
@@ -442,8 +459,12 @@ class Seen:
 
     def active(self, since, at=None, slack=SLACK):
         """Who had which command running after `since`, and at the moment `at`: [(name, uid, command, id)]"""
-        return [(w, u, c, i) for i, (w, u, s, e, c) in self.asked.items() if (e is None or e + slack >= since) and
+        return [(w, u, c, i) for i, (w, u, s, e, c, _) in self.asked.items() if (e is None or e + slack >= since) and
                 (at is None or (s - slack <= at and (e is None or e + slack >= at)))]
+
+    def named(self, i, *names):
+        words = self.asked[i][5]
+        return words is None or not {n.upper() for n in names if n}.isdisjoint(words)
 
     def behind(self, since, at=None):
         """The agent (its uid) that did what was written then, when it can only be one."""
@@ -466,7 +487,8 @@ def gap(con, t):
         if not done:
             return "it was finished without a command"
     ok, sent = last(["pass"]), last(["submit", "claim", "again"])
-    if not ok or ok["actor"] in (None, "", "board") or (sent and sent["id"] > ok["id"]):
+    freed = con.execute("SELECT MAX(id) FROM events WHERE kind='unlock'").fetchone()[0]  # a break-in can have forged what is older
+    if not ok or ok["id"] < (freed or 0) or ok["actor"] in (None, "", "board") or (sent and sent["id"] > ok["id"]):
         return None if t["status"] == "done" and json.loads(t["files"] or "[]") == [] else "nobody reviewed it"
     if ok["actor"] == "owner":
         return None
@@ -479,20 +501,37 @@ def gap(con, t):
     for r in con.execute("SELECT n FROM checks WHERE task=? AND approved=1 AND cmd != ''", (t["id"],)).fetchall():
         if r["n"] in later:  # the owner's change came after the review
             continue
+        since = (t["id"], r["n"], (begun["ts"] if begun else 0) - SLACK)
         run = con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? AND ts<=? ORDER BY id DESC LIMIT 1",
-                          (t["id"], r["n"], (begun["ts"] if begun else 0) - SLACK, ok["ts"] + SLACK)).fetchone()
+                          (*since, ok["ts"] + SLACK)).fetchone() or \
+            con.execute("SELECT rc FROM check_runs WHERE task=? AND n=? AND ts>=? ORDER BY id DESC LIMIT 1", since).fetchone()  # the clock was set back
         if not run or run["rc"] != 0:
             return "it passed without its check %d" % r["n"]
     return None
 
 
+def overlap(at, took, end, secs):
+    """Seconds that a check the service ran (it ended `at`) and an entry of the ledger have in common; below 0: apart.
+    secs below took: the clock was set back while the check ran, so the entry's own start means nothing."""
+    return min(at, end) - max(at - took, end - max(secs, took))
+
+
+def words(argv):
+    """What a command names, for Seen.named: tasks and modules, wherever they stand. None: too much to tell."""
+    out = [x.upper() for x in argv[1:] if len(x) <= 80 and not x.startswith("-")]
+    return out if len(json.dumps(out)) < 3000 else None
+
+
 def wall():
     """How far the clock on the wall (time.time) is ahead of the one nobody can set (time.monotonic)."""
+    best = None
     for _ in range(20):
         a, w, b = time.monotonic(), time.time(), time.monotonic()
-        if b - a < 0.001:  # not interrupted in between
+        if best is None or b - a < best[0]:
+            best = (b - a, w - (a + b) / 2)
+        if best[0] < 0.001:  # not interrupted in between
             break
-    return w - (a + b) / 2
+    return best[1]
 
 
 def open_db(db):
@@ -571,6 +610,7 @@ class Ledger:
                 "SELECT id, task, n, ts, rc, secs, by_agent, n=0 OR (n>0 AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.task=check_runs.task "
                 "AND c.n=check_runs.n AND c.cmd LIKE '%=>%')) AS plain FROM check_runs WHERE id>? ORDER BY id", (self.run,)).fetchall()
             now, tasks, owned = self._finished(), self._tasks(), self._owned()
+            module = {r["id"]: r["module"] for r in self.con.execute("SELECT id, module FROM tasks")} if events else {}
             new = [x for x in now if self.done.get(x) != now[x]]
             gaps = [(x, gap(self.con, self.con.execute("SELECT * FROM tasks WHERE id=?", (x,)).fetchone())) for x in new]
             early = {(r["task"], r["actor"]) for r in self.con.execute("SELECT task, actor FROM events WHERE kind='written'")}
@@ -585,14 +625,17 @@ class Ledger:
         seen.take()  # after the read: whoever wrote it had asked before
         # a clock that was set between two looks says nothing about when; that the command was there still counts
         when = (lambda ts: None) if abs(clock - was) > 0.1 else (lambda ts: ts - clock)
+        near = NEAR + min(abs(clock - was), 0.1)
         for e in events:
             who = (e["actor"] or "board").split(".")[0]
             may = WRITES.get(e["kind"])
             if (who == "board" and not may) or e["kind"] in ("project_paused", "project_resumed") or \
                     (e["kind"] == "submit" and (e["task"], e["actor"]) in early):  # the board submits early work itself
                 continue
-            if not any(w == who and (not may or c in may) for w, _, c, _ in seen.active(self.read, when(e["ts"]))):
-                out.append(("the ledger says that %s did \"%s\", but %s gave no such command" % (e["actor"], e["kind"], who),
+            if not any(w == who and (not may or c in may) and (e["kind"] not in NAMED or seen.named(i, e["task"], module.get(e["task"])))
+                       for w, _, c, i in seen.active(self.read, when(e["ts"]), near)):
+                out.append(("the ledger says that %s did \"%s\", but %s gave no such command%s" % (
+                    e["actor"], e["kind"], who, " (%s)" % e["task"] if e["task"] else ""),
                             seen.behind(self.read, when(e["ts"]))))
         for r in runs:
             if r["rc"] != 0:
@@ -602,7 +645,7 @@ class Ledger:
             mine = {i for w, _, _, i in seen.active(self.read) if w == who}
             ran = {}  # of each command: the run that fits this entry's time best (its neighbours only touch it)
             for i, at, rc, took in seen.ran:
-                fits = 0.0 if end is None else min(at, end) - max(at - took, end - secs)
+                fits = 0.0 if end is None else overlap(at, took, end, secs)
                 if i in mine and fits > -0.02 and (i not in ran or fits >= ran[i][0]):
                     ran[i] = (fits, rc)
             if not ran or (r["plain"] and 0 not in [rc for _, rc in ran.values()]):
@@ -701,6 +744,10 @@ def unreviewed(db, key, held=(), held_at=0.0, by_owner=False):
     try:
         with contextlib.closing(open_db(db)) as con:
             rows = con.execute("SELECT * FROM tasks WHERE (module=? OR id=?) AND status='passed'", (key, key)).fetchall()
+            if not rows and by_owner:  # an older board let its reviewer call it done while the push still waited
+                left = con.execute("SELECT ids FROM pushes WHERE key=? AND state IN ('gated', 'held', 'sending')", (key,)).fetchone()
+                rows = [r for x in (json.loads(left["ids"]) if left else [])
+                        for r in con.execute("SELECT * FROM tasks WHERE id=? AND status='done'", (x,))]
             if not rows and by_owner:  # board done T --no-review --owner: the owner's own work
                 rows = con.execute("SELECT * FROM tasks WHERE id=? AND status='claimed' AND owner='owner'", (key,)).fetchall()
                 took = con.execute("SELECT actor FROM events WHERE task=? AND kind='claim' ORDER BY id DESC LIMIT 1", (key,)).fetchone()
@@ -855,6 +902,14 @@ def repair(conf):
         con.close()
 
 
+def mark_unlock(db):
+    """In the board's list, before anything opens: no review older than this line counts for work that is not in main
+    yet (gap here, board_again.after_unlock there). Otherwise the unlock would make a forged review a real one."""
+    if there(db):
+        with contextlib.closing(sqlite3.connect("file:%s?mode=rw" % db, uri=True, timeout=5)) as con, con:
+            con.execute("INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,'owner','unlock','','{}')", (time.time(),))
+
+
 def note(conf, e):
     """Evidence: in the root-only log and in `docker logs`, which nobody in the container can take back."""
     line = json.dumps(e)
@@ -992,10 +1047,16 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
         return 1, "REFUSED: not from in here. On your PC, in the DMAOS folder: docker compose run --rm setup %s\n" % (
             "unlock" if what == "clear" else "meltdown " + what)
     if proof(conf, presented) != "owner":
+        if separate(conf) and presented:
+            return 1, "REFUSED: that is not your owner credential. Nothing was changed: run the same command again\n"
         return 1, "REFUSED: this needs the owner credential, being root is not enough: board meltdown %s --owner\n" % what
     if what == "clear":
         if not locked(conf):
             return 0, "The board is not locked.\n"
+        try:
+            mark_unlock(db)
+        except sqlite3.Error as e:
+            return 1, "REFUSED: still locked, the board's records cannot be written (%s): %s\n" % (e, db)
         d, bad = facts(conf), unseal(conf, presented)
         if bad:
             return 1, "REFUSED: %s. See docs: a lost seal means new IDs and a new token\n" % bad
@@ -1005,7 +1066,8 @@ def command(conf, db, argv, presented, tell_watcher=lambda: None):
         note(conf, {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "reason": "the owner unlocked the board"})
         tell_dashboard(db, d, False)
         return 0, "Unlocked: %s. The evidence stays in %s\n" % (
-            "the agents' IDs are back" if separate(conf) else "the agents' IDs and the GitHub token are back", path(conf, "meltdown.log"))
+            "the agents' IDs are back" if separate(conf) else "the agents' IDs and the GitHub token are back", path(conf, "meltdown.log")) + \
+            "Work that passed but is not in main yet is reviewed again: a break-in can forge a review.\n"
     if locked(conf):
         return 1, for_owner(conf)
     if what == "on":

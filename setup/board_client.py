@@ -49,8 +49,14 @@ def conf():
                     k, _, v = line.partition("=")
                     c[k.strip()] = v.strip().strip('"')
     except OSError:
-        sys.exit("board: %s is missing; the owner runs setup.sh install" % CONF)
+        sys.exit("board: not set up yet. The owner, on the PC in the DMAOS folder: docker compose run --rm setup" if image() else
+                 "board: %s is missing; the owner runs setup.sh install" % CONF)
     return c
+
+
+def image():
+    """The code came with the image, so this container is one of compose.yaml's. (Agents cannot look into /opt/dmaos.)"""
+    return os.path.exists("/usr/local/sbin/dmaos-entrypoint")
 
 
 def wants_owner(argv):
@@ -210,8 +216,9 @@ def ask(argv, c, as_owner):
             if time.monotonic() < end:  # a restart takes a few seconds
                 time.sleep(0.5)
                 continue
-            sys.stderr.write("board: the board service is not running. The owner starts it in the Docker Desktop Exec "
-                             "tab: sh %s/setup/setup.sh start\n" % c.get("CODE", "/opt/dmaos"))
+            sys.stderr.write("board: the board service is not running. The owner starts it " + (
+                "on the PC, in the DMAOS folder: docker compose restart dmaos\n" if image() else
+                "in the Docker Desktop Exec tab: sh %s/setup/setup.sh start --yes\n" % c.get("CODE", "/opt/dmaos")))
             return 3
     try:
         s.sendall((json.dumps(req) + "\n").encode())

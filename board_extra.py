@@ -166,6 +166,8 @@ def task_activity(t, seen):
 
 def sweep(con, me):
     """Open tasks whose agent went quiet. Runs at the start of every board command and every 30 s in `board serve`."""
+    for fn in core.HOOKS["sweep"]:
+        fn(con)
     if any(fn(con, me) for fn in core.HOOKS["skip_sweep"]):
         return []
     limit = INACTIVE_MINUTES * 60
@@ -435,6 +437,8 @@ def capture_diffs(con, t, stage):
     rows = [(tid, p, kind, add, rem, diff, stage, now) for p, kind, add, rem, diff in found]
     changed = [p for p, _, _, _, _ in found]
     tracked = set(paths) | declared_anywhere(con)  # another task's file is that task's business, not this one's
+    for r in con.execute("SELECT detail FROM events WHERE kind='main_news' AND ts>=?", (t["claimed_at"] or 0,)):
+        tracked.update(x for names in json.loads(r["detail"]).values() for x in names)  # came from GitHub
     for p in undeclared_since(t["claimed_at"] or time.time(), tracked):
         rows.append((tid, p, "undeclared", 0, 0, "(changed while this task ran; no task declared it)", stage, now))
     with core.tx(con):

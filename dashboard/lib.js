@@ -205,18 +205,20 @@
   // The lock screen of a meltdown: facts for the owner ('' while the board is not locked).
   function lockScreen(m) {
     if (!m || !m.locked) return '';
+    var how = /^(.*?)(?: {2,}(.*))?$/.exec(m.unlock || '').slice(1);  // the command, and where to type it
     var rows = [['When', m.ts && m.ts + ' (container time)'], ['What', m.reason], ['Agent behind it', m.agent || 'not known'], ['As user', m.role && m.role + ' (uid ' + m.uid + ')'],
       ['Process', m.pid && m.pid + ', started by ' + m.ppid], ['Seen in', m.socket], ['Program', m.cmd]];
-    return '<h1>Board locked</h1><p>Nothing runs and nothing is pushed until you unlock it.</p><dl>' +
+    return '<h1>' + (m.agent ? 'Agent breached: ' + esc(m.agent) : 'Break-in detected') + '</h1><p>The board is locked. Please unlock it with this command:</p><code>' + esc(how[0]) +
+      '</code> ' + esc(how[1] || '') + '<p>First look at what happened. Until you unlock it, nothing runs and nothing is pushed.</p><dl>' +
       rows.filter(function (r) { return r[1]; }).map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join('') +
-      '</dl><p>Know what happened? Unlock it:</p><code>' + esc(m.unlock) + '</code>';
+      '</dl>';
   }
 
   // The dashboard in its own container outlives the board: say so, instead of showing old data as if it were live.
   function stopped(s) {
     if (!s || !s.board || s.board.alive) return '';
     if (!s.board.seen) return 'The board is not set up yet, or starts just now. Setup, once, in the DMAOS folder: docker compose run --rm setup';
-    return 'The board has stopped: no news since ' + clock(s.board.seen, s.tz_minutes) + '. Below is its last state. Start it in the DMAOS folder: docker compose up -d';
+    return 'The board has stopped: no news since ' + clock(s.board.seen, s.tz_minutes) + '. Below is its last state. Start it in the DMAOS folder: docker compose restart dmaos';
   }
 
   var api = { stopped: stopped, lockScreen: lockScreen, esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,

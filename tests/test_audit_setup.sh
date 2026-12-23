@@ -64,7 +64,7 @@ ok "an NPROC limit is set before the exec" "$(cat $SRC/setup/dmaos_connect.py)" 
 
 echo "== gitops: literal pathspecs"
 ok "git runs with --literal-pathspecs" "$(PY 'import gitops; print(gitops.GIT[:2])')" "literal-pathspecs"
-ok "pattern characters are recognised" "$(PY 'import gitops as g; print([bool(g.PATTERN_RE.search(x)) for x in ("a.py", "*.py", "a?b", "[x]", "a:b", "!a", "a!b")])')" "^\[False, True, True, True, True, True, False\]$"
+ok "pattern characters are recognised; brackets are an ordinary name (app/[id]/page.js), as git reads names literally" "$(PY 'import gitops as g; print([bool(g.PATTERN_RE.search(x)) for x in ("a.py", "*.py", "a?b", "[x]", "a:b", "!a", "a!b")])')" "^\[False, True, True, False, True, True, False\]$"
 ok "the commit is refused if it touches an unreviewed path" "$(cat $SRC/setup/gitops.py)" "not reviewed"
 
 echo "== setup.sh: restage, source folder, dashboard squat, reset environment"

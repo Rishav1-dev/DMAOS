@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for board-made commits and pushes (setup/gitops.py, the git socket, board_git.py and the flow).
 # Throwaway folders under /tmp only; a local bare repository stands in for GitHub (no network, no real token).
-#   sh tests/test_r7.sh [copies|push|service|board|flow]
+#   sh tests/test_r7.sh [copies|push|service|board|flow|others|waits]
 set -u
 export BOARD_CLAIM_UNIT=task  # this suite tests single tasks; module claims have their own (test_module_work.sh ...)
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -96,6 +96,9 @@ if want copies; then
   ok "a bad key is refused" "$(g hold ../x lib/new.py)" "bad key"
   ok "sensitive hits: scripts and package.json" "$(g hits '["*.sh","package.json",".github/"]' a/run.sh x/package.json src/m.py .github/w.yml)" "^a/run.sh x/package.json .github/w.yml$"
   ok "the secret list matches board_extra's" "$(cd $SRC && python3 -c 'import sys; sys.path.insert(0,"setup"); import gitops, board_extra; print(gitops.SENSITIVE == board_extra.SENSITIVE)')" "^True$"
+  fresh; (cd $T/copy && git checkout -q --orphan bare && git rm -rqf . && G commit -q --allow-empty -m "nothing yet" && git push -qf origin HEAD:main && git fetch -q origin && git checkout -q -B main origin/main)
+  printf 'NEW = 2\n' > $T/proj/lib/new.py
+  OUT=$(g build shared lib/new.py); ok "a repository whose first commit is empty: a test copy with only the new file" "$OUT $(cd "$T/runs/$OUT/base" 2>/dev/null && find . -type f)" "^[0-9a-f]\{16\} ./lib/new.py$"
 fi
 
 if want push; then
@@ -186,15 +189,15 @@ if want push; then
   ok "the shared folder caught up" "$(git -C $T/proj rev-parse main)" "^$FULL$"
   echo "== push: the safety guard (the project folder must be a clone of the repository)"
   fresh
-  git -C $T/proj remote set-url origin https://example.test/other.git
+  rm -rf $T/proj; mkdir -p $T/proj/lib; (cd $T/proj && git init -q -b main && echo x > x && git add -A && G commit -qm "another project" && git remote add origin https://example.test/other.git)
   printf 'NEW = 2\n' > $T/proj/lib/new.py
   g hold A lib/new.py >/dev/null
   OUT=$(g push A "Module A: Login (TA1)")
   ok "a folder that is a clone of another repository is not pushed from" "$OUT" '"state": "held"'
   ok "the reason says so" "$OUT" "the project folder is not a clone of $T/remote.git"
   ok "nothing reached GitHub" "$(git -C $T/remote.git show main:lib/new.py 2>&1)" "does not exist\|exists on disk, but not in"
-  git -C $T/proj remote set-url origin $T/remote.git
-  ok "with the right origin it pushes" "$(g push A "Module A: Login (TA1)")" '"state": "pushed"'
+  rm -rf $T/proj; git clone -q $T/remote.git $T/proj; printf 'NEW = 2\n' > $T/proj/lib/new.py
+  ok "from the right folder it pushes" "$(g push A "Module A: Login (TA1)")" '"state": "pushed"'
   FULL=$(git -C $T/remote.git rev-parse main)
   rm -rf $T/proj/.git; (cd $T/proj && git init -q -b main && git remote add origin $T/remote.git && git add -A && G commit -qm unrelated)
   ok "a shared folder with unrelated history is left alone" "$(g sync $FULL)" "shares no history"
@@ -345,7 +348,7 @@ if want board; then
   bfresh; mod_a
   $B test A --as A2 >/dev/null
   mv $T/remote.git $T/remote.git.down   # GitHub is down: same URL, nobody answers
-  ok "GitHub unreachable: held" "$($B pass A --close --as A2 2>&1)" "PUSH WAITS FOR THE OWNER.*could not reach GitHub"
+  ok "GitHub unreachable: held" "$($B pass A --close --as A2 2>&1)" "PUSH DID NOT GO THROUGH.*could not reach GitHub"
   ok "status shows the retry line" "$($B status --as owner 2>&1)" "board push retry A --owner"
   mv $T/remote.git.down $T/remote.git
   ok "retry pushes" "$($B push retry A --as owner 2>&1)" "PUSHED module A"
@@ -355,9 +358,9 @@ if want board; then
   $B test A --as A2 >/dev/null
   mv $T/copy $T/copy.away
   OUT=$($B pass A --close --as A2 2>&1)
-  ok "a git failure at pass is held" "$OUT" "PUSH WAITS FOR THE OWNER"
+  ok "a git failure at pass is held" "$OUT" "PUSH DID NOT GO THROUGH"
   no "and it is not a crash" "$OUT" "Traceback"
-  ok "push list shows it" "$($B push list --as owner 2>&1)" "^A HELD"
+  ok "push list shows it" "$($B push list --as owner 2>&1)" "^A did not go through: HELD"
   mv $T/copy.away $T/copy
   ok "retry pushes once git works again" "$($B push retry A --as owner 2>&1)" "PUSHED module A"
   echo "== board: outside any task, no module, nothing to push"
@@ -621,6 +624,108 @@ if want flow; then
   $B submit TT1 --how x --result y --as A1 >/dev/null 2>&1
   $B test T --as A2 >/dev/null 2>&1
   ok "risky lines in a test file do not hold the push" "$($B pass T --close --as A2 2>&1)" "PUSHED module T"
+fi
+
+if want others; then
+  # colleague FILE TEXT: somebody else pushes to main (also the owner, on github.com). FILE only: it is deleted
+  colleague() {
+    rm -rf $T/c2; git clone -q $T/remote.git $T/c2; mkdir -p "$T/c2/$(dirname "$1")"
+    if [ $# = 2 ]; then printf "$2" > "$T/c2/$1"; else rm "$T/c2/$1"; fi
+    (cd $T/c2 && git add -A && G commit -qm "colleague: $1" && git push -q origin main)
+  }
+  add() { $B add "$1" --files "$2" --approved --as owner | sed -n 's/^ADDED \(T[0-9]*\).*/\1/p'; }
+  sent() { $B submit $1 --how "read it" --result "done" --as A1 2>&1; }  # by A1; A2 reviews and passes
+  pass() { $B test $1 --as A2 > $T/seen.txt 2>&1; $B pass $1 --close --as A2 2>&1; }
+  other() { x=$(add "Other $1" other$1.txt); $B claim $x --as A3 >/dev/null; echo $1 > $T/proj/other$1.txt; $B submit $x --how x --result y --as A3 >/dev/null; pass $x; }  # a push of something else
+  far() { git -C $T/remote.git show "main:$1" 2>&1; }
+
+  echo "== others: what somebody else pushed comes into the agents' folder"
+  bfresh; $B setting claim_unit task --as owner >/dev/null; $B setting auto_next off --as owner >/dev/null 2>&1
+  colleague README.md '# demo\nHow to install\n'; colleague lib/a.py 'A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n'; colleague lib/old.py
+  OUT=$(other 1)
+  ok "a push on top of somebody else's commits works" "$OUT" "PUSHED T1"
+  ok "a new file is there" "$(cat $T/proj/README.md 2>&1)" "How to install"
+  ok "a changed file is up to date" "$(cat $T/proj/lib/a.py)" "B = 2"
+  ok "a deleted file is gone" "$(ls $T/proj/lib/old.py 2>&1)" "No such file"
+  nil "nothing differs from main" "$(git -C $T/proj status --porcelain)"
+  no "his files are not called 'not pushed'" "$($B status --as owner 2>&1)" "Not pushed"
+  ok "the agents hear of it" "$($B status --as A3 2>&1)" "somebody else changed main on GitHub.*README.md"
+  t=$(add "Say how to run it" README.md); $B claim $t --as A1 >/dev/null; echo "Run: python3 a.py" >> $T/proj/README.md; sent $t >/dev/null
+  ok "a later task on the same file is pushed" "$(pass $t)" "PUSHED $t"
+  ok "... and his lines stay" "$(far README.md)" "How to install"
+  echo "== others: both changed the same file"
+  t=$(add "First line" lib/a.py); $B claim $t --as A1 >/dev/null; sed -i 's/^A = 1$/A = 100/' $T/proj/lib/a.py
+  colleague lib/a.py 'A = 1\nB = 2\nC = 3\nD = 4\nE = 500\n'; OUT=$(other 2)
+  ok "other lines: both changes are in the agent's file" "$(tr '\n' ' ' < $T/proj/lib/a.py)" "^A = 100 B = 2 C = 3 D = 4 E = 500 $"
+  sent $t >/dev/null; OUT=$(pass $t); ok "... and go to main together" "$OUT $(far lib/a.py | tr '\n' ' ')" "PUSHED $t.*A = 100 B = 2 C = 3 D = 4 E = 500"
+  no "the reviewer sees only the agent's own change" "$(cat $T/seen.txt)" "^ *+E = 500"
+  t=$(add "Same line" lib/a.py); $B claim $t --as A1 >/dev/null; sed -i 's/^A = 100$/A = 7/' $T/proj/lib/a.py
+  colleague lib/a.py 'A = 8\nB = 2\nC = 3\nD = 4\nE = 500\n'; OUT=$(other 3)
+  ok "the same line: both versions stand in the file" "$(cat $T/proj/lib/a.py)" "^<<<<<<< "
+  ok "... it cannot be submitted like that" "$(sent $t | tail -n 3)" "REFUSED: lib/a.py.*GitHub.*<<<<<<<"
+  printf 'A = 15\nB = 2\nC = 3\nD = 4\nE = 500\n' > $T/proj/lib/a.py; sent $t >/dev/null
+  ok "... once the author decided, it goes to main" "$(pass $t) $(far lib/a.py | head -1)" "PUSHED $t.*A = 15"
+  echo "== others: the same file changed while it was under review"
+  t=$(add "Licence" README.md); $B claim $t --as A1 >/dev/null; echo "Licence: MIT" >> $T/proj/README.md; sent $t >/dev/null; $B test $t --as A2 >/dev/null
+  colleague README.md '# demo (new title)\nHow to install\nRun: python3 a.py\n'
+  ok "the push waits and says why" "$($B pass $t --close --as A2 2>&1)" "PUSH DID NOT GO THROUGH.*main on GitHub changed README.md since the review started"
+  no "... and does not offer a retry, which could not work" "$($B push list --as owner 2>&1)" "push retry"
+  $B push reject $t --reason "main changed" --as owner >/dev/null; $B claim $t --as A1 >/dev/null
+  ok "sent back: the author has both" "$(tr '\n' ' ' < $T/proj/README.md)" "new title.*Licence: MIT"
+  sent $t >/dev/null; ok "the second round pushes both" "$(pass $t) $(far README.md | tr '\n' ' ')" "PUSHED $t.*new title.*Licence: MIT"
+  echo "== others: a file in a folder that a task holds"
+  colleague tools/mine.py 'x = 9\n'
+  t=$(add "Tools" tools/); $B claim $t --as A1 >/dev/null; mkdir -p $T/proj/tools; echo "x = 4" > $T/proj/tools/b.py; OUT=$(other 4)
+  sent $t >/dev/null; ok "the folder's task is pushed" "$(pass $t)" "PUSHED $t"
+  ok "... his file stays" "$(far tools/mine.py)" "x = 9"
+  no "... the reviewer is not told that the author wrote or deleted it" "$(cat $T/seen.txt)" "[-+]x = 9\|b/tools/mine.py"
+  echo "== others: odd files"
+  printf 'old\000old' > $T/proj/logo.bin; (cd $T/c2 && git pull -q && cp $T/proj/logo.bin . && git add -A && G commit -qm logo && git push -q origin main); OUT=$(other 5)
+  printf 'mine\000mine' > $T/proj/logo.bin; (cd $T/c2 && git pull -q && printf 'his\000his' > logo.bin && git add -A && G commit -qm logo2 && git push -q origin main); OUT=$(other 6)
+  ok "both changed a file that is no text: his is there, the agents' is kept beside it" "$(tr -d '\000' < $T/proj/logo.bin) $(tr -d '\000' < $T/proj/logo.bin.yours)" "^hishis minemine$"
+  mkdir -p $T/outside/lib; mv $T/proj/lib $T/proj/lib-away; ln -s $T/outside/lib $T/proj/lib; colleague lib/a.py 'A = 99\n'; OUT=$(other 7)
+  nil "a folder that became a link is never written through" "$(ls $T/outside/lib)"
+  ok "... and the push of other work goes on" "$OUT" "PUSHED"
+  rm $T/proj/lib; mv $T/proj/lib-away $T/proj/lib
+  echo "== others: the repository has a new address"
+  bfresh; mv $T/remote.git $T/renamed.git; sed -i "s#^URL=.*#URL=$T/renamed.git#" $T/gitconf/settings; git -C $T/copy remote set-url origin $T/renamed.git; ln -s $T/renamed.git $T/remote.git
+  OUT=$(other 1); ok "the same repository under a new address: the push goes there" "$OUT" "PUSHED T1"
+  ok "... and the agents' folder follows" "$(git -C $T/proj remote get-url origin)" "renamed.git$"
+fi
+
+if want waits; then
+  echo "== waits: work whose push waits is nobody's current work"
+  bfresh; $B setting claim_unit task --as owner >/dev/null; $B setting auto_next off --as owner >/dev/null 2>&1
+  $B add "One" --files one.txt --approved --as owner >/dev/null; $B add "Two" --files two.txt --approved --as owner >/dev/null
+  $B claim T1 --as A1 >/dev/null; echo 1 > $T/proj/one.txt; $B submit T1 --how x --result y --as A1 >/dev/null; $B test T1 --as A2 >/dev/null
+  mv $T/remote.git $T/away.git
+  ok "GitHub away: the push waits" "$($B pass T1 --close --as A2 2>&1)" "PUSH DID NOT GO THROUGH"
+  ok "board push list says so, with the command to run" "$($B push list --as owner 2>&1 | tr '\n' ' ')" "T1 did not go through.*could not reach GitHub.*board push retry T1 --owner"
+  ok "... and so does the owner's status" "$($B status --as owner 2>&1 | tr '\n' ' ')" "Push did not go through (T1).*board push retry T1 --owner"
+  no "board next does not send the reviewer to board done" "$($B next --as A2 2>&1)" "board done T1"
+  no "board wait does not ask for the pass again" "$($B wait --timeout 1 --as A2 2>&1)" "board pass T1"
+  ok "board done says that the push waits" "$($B done T1 --as A2 --result ok 2>&1)" "REFUSED: T1 passed.*push waits"
+  ok "... it is still open" "$($B push list --as owner 2>&1)" "^T1 did not go through: HELD"
+  ok "the reviewer can take other work" "$($B claim T2 --as A2 2>&1)" "Claimed T2"
+  mv $T/away.git $T/remote.git
+  ok "GitHub back: the owner's retry pushes" "$($B push retry T1 --as owner 2>&1)" "PUSHED T1"
+  echo "== waits: the PC goes off in the middle of a push"
+  # hook NAME SECONDS: GitHub is slow, before (pre-receive) or after (post-receive) it has the push
+  hook() { rm -f $T/remote.git/hooks/*-receive; [ $# = 0 ] || { printf '#!/bin/sh\ncat >/dev/null\nsleep %s\n' $2 > $T/remote.git/hooks/$1; chmod +x $T/remote.git/hooks/$1; }; }
+  cut() {  # ID: A2 passes it, and one second later everything of the board is gone
+    setsid sh -c "$B pass $1 --close --as A2" >/dev/null 2>&1 & p=$!; sleep 1.5; pkill -9 -s $(ps -o sid= -p $(pgrep -f "board.py pass $1" | head -1)) 2>/dev/null; wait $p 2>/dev/null; }
+  echo 2 > $T/proj/two.txt; $B submit T2 --how x --result y --as A2 >/dev/null; $B test T2 --as A1 >/dev/null; $B release T2 --as A1 >/dev/null; $B add "Three" --files three.txt --approved --as owner >/dev/null
+  $B claim T3 --as A1 >/dev/null; echo 3 > $T/proj/three.txt; $B submit T3 --how x --result y --as A1 >/dev/null; $B test T3 --as A2 >/dev/null
+  hook pre-receive 5; cut T3; hook
+  ok "(it is not on GitHub)" "$(git -C $T/remote.git show main:three.txt 2>&1)" "does not exist\|exists on disk"
+  ok "the push stands in the list" "$($B push list --as owner 2>&1)" "^T3 did not go through: HELD.*stopped while"
+  ok "... and in the owner's status" "$($B status --as owner 2>&1)" "board push retry T3"
+  ok "the retry pushes it" "$($B push retry T3 --as owner 2>&1) $(git -C $T/remote.git show main:three.txt 2>&1)" "PUSHED T3.*3"
+  $B add "Four" --files four.txt --approved --as owner >/dev/null; $B claim T4 --as A1 >/dev/null; echo 4 > $T/proj/four.txt; $B submit T4 --how x --result y --as A1 >/dev/null; $B test T4 --as A2 >/dev/null
+  hook post-receive 5; cut T4; hook
+  ok "(this time GitHub has it)" "$(git -C $T/remote.git show main:four.txt 2>&1)" "^4$"
+  ok "the retry finishes the task" "$($B push retry T4 --as owner 2>&1; $B show T4 --as owner 2>&1)" "DONE T4"
+  no "a push that worked is not in the list" "$($B push list --as owner 2>&1)" "T[0-9]"
 fi
 echo "$FAILS failed"
 [ $FAILS = 0 ]

@@ -117,7 +117,7 @@ table.code tr.meta td{color:var(--mut)}
 #lock{position:sticky;top:0;z-index:9;padding:36px 22px 40px;background:#7d0f1c;color:#fff;border-bottom:4px solid #ff4d5e}
 #lock h1{margin:0 0 6px;font-size:40px;line-height:1.1}
 #lock p{margin:0 0 14px;font-size:16px}
-#lock dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0 0 20px;font-size:16px}
+#lock dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0;font-size:16px}
 #lock dt{color:#ffc9cf}#lock dd{margin:0;overflow-wrap:anywhere}
-#lock code{display:inline-block;padding:10px 14px;border-radius:8px;background:#3d060d;font:16px var(--mono);user-select:all}
+#lock code{display:inline-block;margin:0 0 18px;padding:10px 14px;border-radius:8px;background:#3d060d;font:16px var(--mono);user-select:all}
 #lock[hidden]{display:none}

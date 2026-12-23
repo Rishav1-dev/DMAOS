@@ -296,7 +296,9 @@ def cmd_admin(con, a, me):
             _tripwire("owner")
             full = issue(con, "owner", owner=True)
         else:
-            print("owner: already has a credential (board admin regen owner issues a new one)")
+            print("owner: already has a credential. Never seen it, or lost it? A new one: %s" % (
+                "docker compose run --rm setup owner-id" if os.path.exists(os.path.join(core.HERE, "setup", "IMAGE")) else
+                "board admin regen owner"))
         try:
             for pair in [x for x in (a.agents or "").split(",") if x.strip()]:
                 user, _, name = pair.partition(":")
@@ -331,6 +333,10 @@ def cmd_admin(con, a, me):
         if not a.yes:
             raise core.Refuse("this clears every task, event, lock, diff and usage row (identities stay). Add --yes. "
                               "A backup copy is made first.")
+        env = os.path.join(os.environ.get("DMAOS_CONFDIR", "/etc/dmaos"), "board.env")
+        if os.path.isfile(env) and _meltdown().watching(env):
+            raise core.Refuse("the tripwire is watching, and records that vanish lock the board. First: board service stop "
+                              "--owner   then this command   then: board service start --owner")
         import shutil
         bdir = os.path.join(os.path.dirname(core.DB_PATH), "backup")
         os.makedirs(bdir, exist_ok=True)

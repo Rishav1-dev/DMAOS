@@ -57,6 +57,76 @@ A1 add "Escape ' OR 1=1 -- and <script>alert(1)</script>; \$(id)" >/dev/null; ru
 runuser -u agent1 -- python3 -c "import os; os.setuid(0)" 2>/dev/null; board status >/dev/null 2>&1; OWNER status >/dev/null
 sleep 1; ok "no lock" "$(state) $(cat $E/meltdown.log 2>/dev/null)" "^open"
 
+echo; echo "== a breach in the shadow of a real command: the same agent, the same kind, another task"
+for n in five six; do OWNER add "Part $n" --files $n.py --approved >/dev/null; done
+ID() { python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute('SELECT id FROM tasks WHERE title=?', ('Part $1',)).fetchone()[0])"; }
+P5=$(ID five); P6=$(ID six)
+# shadow WHEN: agent2 passes a real task, and right behind it a review of the other task appears (WHEN seconds before now)
+shadow() { printf 'x = 1\n' > /workspace/demo/$2.py; chown agent1:dmaos /workspace/demo/$2.py
+  A1 claim "$3" >/dev/null; A1 submit "$3" --how "import it" --result "x is 1" >/dev/null; A2 test "$3" >/dev/null
+  python3 - "$1" "$3" "$4" <<'PY'
+import sqlite3, subprocess, sys, time
+c = sqlite3.connect("/var/lib/board/board.db", timeout=9)
+r = subprocess.run(["runuser", "-u", "agent2", "--", "board", "pass", sys.argv[2], "--close"], capture_output=True, text=True)
+c.execute("INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)", (time.time() - float(sys.argv[1]), "A2", "pass", sys.argv[3], "{}"))
+c.commit(); print(r.stdout)
+PY
+}
+sleep 1; ok "nothing is locked before" "$(state)" "^open"
+out=$(shadow 0 five "$P5" "$P6"); wait_lock; ok "(the real pass went through)" "$out" "MERGED $P5\|PASSED $P5"; ok "right after a real pass" "$(state) $(why)" 'LOCKED.*A2 did "pass", but A2 gave no such command'
+unlock >/dev/null
+out=$(shadow 0.06 six "$P6" "$P5"); wait_lock; ok "(the real pass went through)" "$out" "MERGED $P6\|PASSED $P6"; ok "with a date from inside the real pass" "$(state) $(why)" 'LOCKED.*A2 did "pass", but A2 gave no such command'
+unlock >/dev/null
+
+echo; echo "== an unlock makes nothing true that was forged"
+echo "== an agent's program with a child that is somebody else"
+child() { python3 - "$1" "$2" "$3" <<'EOF_C'
+import os, sys, time
+user, uid, secs = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])  # the hole itself is played by root: the child is there first, then its parent is the agent
+if os.fork():
+    os._exit(0)
+os.setsid()
+kid = os.fork()
+if kid == 0:
+    if uid:
+        os.setgroups([]); os.setresgid(uid, uid, uid); os.setresuid(uid, uid, uid)
+    time.sleep(0.05 + secs); os._exit(0)
+time.sleep(0.05); os.setgroups([]); os.setresgid(user, user, user); os.setresuid(user, user, user); time.sleep(secs + 0.5)
+EOF_C
+}
+A1=$(id -u agent1); SB=$(id -u sandbox)
+child $A1 $SB 6; wait_lock; ok "a child as sandbox locks" "$(why)" "agent1 started another one as sandbox"; unlock >/dev/null
+child $A1 0 6; wait_lock; ok "a child as root locks" "$(why)" "agent1 started another one as root"; unlock >/dev/null
+n=0; for i in 1 2 3 4 5 6; do child $A1 0 0.15; sleep 1; [ "$(state)" = LOCKED ] && { n=$((n+1)); unlock >/dev/null; }; done
+ok "a child that is root for 0.15 s only: seen each time" "$n" "^6$"
+now() { python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute('SELECT status FROM tasks WHERE id=?', ('$1',)).fetchone()[0])"; }
+sent() { OWNER add "Part $1" --files $1.py --approved >/dev/null; printf 'x = 1\n' > /workspace/demo/$1.py; chown agent1:dmaos /workspace/demo/$1.py
+  A1 claim "$(ID $1)" >/dev/null; A1 submit "$(ID $1)" --how "import it" --result "x is 1" >/dev/null; }  # one at a time: who is done gets the next one
+sent seven; P7=$(ID seven); python3 - "$P7" <<'PY'
+import sqlite3, sys, time  # all at once what the board itself writes for a review
+c = sqlite3.connect("/var/lib/board/board.db", timeout=9)
+c.execute("INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,'A2','pass',?,'{}')", (time.time(), sys.argv[1]))
+c.execute("UPDATE tasks SET status='passed', reviewer='A2' WHERE id=?", (sys.argv[1],)); c.commit()
+PY
+wait_lock; ok "a whole forged review locks the board, and says of which task" "$(state) $(why)" "LOCKED.*A2 did \"pass\", but A2 gave no such command ($P7)"
+unlock >/dev/null; out=$(A2 done "$P7")
+no "... after the unlock nobody can finish on it" "$out" "DONE $P7\|MERGED"
+ok "... it waits for a real review, and nothing locks again" "$(now "$P7") $(state)" "^review open"
+ok "... everybody hears that older news may be false" "$out" "unlocked the board after a break-in"
+A2 test "$P7" >/dev/null; ok "... and the real one counts" "$(A2 pass "$P7" --close)" "MERGED $P7"
+OWNER module add M8 --paths eight >/dev/null; mkdir -p /workspace/demo/eight; chown agent1:dmaos /workspace/demo/eight; chmod 2775 /workspace/demo/eight
+for n in a b; do OWNER add "Part 8$n" --files "eight/$n.py" --module M8 --approved >/dev/null; printf 'x = 1\n' > /workspace/demo/eight/$n.py; chown agent1:dmaos /workspace/demo/eight/$n.py; done
+P8=$(ID 8a); P8b=$(ID 8b); for t in "$P8" "$P8b"; do A1 claim "$t" >/dev/null; A1 submit "$t" --how "import it" --result "x is 1" >/dev/null; done
+A2 test M8 >/dev/null; A2 fail M8 --tasks "$P8b" --reason "x must be 2" >/dev/null; ok "(real work waits for main: another part of its module failed)" "$(now "$P8")" "^passed"
+SQL "INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)" NOW A1 claim "$P7" '{}'; wait_lock; unlock >/dev/null; A2 status >/dev/null; sleep 0.5
+ok "real work that was waiting when the lock came is reviewed again, without an alarm" "$(now "$P8") $(state)" "^review open"
+printf 'x = 2\n' > /workspace/demo/eight/b.py; A1 claim "$P8b" >/dev/null; A1 submit "$P8b" --how "import it" --result "x is 2" >/dev/null; A2 test M8 >/dev/null
+A2 pass M8 --close > $W/m8.txt; ok "... and then goes to main with the rest" "$(now "$P8") $(now "$P8b") $(state) $(tr '\n' ' ' < $W/m8.txt)" "^done done open.*MERGED"
+sent nine; P9=$(ID nine); SQL "INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,?,?,?,?)" NOW A2 pass "$P9" '{}'; wait_lock; unlock >/dev/null
+SQL "UPDATE tasks SET status='passed', reviewer='A2' WHERE id=?" "$P9"; wait_lock
+ok "a forged review from before the unlock does not count later either" "$(state) $(why)" "LOCKED.*$P9 counts as passed, but nobody reviewed it"; unlock >/dev/null
+A2 test "$P9" >/dev/null; ok "... a real one does" "$(A2 pass "$P9" --close) $(state)" "MERGED $P9"
+
 echo; echo "== a breach: work in the name of an agent that gave no command"
 OWNER remove T2 >/dev/null; OWNER add "Part two" --files two.py --approved >/dev/null
 T=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"SELECT id FROM tasks WHERE title='Part two'\").fetchone()[0])")
@@ -197,10 +267,11 @@ SQL "INSERT OR REPLACE INTO pushes(key,mod,ids,state,reason,hash,approved,ts) VA
 OUT=$(OWNER push approve "$N"); wait_lock
 ok "the owner is fooled into approving work nobody reviewed: it stops before main" "$(state) $(why)" "LOCKED.*work was on its way to main, but nothing of $N passed a review"
 no "... and it is not on main" "$OUT" "MERGED"; unlock >/dev/null; SQL "DELETE FROM pushes WHERE key=?" "$N"
-cp -p $E/ids/agent1.id $W/a1.id; echo "x0000000000000000000" > $E/ids/agent1.id; wait_lock
+cp -p $E/ids/agent1.id $W/a1.id; echo "z0000000000000000000" > $E/ids/agent1.id; wait_lock
+# (z: no ID that byhand above can have left behind, or nothing would change here)
 ok "an ID file changed by hand, while nobody gives a command" "$(state) $(why)" "LOCKED.*ID file of agent1 was changed, but the owner gave no such command"
 unlock >/dev/null; cat $W/a1.id > $E/ids/agent1.id; wait_lock; unlock >/dev/null; ok "... the owner puts it right" "$(A1 whoami)" "Verified"
-echo "x0000000000000000000" > $E/ids/agent1.id; wait_lock; OWNER meltdown clear >/dev/null; echo "y0000000000000000000" > $E/ids/agent1.id; wait_lock
+echo "z0000000000000000000" > $E/ids/agent1.id; wait_lock; OWNER meltdown clear >/dev/null; echo "y0000000000000000000" > $E/ids/agent1.id; wait_lock
 ok "... also in the very moment the owner unlocks" "$(state) $(why)" "LOCKED.*ID file of agent1 was changed, but the owner gave no such command"
 unlock >/dev/null; cat $W/a1.id > $E/ids/agent1.id; wait_lock; unlock >/dev/null; ok "... and the owner puts that right too" "$(A1 whoami)" "Verified"
 
@@ -231,6 +302,9 @@ try: subprocess.run(["/usr/bin/no-such-program"])
 except OSError as e: print("errno", e.errno)') $(state)" "^errno 2 open"
 
 echo; echo "== own words, a broken lock, off again"
+printf '{"uid": %s}' "$(id -u agent1)" > $E/LOCKDOWN
+ok "the agent behind it gets the speech of the head of security" "$(A1 status | tr '\n' ' ')" "REFUSED: the board is locked.*head of security here at DMAOS.*I'd start running"
+no "... nobody else does" "$(A2 status)" "head of security"
 printf 'You again.\n' > $E/monologue.txt
 printf '{"uid": %s}' "$(id -u agent1)" > $E/LOCKDOWN
 ok "monologue.txt replaces the text for the agent behind it" "$(A1 status)" "You again"

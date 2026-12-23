@@ -307,7 +307,9 @@ nothing is pushed. The dashboard says what happened. Read it first. Then unlock 
 docker compose run --rm setup unlock
 ```
 
-It asks for your owner credential.
+It asks for your owner credential. Work that had passed its review but was not in main yet is then reviewed again,
+because a break-in can forge a review. If the dashboard named a setting, a plan or a check, look at that one yourself:
+the unlock does not change it back.
 
 ## Part 11: when something goes wrong
 
@@ -322,6 +324,10 @@ It asks for your owner credential.
 | An agent says `NOTHING LEFT FOR YOU. Tell the owner ...` | Everything is done. The agent stops. |
 | `/mcp` shows `dmaos` failed | Is Docker Desktop running? Does `docker ps` show `dmaos`? Did you start `claude` inside the `agent` folder? |
 | A review failed | Nothing to do: the work goes back to its author with the reason, and they fix it. |
+| `Push did not go through (T1): could not reach GitHub` | No internet, or GitHub is away. Later: `board push retry T1 --owner`. |
+| `Push did not go through (T1): the board stopped while it was on its way` | The PC went off in the middle of a push. `board push retry T1 --owner` finishes it, whether GitHub already has it or not. |
+| `Push did not go through (T1): main on GitHub changed README.md since the review started` | You or somebody else changed the same file on GitHub. `board push reject T1 --owner --reason "main changed"`: the agent then has both changes and sends it again. |
+| `The token is wrong or has expired` | Make a new one, then `docker compose run --rm setup token`, then the retry. |
 | `port is already allocated` at install | Something else uses port 4747. Start with `$env:DMAOS_PORT="4748"; docker compose up -d`. |
 
 To check the safety walls at any time (agents can't read the board, the IDs or each other):

@@ -125,15 +125,21 @@ t('lockScreen: empty while the board is not locked', () => {
   assert.strictEqual(L.lockScreen(null), '');
   assert.strictEqual(L.lockScreen({ locked: false, reason: 'x' }), '');
 });
+t('lockScreen: no agent is blamed when none is known', () => {
+  const h = L.lockScreen({ locked: true, reason: 'x', agent: null, unlock: 'u' });
+  assert.ok(h.includes('Break-in detected') && !h.includes('Agent breached'));
+  const c = L.lockScreen({ locked: true, reason: 'x', unlock: 'do this     (on your PC)' });
+  assert.ok(c.includes('<code>do this</code>') && c.includes('(on your PC)'), 'only the command is in the box to copy');
+});
 t('lockScreen: facts and the unlock command, escaped', () => {
   const h = L.lockScreen({ locked: true, ts: '2026-12-22 22:00:00', reason: 'a <b>program', role: 'agent1', uid: 2001, pid: 7, ppid: 6, agent: 'agent1', socket: 'the processes', cmd: '', unlock: 'board meltdown clear --owner' });
-  for (const x of ['Board locked', 'a &lt;b&gt;program', 'agent1 (uid 2001)', '7, started by 6', 'board meltdown clear --owner']) assert.ok(h.includes(x), x);
+  for (const x of ['Agent breached: agent1', 'The board is locked. Please unlock it with this command:', 'a &lt;b&gt;program', 'agent1 (uid 2001)', '7, started by 6', 'board meltdown clear --owner']) assert.ok(h.includes(x), x);
   assert.ok(!h.includes('<b>') && !h.includes('Command'));
 });
 t('stopped: silent while the board writes, else when it was last seen and what to do', () => {
   assert.strictEqual(L.stopped({ tz_minutes: 0 }), '');                      // the board's own page (no container of its own)
   assert.strictEqual(L.stopped({ board: { alive: true, seen: 5 } }), '');
-  assert.match(L.stopped({ tz_minutes: 0, board: { alive: false, seen: 50400 } }), /stopped.*14:00.*docker compose up -d/);
+  assert.match(L.stopped({ tz_minutes: 0, board: { alive: false, seen: 50400 } }), /stopped.*14:00.*docker compose restart dmaos/);
   assert.match(L.stopped({ board: { alive: false, seen: null } }), /docker compose run --rm setup/);
 });
 

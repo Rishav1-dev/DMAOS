@@ -186,6 +186,62 @@ def record(con, key, mod, ids, state, reason="", hash_="", approved=0):
         core.add_event(con, "board", "push_" + state, ids[0], key=key, reason=reason, hash=hash_)
 
 
+def running(mark):
+    """Whether the board command that wrote this mark ("pid start-time") still runs."""
+    pid, _, begun = (mark or "").partition(" ")
+    return bool(begun) and started(pid) == begun
+
+
+def started(pid):
+    try:
+        with open("/proc/%s/stat" % pid, encoding="utf-8", errors="replace") as f:
+            return f.read().rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def on_its_way(con, key, mod, ids, approved):
+    """Written before the push begins: when the PC goes off in the middle, the push is still in the owner's list."""
+    with core.tx(con):
+        con.execute("INSERT OR REPLACE INTO pushes(key, mod, ids, state, reason, hash, approved, ts) "
+                    "VALUES(?,?,?,'sending','',?,?,?)", (key, mod or "", json.dumps(ids), "%d %s" % (
+                        os.getpid(), started(os.getpid())), 1 if approved else 0, time.time()))
+
+
+def tell_taken(con, taken):
+    """What others pushed to main is in the project folder now (gitops.take_in): the agents hear of it, and the diffs of
+    running work leave it out."""
+    if not taken:
+        return
+    how = {k: sorted(p for p, x in taken.items() if x["how"] == k) for k in ("new", "merged", "both", "beside")}
+    with core.tx(con):
+        core.add_event(con, "board", "main_news", "", **{k: v[:200] for k, v in how.items() if v})
+        for t in core.all_tasks(con).values():
+            if t["status"] in ("todo", "done", "proposed") or not con.execute(
+                    "SELECT 1 FROM snapshots WHERE task=? LIMIT 1", (t["id"],)).fetchone():
+                continue
+            for p, x in taken.items():
+                if any(p == f or p.startswith(f.rstrip("/") + "/") for f in core.jl(t["files"])):
+                    con.execute("DELETE FROM snapshots WHERE task=? AND path=?", (t["id"], p))
+                    if x["text"] is not None:
+                        con.execute("INSERT INTO snapshots(task,path,content,sha) VALUES(?,?,?,'')", (t["id"], p, x["text"]))
+    print("  " + news_of(how))
+
+
+def news_of(d):
+    def some(names):
+        return ", ".join(names[:6]) + (" (+%d more)" % (len(names) - 6) if len(names) > 6 else "")
+    out = "somebody else changed main on GitHub, and the project folder has it now: " + some(
+        sorted(x for k in ("new", "merged", "both", "beside") for x in d.get(k) or []))
+    if d.get("merged"):
+        out += ". Merged with changes made here: " + some(d["merged"])
+    if d.get("both"):
+        out += ". THE SAME LINES were changed here and there: %s. Whoever works on it: look for <<<<<<<" % some(d["both"])
+    if d.get("beside"):
+        out += ". No text, so his version is there and ours is kept as NAME.yours: " + some(d["beside"])
+    return out
+
+
 def ensure_held(con, key, ids):
     man = call("held", key=key)["manifest"]
     if man is None:
@@ -197,6 +253,8 @@ def close_as(con, me, ids, result):
     """Finish the tasks (the reviewer, or the owner for a push he approved or retried)."""
     force = me == "owner"
     for tid in ids:
+        if core.all_tasks(con)[tid]["status"] == "done":  # a push that stopped half-way, finished by hand meanwhile
+            continue
         v3.quiet(core.cmd_done, con, argparse.Namespace(id=tid, force=force, no_review=False, result=result,
                                                          changed=""), me)
     after = core.all_tasks(con)
@@ -286,15 +344,18 @@ def ship(con, me, ids, mod, approved=False, close=None):
             print("  Owner: board push approve %s --owner   or   board push reject %s --owner --reason \"...\""
                   % (key, key))
             return False
+    on_its_way(con, key, mod, ids, approved)
     try:
         res = call("commit-push", key=key, message=message_for(con, ids, mod))
     except core.Refuse as e:  # the tasks are passed already: never lose the push, hold it for the owner
         res = {"state": "held", "reason": "the board's git work failed: %s" % e}
+    tell_taken(con, res.get("taken"))
     if res.get("state") == "held":
         record(con, key, mod, ids, "held", res.get("reason", ""), approved=1 if approved else 0)
-        print("PUSH WAITS FOR THE OWNER: %s is not pushed: %s" % (label(ids, mod), res.get("reason", "")))
-        print("  Owner: board push retry %s --owner   or   board push reject %s --owner --reason \"...\""
-              % (key, key))
+        print("PUSH DID NOT GO THROUGH: %s is not on GitHub: %s" % (label(ids, mod), res.get("reason", "")))
+        if re.search(r"Authentication failed|could not read Username|Permission to .* denied|error: 40[13]", res.get("reason", "")):
+            print("  The token is wrong or has expired. A new one first: %s" % board_help.on_pc("board git setup --owner"))
+        print("  Owner, run: %s" % to_run({"key": key, "state": "held", "reason": res.get("reason")}))
         return False
     pushed = res.get("state") == "pushed"
     result = "pushed %s" % res["hash"] if pushed else "nothing to push"
@@ -320,11 +381,26 @@ def forget(con, key):
     except core.Refuse:
         pass
     with core.tx(con):
-        con.execute("DELETE FROM pushes WHERE key=? AND state IN ('gated','held')", (key,))
+        con.execute("DELETE FROM pushes WHERE key=? AND state IN ('gated','held','sending')", (key,))
 
 
 def waiting(con):
-    return con.execute("SELECT * FROM pushes WHERE state IN ('gated','held') ORDER BY ts").fetchall()
+    """The pushes that wait for the owner, also one that was under way when the board stopped."""
+    out = []
+    for r in map(dict, con.execute("SELECT * FROM pushes WHERE state IN ('gated','held','sending') ORDER BY ts")):
+        if r["state"] == "sending":
+            if running(r["hash"]):
+                continue
+            r.update(state="held", reason="the board stopped while it was on its way to GitHub")
+        out.append(r)
+    return out
+
+
+def to_run(r):
+    if "send it back" in (r.get("reason") or ""):  # a retry would say the same again
+        return "board push reject %s --owner --reason \"main changed\"" % r["key"]
+    return "board push %s %s --owner   or   board push reject %s --owner --reason \"...\"" % (
+        "approve" if r["state"] == "gated" else "retry", r["key"], r["key"])
 
 
 def cmd_push(con, a, me):
@@ -333,11 +409,13 @@ def cmd_push(con, a, me):
         if not rows:
             print("Nothing waits to be pushed.")
         for r in rows:
-            print("%s %s (%s): %s" % (r["key"], r["state"].upper(), ", ".join(json.loads(r["ids"])), r["reason"]))
+            print("%s %s: %s (%s): %s" % (r["key"], "waits for your yes" if r["state"] == "gated" else "did not go through",
+                                          r["state"].upper(), ", ".join(json.loads(r["ids"])), r["reason"]))
+            print("  Owner, run: %s" % to_run(r))
         return
     v3.require_owner(me, "board push %s" % a.action)
     key = (a.key or "").strip()
-    row = con.execute("SELECT * FROM pushes WHERE key=? AND state IN ('gated','held')", (key,)).fetchone()
+    row = next((r for r in waiting(con) if r["key"] == key), None)
     if not row:
         raise core.Refuse("nothing waits to be pushed for %s (board push list)" % (key or "?"))
     ids, mod = json.loads(row["ids"]), row["mod"] or None
@@ -378,10 +456,10 @@ def footer(con):
         return []
     out = []
     for r in waiting(con):
-        cmd = ("board push approve %s --owner" % r["key"]) if r["state"] == "gated" else \
-              ("board push retry %s --owner" % r["key"])
-        out += ["Push waits (%s): %s" % (r["key"], r["reason"]),
-                "  %s   or   board push reject %s --owner --reason \"...\"" % (cmd, r["key"])]
+        if re.search(r"Authentication failed|could not read Username|Permission to .* denied|error: 40[13]", r["reason"] or ""):
+            out.append("The token is wrong or has expired. A new one first: %s" % board_help.on_pc("board git setup --owner"))
+        out += ["%s (%s): %s" % ("Push waits for your yes" if r["state"] == "gated" else "Push did not go through", r["key"], r["reason"]),
+                "  Run: %s" % to_run(r)]
     if not pushes():  # no git: nothing is pushed, so nothing is "not pushed"
         return out
     try:
@@ -401,9 +479,11 @@ def footer(con):
 
 def register(sub, cmd):
     def event_core(ev, tasks):
+        d = json.loads(ev["detail"] or "{}")
+        if ev["kind"] == "main_news":
+            return news_of(d)
         if not ev["kind"].startswith("push_"):
             return None
-        d = json.loads(ev["detail"] or "{}")
         state = ev["kind"][5:]
         if state == "pushed":
             return "the board pushed %s (%s)" % (d.get("key"), d.get("hash"))

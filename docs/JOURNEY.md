@@ -101,7 +101,7 @@ was cheaper or faster.
 - check disputes.
 
 **New on Dec 22:**
-- the tripwire: independent testers got 11 of 51 break-ins past the first version. Those gaps are closed, and the same scripts now find none;
+- the tripwire: independent testers got 11 of 51 break-ins past the first version. Those gaps are closed. The demo then showed one more, a forged review right behind a real one; that is closed too;
 - three containers: read-only board code, with the GitHub token and the dashboard each in a container of its own.
 
 **Being tested now:** audit mode, a trial version that is not released yet.

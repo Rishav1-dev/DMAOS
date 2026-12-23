@@ -387,6 +387,12 @@ def handle_board(conn, uid):
         frame(conn, b"X", str(rc).encode())
         log("board user=root cmd=admin regen %s rc=%d" % (ascii(req["argv"][2][:20]), rc))
         return
+    while board_command(conn, uid, user, who, presented, req):
+        pass  # the owner switched projects while it waited for work: it goes on waiting, in the new one
+
+
+def board_command(conn, uid, user, who, presented, req):
+    """Runs one command of the board. True: it was a wait that made room for a project switch."""
     no = commands.refusal(req["argv"]) if uid != 0 else None
     if no:  # not in the dictionary: nothing starts
         frame(conn, b"O", no.encode())
@@ -430,16 +436,20 @@ def handle_board(conn, uid):
             env[k] = cenv[k]
     su, sg = ids_of(C["SERVICE_USER"])
     t0 = time.time()
-    tell("start", id=os.getpid(), who=who if uid == 0 else agent_name(user), uid=uid, cmd=(req["argv"] or ["-"])[0][:20])
+    tell("start", id=os.getpid(), who=who if uid == 0 else agent_name(user), uid=uid, cmd=(req["argv"] or ["-"])[0][:20],
+         words=meltdown.words(req["argv"]))
     held = guard(su, sg, lambda path, argv: path in PROGRAMS, uid or None)
     p = subprocess.Popen([sys.executable, os.path.join(C["CODE"], "board.py")] + req["argv"], cwd=a["PROJECT"],
                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          user=su, group=sg, extra_groups=[project_gid()], start_new_session=True, close_fds=True,
                          preexec_fn=held.lock if held else None)
     out = p.stdout.fileno()
-    gone = told = False
+    gone = told = moved = False
     while True:
         r, _, _ = select.select([out, conn], [], [], 1)
+        if req["argv"][:1] == ["wait"] and os.path.exists(mark):
+            moved = True
+            break
         if meltdown.locked(CONF):  # tripped while this command ran: stop it too
             told = gone = True
             break
@@ -460,13 +470,16 @@ def handle_board(conn, uid):
             except OSError:
                 gone = True
                 break
-    if gone:
+    if gone or moved:
         try:
             os.killpg(p.pid, signal.SIGTERM)
         except OSError:
             pass
     rc = p.wait()
     tell("end", id=os.getpid())
+    if moved and not meltdown.locked(CONF):
+        log("board user=%s cmd=wait made room for a project switch after %.1f s" % (user, time.time() - t0))
+        return True
     try:
         if told or meltdown.locked(CONF):  # tripped while it ran, perhaps by this very command
             frame(conn, b"O", lock_text(uid).encode())

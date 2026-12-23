@@ -232,7 +232,7 @@ def _check(con, t, me):
         return
     stale = [(d, why, diff) for d, why, diff in
              ((d, failed_after(con, d, t["stage_at"]), changes(con, d)) for d in needs) if why and diff]
-    failed, total, lines = (1, 1, [prob]) if prob else board_checks.run_checks(con, tid, author)
+    failed, total, lines = (1, 1, [prob]) if prob else board_checks.run_checks(con, tid, me or author)
     dead = bool(failed and lines[0].startswith("run test FAIL"))
     passed = "it does not run" if dead else "%d of %d checks %s" % (
         (failed, total, "fail") if failed else (total, total, "pass")) if total else "it runs" if lines else "nothing to run"

@@ -85,7 +85,9 @@ services:
     restart: "no"
     depends_on: [dmaos, push]
     entrypoint: ["/usr/local/sbin/dmaos-setup"]
-    environment: *board
+    environment:
+      <<: *board
+      DASH_PORT: "${DMAOS_PORT:-4747}"   # only for the address it prints
     network_mode: none
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
     tmpfs:

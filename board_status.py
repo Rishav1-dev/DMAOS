@@ -9,6 +9,7 @@ import sys
 import time
 import board_again
 import board_early
+import board_git
 import board_review
 from board_who import COMPACT, FULL_STATUS, HARDENED, IMPLICIT, explicit_as, trunc
 
@@ -129,7 +130,7 @@ def holder_text(t, seen):
     if st == "testing":
         return " (%s tests it)" % t["reviewer"]
     if st == "passed":
-        return " (%s must push)" % t["reviewer"]
+        return " (its push waits)" if board_git.enabled() else " (%s must push)" % t["reviewer"]
     if st == "written":
         return " (%s wrote it)" % t["owner"]
     if st == "incomplete":

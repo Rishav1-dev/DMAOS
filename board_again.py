@@ -42,6 +42,7 @@ def migrate(con):
 
 def register():
     core.add_hook("event_text", event_text)
+    core.add_hook("sweep", after_unlock)
 
 
 def default(con):
@@ -116,6 +117,21 @@ def reopen(con, t, g, why):
         core.add_event(con, "board", "again", t["id"], why=why)
     gitmod.record_submit(con, t["id"])
     print("%s %s: %s" % (TAG, t["id"], why))
+
+
+def after_unlock(con):
+    """After a break-in no review from before the owner's unlock counts: somebody can have forged it. What passed and is
+    not in main yet is reviewed again (setup/meltdown.py stops it before main in any case)."""
+    waiting = con.execute("SELECT id, module FROM tasks WHERE status='passed'").fetchall()
+    freed = waiting and con.execute("SELECT MAX(id) FROM events WHERE kind='unlock'").fetchone()[0]
+    for t in waiting if freed else []:
+        if con.execute("SELECT 1 FROM events WHERE task=? AND kind='pass' AND id>?", (t["id"], freed)).fetchone():
+            continue
+        gitmod.forget(con, t["module"] or t["id"])  # the copy that waited for main goes too
+        with core.tx(con):
+            if con.execute("UPDATE tasks SET status='review', reviewer=NULL, stage_at=? WHERE id=? AND status='passed'",
+                           (time.time(), t["id"])).rowcount:
+                core.add_event(con, "board", "again", t["id"], why="no review from before the unlock counts")
 
 
 def after_fix(con):

@@ -111,6 +111,11 @@ How DMAOS grew from a shared to-do list for two agents into an enforced, self-in
   - Of 51 break-ins it should have noticed, it caught 40 and missed 11.
   - Ordinary work must never lock the board. Of 51 ordinary cases, 3 did, for two reasons: git tidying up after about 50 passes, and a restart of the service while a submit or pass ran.
   - Each miss and each false alarm was fixed, with a test that failed first. The same scripts then ran again, with 3 more break-ins: 54 of 54 caught, 51 of 51 ordinary cases quiet.
+- **One more gap, found by the tripwire's own demo:** a forged review went unnoticed when it was written within 0.3 seconds of a real review by the same agent. Now a command covers only the moments when it ran, and only the tasks it named.
+- **And one behind the unlock:** a review forged together with the task's status locked the board, but after the owner's unlock it counted as a real one. Now no review from before an unlock counts, and work that is not in main yet is reviewed again.
+- **A second outside tester, 47 more ordinary cases:** 11 locked the board for no reason (7 causes), 5 ran into ordinary faults. All but one are fixed, each with a test. The one that is left stands in the limits: a root script that turns into an agent in the moment it starts a helper.
+- **A third one used the three real containers like an ordinary owner, 25 cases.** The worst finding was much older than the tripwire: an edit made on github.com was undone by the next task on the same file, and no reviewer saw it. Now the board brings the commits of others into the agents' folder first. Also fixed: a push that waited for the owner could lock the board, a power cut in the middle of a push lost it, one waiting agent blocked a project switch, and a renamed repository blocked every push.
+- **Before the release every outside script ran once more, and that was needed.** A break-in that lasts 0.15 seconds was caught only about half the time, so the earlier 54 of 54 was partly luck. The cause is fixed, and two complete runs then caught 54 of 54. In 123 ordinary cases the board had locked 16 times; one rare case is left, and it stands in the limits.
 
 What locks the board, and its limits: [BOARD_SYSTEM.md](../BOARD_SYSTEM.md), section 8.9.
 

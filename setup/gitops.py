@@ -10,6 +10,7 @@ Safety rules kept everywhere here:
     appears on a command line, in an error, a log or the output.
 """
 import contextlib
+import errno
 import fnmatch
 import grp
 import hashlib
@@ -35,7 +36,7 @@ GIT = ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "cr
        "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always",
        # Git tidies up by itself now and then. Not in the background: there the tripwire cannot see who starts it.
        "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
-PATTERN_RE = re.compile(r"[*?\[\]:]|^!")  # characters git would read as a pathspec pattern or magic
+PATTERN_RE = re.compile(r"[*?:]|^!")  # pathspec patterns or magic, were git not told to read names literally ([id] is a usual name)
 KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}$")
 RUN_RE = re.compile(r"^[0-9a-f]{16}$")
 TOKEN_RE = re.compile(r"(gh[pousr]_|github_pat_)[A-Za-z0-9_]+")
@@ -213,6 +214,15 @@ def safe_read(c, rel):
             os.close(fd)
 
 
+def work_read(c, rel):
+    """safe_read for work that goes on to a check or a review: not while two versions of the same lines stand in it."""
+    data = safe_read(c, rel)
+    if data and HERE_MARK in data:
+        raise GitopsError("%s: the same lines were changed here and on GitHub. Look for <<<<<<< in it, keep what is right, "
+                          "take the marks away, then submit again" % rel)
+    return data
+
+
 def write_into(root, rel, data, mode=0o644):
     """Write (data=None: delete) rel under root without ever following a link inside root."""
     r = clean(rel)
@@ -237,6 +247,40 @@ def write_into(root, rel, data, mode=0o644):
             f.write(data)
 
 
+def put(c, rel, data, runs=False):
+    """Writes (data=None: deletes) a file of the agents' folder, as a git pull would. No link is followed: every folder on
+    the way is opened by itself. New files belong to the project's group, so every agent can go on with them."""
+    parts = clean(rel).split("/")
+    fds = [os.open(c["PROJECT"], os.O_RDONLY | os.O_DIRECTORY)]
+    who, old = ids(c, "SYNC_USER"), os.umask(0o002)
+    try:
+        for part in parts[:-1]:
+            if data is not None:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o775, dir_fd=fds[-1])
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        if data is None:
+            os.unlink(parts[-1], dir_fd=fds[-1])
+            for i in range(len(parts) - 2, -1, -1):  # a folder that is empty now goes too
+                os.rmdir(parts[i], dir_fd=fds[i])
+            return
+        tmp = ".dmaos-" + secrets.token_hex(8)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o775 if runs else 0o664, dir_fd=fds[-1])
+        with os.fdopen(fd, "wb") as f:
+            if who:
+                os.fchown(f.fileno(), who[0], os.fstat(fds[0]).st_gid)
+            f.write(data)
+        os.rename(tmp, parts[-1], src_dir_fd=fds[-1], dst_dir_fd=fds[-1])
+    except OSError as e:
+        if data is None and e.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            return
+        raise GitopsError("%s could not be brought up to date in the project folder (%s)" % (rel, e.strerror))
+    finally:
+        os.umask(old)
+        for fd in fds:
+            os.close(fd)
+
+
 def ignored(c, paths):
     """The paths the board copy's .gitignore ignores (trusted: it is main's)."""
     if not paths or not os.path.isdir(os.path.join(c["GIT_DIR"], ".git")):
@@ -249,7 +293,7 @@ def expand(c, paths):
     """Project-relative files: a folder becomes every file under it (in the shared folder and on main)."""
     out = set()
     proj = c["PROJECT"]
-    t = tip(c) if is_ready(c) else ""
+    t = based(c) if is_ready(c) else ""
     main = None if is_ready(c) else main_dir(c)  # no git: main's files are the board's main copy
     for raw in paths:
         if not raw or not raw.strip():
@@ -393,7 +437,7 @@ def extract_main(c, dest):
         copy_main_into(c, dest)
         return
     t = tip(c)
-    if not t:
+    if not t or not git(c, "ls-tree", t).stdout.strip():  # no commit yet, or one without any file
         return
     p = git(c, "archive", "--format=tar", t)
     with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tar:
@@ -417,7 +461,7 @@ def build_test_copy(c, files, source):
     try:
         extract_main(c, base)
         for f in files:
-            write_into(base, f, held_bytes(c, key, f) if key else safe_read(c, f))
+            write_into(base, f, held_bytes(c, key, f) if key else work_read(c, f))
         for name in config(c).get("test_links", []) or []:
             n = clean(name)
             src = os.path.join(c["PROJECT"], n)
@@ -501,11 +545,11 @@ def hold(c, key, files):
     shutil.rmtree(top, ignore_errors=True)
     os.makedirs(os.path.join(top, "files"), 0o700)
     os.chmod(top, 0o700)
-    man = {"base": tip(c) if is_ready(c) else "", "files": {}}
+    man = {"base": based(c) if is_ready(c) else "", "files": {}}
     try:
         for f in files:
             r = clean(f)
-            data = safe_read(c, r)
+            data = work_read(c, r)
             man["files"][r] = None if data is None else sha(data)
             if data is not None:
                 write_into(os.path.join(top, "files"), r, data, 0o600)
@@ -571,12 +615,13 @@ def commit_push(c, key, message):
     s = settings(c)
     if not s.get("NAME") or not s.get("EMAIL"):
         raise GitopsError("git is not set up: board git setup --owner")
+    taken = {}
     for _ in (1, 2):
-        res = attempt_push(c, key, man, s, message)
+        res = attempt_push(c, key, man, s, message, taken)
         if res != "rejected":
-            return res
-    return {"state": "held", "reason": "GitHub rejected the push twice (someone pushed at the same moment?): "
-                                       "board push retry %s --owner" % key}
+            return dict(res, taken=taken)
+    return {"state": "held", "taken": taken, "reason": "GitHub rejected the push twice (someone pushed at the same moment?): "
+                                                       "board push retry %s --owner" % key}
 
 
 def same_repo(a, b):
@@ -604,31 +649,35 @@ def near_push(c, br, remote):
 
 def shared_origin(c):
     """The shared folder's origin URL, read with an agent's rights (it is agent-writable)."""
-    proj = c["PROJECT"]
-    p = run(c, "SYNC_USER", GIT + ["-c", "safe.directory=%s" % proj, "remote", "get-url", "origin"], cwd=proj,
-            check=False)
+    p = shared(c, "remote", "get-url", "origin", check=False)
     return p.stdout.decode().strip() if p.returncode == 0 else ""
 
 
-def attempt_push(c, key, man, s, message):
+def attempt_push(c, key, man, s, message, taken):
     br, elsewhere = s["BRANCH"], bool(c.get("PUSH_SOCKET"))  # the token is in its own container
-    if s.get("URL") and not same_repo(shared_origin(c), s["URL"]):  # safety guard: right folder, right repository
-        return {"state": "held", "reason": "the project folder is not a clone of %s: board project add <name> "
-                                           "--owner makes one" % s["URL"]}
     if s.get("URL"):
         git(c, "remote", "set-url", "origin", s["URL"], check=False)
     bad = (far_fetch if elsewhere else near_fetch)(c, br)
     if bad:
         return {"state": "held", "reason": bad}
     remote = tip(c, br)
+    if s.get("URL") and not same_repo(shared_origin(c), s["URL"]):  # safety guard: right folder, right repository
+        if not remote or git(c, "merge-base", based(c, folder=True), remote, check=False).returncode:
+            return {"state": "held", "reason": "the project folder is not a clone of %s. Another repository is another "
+                    "project: %s" % (s["URL"], "docker compose run --rm setup project NAME" if elsewhere else
+                                     "board project add NAME --owner")}
+        shared(c, "remote", "set-url", "origin", s["URL"], check=False)  # the same one, under a new address
+    if remote:
+        take_in(c, br, remote, taken)
     files = man["files"]
     odd = sorted(f for f in files if PATTERN_RE.search(f))
     if odd:  # the review and the commit must name the same files: no names git could read as patterns
-        return {"state": "held", "reason": "these names have characters git reads as patterns (* ? [ ] : or a "
+        return {"state": "held", "reason": "these names have characters git reads as patterns (* ? : or a "
                                            "leading !): %s" % ", ".join(odd[:5])}
     if man["base"] and remote and remote != man["base"]:
-        p = git(c, "diff", "--name-only", man["base"], remote, "--", *sorted(files), check=False)
-        changed = [x for x in p.stdout.decode().split("\n") if x]
+        p = git(c, "diff", "--name-only", "-z", man["base"], remote, "--", *sorted(files), check=False)
+        changed = [x for x in p.stdout.decode("utf-8", "surrogateescape").split("\0") if x and blob(c, remote, x) != (
+            held_bytes(c, key, x) if files.get(x) else None)]  # the same there already: an earlier try got through
         if p.returncode or changed:
             return {"state": "held", "reason": "main on GitHub changed %s since the review started: send it back "
                     "for a new review (board push reject %s --owner --reason ...)" % (
@@ -663,7 +712,94 @@ def attempt_push(c, key, man, s, message):
     if res:
         return res
     full = git(c, "rev-parse", "HEAD").stdout.decode().strip()
+    git(c, "update-ref", SHARED, full)
     return {"state": "pushed", "hash": full[:7], "commit": full}
+
+
+# ------------------------------------------------------------------ what others push to main
+
+SHARED = "refs/dmaos/shared"  # in the board's copy: the commit of main that the agents' folder is up to date with
+HERE_MARK, THERE = b"<<<<<<< changed here, by the agents", "changed on GitHub"
+
+
+def shared(c, *a, check=True):
+    """git in the agents' folder, as SYNC_USER"""
+    return run(c, "SYNC_USER", GIT + ["-c", "safe.directory=%s" % c["PROJECT"]] + list(a), cwd=c["PROJECT"], check=check)
+
+
+def based(c, folder=False):
+    """The commit whose files the agents' folder holds. folder: ask the folder itself when the board has not noted it."""
+    p = git(c, "rev-parse", "-q", "--verify", SHARED + "^{commit}", check=False)
+    if p.returncode == 0:
+        return p.stdout.decode().strip()
+    if folder:
+        have = shared(c, "rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).stdout.decode().strip()
+        return have if re.fullmatch(r"[0-9a-f]{40}", have) else "0" * 40
+    return tip(c)
+
+
+def blob(c, commit, path):
+    p = git(c, "cat-file", "blob", "%s:%s" % (commit, path), check=False)
+    return p.stdout if p.returncode == 0 else None
+
+
+def merge3(c, old, mine, new):
+    """-> (the text with both changes, whether the same lines were changed on both sides: then both stand in it, marked)"""
+    top = os.path.join(c["RUNS_DIR"], "merge-" + secrets.token_hex(8))
+    os.makedirs(top, 0o700)
+    try:
+        for name, data in (("mine", mine), ("old", old), ("new", new)):
+            with open(os.path.join(top, name), "wb") as f:
+                f.write(data)
+        chown_tree(c, top, "GIT_USER")
+        p = git(c, "merge-file", "-p", "-L", HERE_MARK[8:].decode(), "-L", "before", "-L", THERE, "mine", "old", "new",
+                cwd=top, check=False)
+        if p.returncode > 127:
+            raise GitopsError("git could not merge: %s" % err_text(c, p))
+        return p.stdout, p.returncode > 0
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+
+
+def take_in(c, br, new, taken):
+    """Brings what others changed on GitHub (the owner on github.com, a colleague) into the agents' folder: until 2026-12-22
+    only the folder's git moved on, its files stayed old, and the next task on such a file undid the change without a
+    word. Files that nobody changed here are replaced, others get both changes. taken: path -> what happened to it."""
+    was = based(c, folder=True)
+    if was == new:
+        return
+    if git(c, "merge-base", was, new, check=False).returncode:  # unknown, or another history: nothing to compare with
+        git(c, "update-ref", SHARED, new)
+        return
+    items = git(c, "diff-tree", "-r", "--raw", "-z", "--no-renames", was, new).stdout.decode("utf-8", "surrogateescape").split("\0")
+    for about, path in zip(items[::2], items[1::2]):
+        modes = about.lstrip(":").split(" ")[:2]
+        if set(modes) - {"100644", "100755", "000000"}:  # links and submodules: the board never copies them
+            continue
+        try:
+            mine = safe_read(c, path)
+        except GitopsError:  # a link, a folder or a secret stands there: the board does not touch it
+            continue
+        old, his = blob(c, was, path), blob(c, new, path)
+        if mine == his:
+            continue
+        text, how = his, "new"
+        if mine is not None and mine != old:
+            if his is None:
+                text, how = mine, "both"  # deleted there, changed here: it stays, and whoever works on it hears of it
+            elif b"\0" in mine + his:
+                put(c, path + ".yours", mine)
+                how = "beside"
+            else:
+                text, twice = merge3(c, old or b"", mine, his)
+                how = "both" if twice else "merged"
+        if text != mine:
+            put(c, path, text, modes[1] == "100755")
+        plain = his is not None and b"\0" not in his and len(his) < 200000 and len(taken) < 200
+        taken[path] = {"how": how, "text": his.decode("utf-8", "replace") if plain else None}
+    git(c, "checkout", "-q", "-f", "-B", br, new)
+    sync_shared(c, new)
+    git(c, "update-ref", SHARED, new)
 
 
 def far(c, req, bundle=None, folder=None):
@@ -741,10 +877,9 @@ def first_copy(c):
 def sync_shared(c, commit):
     """Move the shared folder's main to the pushed commit (index follows, working files untouched), as SYNC_USER."""
     br = settings(c)["BRANCH"]
-    proj = c["PROJECT"]
 
     def sg(*a, check=True):
-        return run(c, "SYNC_USER", GIT + ["-c", "safe.directory=%s" % proj] + list(a), cwd=proj, check=check)
+        return shared(c, *a, check=check)
     head = sg("symbolic-ref", "-q", "HEAD", check=False).stdout.decode().strip()
     if head != "refs/heads/%s" % br:
         return "shared folder is not on %s: its git was left alone" % br
@@ -792,8 +927,17 @@ def outside(c):
     """Paths that differ from main in the shared folder (changed, deleted or new; ignored files left out), as
     SYNC_USER. The board drops the ones a task declared: the rest are "not pushed"."""
     proj = c["PROJECT"]
-    p = run(c, "SYNC_USER", GIT + ["-c", "safe.directory=%s" % proj, "status", "--porcelain=v1", "-z", "-uall",
-                                   "--no-renames"], cwd=proj, check=False)
+    sg = GIT + ["-c", "safe.directory=%s" % proj]
+    # Anybody in the project can name programs there (git lfs, nbstripout). None of them runs as SYNC_USER: filters are
+    # switched off by name, submodules (which have settings of their own) are not entered.
+    named = run(c, "SYNC_USER", sg + ["config", "--null", "--name-only", "--get-regexp", r"^filter\."], cwd=proj, check=False)
+    off = {}
+    for i, x in enumerate(sorted({k.rpartition(".")[0] for k in named.stdout.decode("utf-8", "replace").split("\0") if k})):
+        off.update({"GIT_CONFIG_KEY_%d" % (2 * i): x + ".process", "GIT_CONFIG_VALUE_%d" % (2 * i): "",
+                    "GIT_CONFIG_KEY_%d" % (2 * i + 1): x + ".required", "GIT_CONFIG_VALUE_%d" % (2 * i + 1): "false",
+                    "GIT_CONFIG_COUNT": str(2 * i + 2)})
+    p = run(c, "SYNC_USER", sg + ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=all"],
+            cwd=proj, env=off, check=False)
     if p.returncode:
         return []
     out = []

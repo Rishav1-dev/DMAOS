@@ -81,8 +81,11 @@ def read_plan_file(path, root):
         raise core.Refuse("the plan file is not a regular file")
     if os.path.getsize(real) > MAX_FILE:
         raise core.Refuse("the plan file is larger than 2 MB")
-    with open(real, "rb") as f:
-        data = f.read(MAX_FILE + 1)
+    try:
+        with open(real, "rb") as f:
+            data = f.read(MAX_FILE + 1)
+    except PermissionError:
+        raise core.Refuse("the board may not read the plan file: chmod 644 %s" % path)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:

@@ -165,6 +165,13 @@ $B claim TB1 --as A2 >/dev/null; pay; $B submit TB1 --as A2 --result pay >/dev/n
 no "only its author or the owner may take a waiting module back" "$($B release TB1 --as A1 2>&1)" "RELEASED"
 ok "... the author may" "$($B release TC1 --as A2 >/dev/null; $B release TB1 --as A2 2>&1)" "RELEASED TB1"
 
+echo "== whose command ran the checks"
+new who
+$B status --as A3 >/dev/null; $B claim TB1 --as A2 >/dev/null; pay; $B submit TB1 --as A2 --result pay >/dev/null
+base 10; $B submit TA1 --as A1 --result base >/dev/null; $B test TA1 --as A3 >/dev/null 2>&1; $B pass TA1 --close --as A3 >/dev/null 2>&1
+ok "a waiting module is checked when its need passes" "$(st TB1)" "^TB1 [rt]e[a-z]* A2$"
+ok "... in the name of the agent whose command did it, not of the author, who gave none" "$(sql "SELECT by_agent FROM check_runs WHERE task='TB1' AND n > 0 ORDER BY id LIMIT 1")" "^A3$"
+
 echo "== the plan's shape"
 T=/tmp/board-early-tests/shape; rm -rf "$T"; mkdir -p "$T/proj" "$T/out" "$T/db"
 export BOARD_DB=$T/db/b.db BOARD_OUT=$T/out BOARD_ROOT=$T/proj BOARD_CONTAINER_LOG=$T/log.txt

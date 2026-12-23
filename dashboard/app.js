@@ -199,22 +199,28 @@
   });
   notifyLabel();
 
-  // the owner's own alarm clip (dashboard/meltdown.mp3, optional); browsers play sound only after a click
-  var clip = L.FILE_MODE ? null : new Audio('meltdown.mp3'), soundOn = false, wasLocked = null;
-  if (clip) clip.addEventListener('loadedmetadata', function () { $('sound').hidden = false; });
+  // An alarm while the board is locked, only if the owner switches it on: browsers allow sound only after a click.
+  // The browser makes the two tones itself, so there is no sound file.
+  var Sound = L.FILE_MODE ? null : window.AudioContext || window.webkitAudioContext, sound = null, siren = null, locked = false;
+  function ring(secs) { // no secs: until hush()
+    hush();
+    var tone = sound.createOscillator(), swing = sound.createOscillator(), depth = sound.createGain(), loud = sound.createGain();
+    tone.type = swing.type = 'square'; tone.frequency.value = 760; swing.frequency.value = 1.6; depth.gain.value = 170; loud.gain.value = 0.12;
+    swing.connect(depth); depth.connect(tone.frequency); tone.connect(loud); loud.connect(sound.destination);
+    tone.start(); swing.start(); siren = [tone, swing];
+    if (secs) siren.forEach(function (x) { x.stop(sound.currentTime + secs); });
+  }
+  function hush() { if (siren) siren.forEach(function (x) { x.stop(); }); siren = null; }
+  $('sound').hidden = !Sound;
   $('sound').addEventListener('click', function () {
-    soundOn = !soundOn;
-    $('sound').textContent = 'Alarm sound: ' + (soundOn ? 'on' : 'off');
-    if (soundOn && !wasLocked) { clip.muted = true; clip.play().then(function () { clip.pause(); clip.currentTime = 0; clip.muted = false; }); }
-    else if (soundOn) clip.play();
-    else clip.pause();
+    if (sound) { hush(); sound.close(); sound = null; } else { sound = new Sound(); ring(locked ? 0 : 0.6); } // a short try, so you know how it sounds
+    $('sound').textContent = 'Alarm sound: ' + (sound ? 'on' : 'off');
   });
   function lock(m) {
     var html = L.lockScreen(m), on = !!html;
     if ($('lock').innerHTML !== html || $('lock').hidden === on) { $('lock').innerHTML = html; $('lock').hidden = !on; }
-    if (on && !wasLocked && soundOn) { clip.currentTime = 0; clip.play().catch(function () {}); }
-    if (!on && wasLocked && clip) clip.pause();
-    wasLocked = on;
+    if (sound && on !== locked) { if (on) ring(); else hush(); }
+    locked = on;
   }
 
   function tick() {

@@ -283,6 +283,13 @@ def cmd_first_copy(c, a):
     return 0
 
 
+def ask(how, question):
+    try:
+        return how(question).strip()
+    except (KeyboardInterrupt, EOFError):
+        raise ProjectError("stopped: nothing was added")
+
+
 def cmd_add(c, a):
     import shutil
     import subprocess
@@ -305,7 +312,9 @@ def cmd_add(c, a):
         os.path.join(cur["GIT_CONF_DIR"], "settings")) else {}
     gname, gmail = a.git_name or s.get("NAME", ""), a.git_email or s.get("EMAIL", "")
     if yes and not url:
-        url = input("  Repository URL (https://github.com/OWNER/REPO.git): ").strip()
+        url = ask(input, "  Repository URL (https://github.com/OWNER/REPO.git): ")
+    if yes and c.get("PUSH_SOCKET") and not url.startswith("https://"):
+        raise ProjectError("the repository URL must start with https://")
     print("New project %s:" % name)
     say(yes, "clone %s into the board's copy %s (as gitsvc, with this project's own token)" % (url or "<URL>", np["GIT_DIR"]))
     say(yes, "clone the board's copy into %s (origin = the repository); read-only until you switch to it" % np["PROJECT"])
@@ -320,10 +329,12 @@ def cmd_add(c, a):
         token = open(tok_file, encoding="utf-8").read().strip()
     else:
         import getpass
-        token = getpass.getpass("  Push token for %s (hidden; this repository only, Contents: read and write): " % url)
+        token = ask(getpass.getpass, "  Push token for %s (hidden; this repository only, Contents: read and write): " % url)
+    if not token:
+        raise ProjectError("a push token is needed: nothing was added")
     if not gname or not gmail:
-        gname = gname or input("  Your git name: ").strip()
-        gmail = gmail or input("  Your git email: ").strip()
+        gname = gname or ask(input, "  Your git name: ")
+        gmail = gmail or ask(input, "  Your git email: ")
     made = [os.path.join(c["PROJECTS_CONF"], name), np["PROJECT"], os.path.dirname(os.path.dirname(np["GIT_DIR"])),
             os.path.dirname(np["BOARD_DB"])]
     try:
@@ -407,7 +418,7 @@ def busy_commands(c):
         except (FileNotFoundError, ProcessLookupError):
             continue  # the command ended meanwhile
         except OSError:
-            out.append("(unknown: cannot read process %s)" % pid)  # fail closed: if in doubt it is busy
+            out.append("an agent (process %s)" % pid)  # fail closed: if in doubt it is busy
             continue
         who = [e[len(b"BOARD_PEER_USER="):].decode() for e in env if e.startswith(b"BOARD_PEER_USER=")]
         if who and who[0] != "root":

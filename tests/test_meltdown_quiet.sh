@@ -108,6 +108,52 @@ echo "x = 2" > /workspace/demo/nine/b.py; A agent1 claim "$b" >/dev/null; A agen
 A agent2 pass M9 --close --example "import nine.b; print(nine.b.x) => 2" > $W/nine.txt
 ok "... and goes to main with it" "$(git -C $W/git/alpha.git ls-tree -r --name-only main | tr '\n' ' ') $(tr '\n' ' ' < $W/nine.txt)" "nine/a.py nine/b.py.*PUSHED"; quiet "a check added after the review"
 
+echo; echo "== ordinary days that locked the board once (found by a tester from outside)"
+new() { OWNER add "$1" --files "$2" --approved >/dev/null; mkdir -p "/workspace/demo/$(dirname "$2")"; echo "x = 1" > "/workspace/demo/$2"; chown -R agent1:dmaos "/workspace/demo/${2%%/*}"; t=$(id_of "$1"); }
+sends() { A agent1 claim "$t" >/dev/null; A agent1 submit "$t" --how "import it" --result "x is 1" >/dev/null; A agent2 test "$t" >/dev/null; }
+now() { python3 -c "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT status FROM tasks WHERE id=?', (sys.argv[2],)).fetchone()[0])" "$DB" "$t"; }
+OWNER setting review_example on >/dev/null; new "Late check" late.py; sends
+A agent2 pass "$t" --close --example "import time; time.sleep(3); import late; print(late.x) => 1" > $W/late.txt & P=$!; sleep 1.5; OWNER check add "$t" "it is there" --cmd "test -s late.py" >/dev/null; wait $P
+ok "the owner adds a check while the pass runs: the pass says so" "$(now) $(tr '\n' ' ' < $W/late.txt)" "^testing.*REFUSED: checks 1 have not passed"; quiet "a check added during a pass"
+ok "... the reviewer runs it as told" "$(A agent2 verify "$t")" "all automatic checks passed"
+ok "... and the pass counts" "$(A agent2 pass "$t" --close --example "import late; print(late.x) => 1")" "PUSHED"; quiet "verify, then pass"; OWNER setting review_example off >/dev/null
+new "Busy" busy.py; OWNER check add "$t" "it is there" --cmd "test -s busy.py" >/dev/null; A agent1 claim "$t" >/dev/null
+python3 -c "import sqlite3, time
+c = sqlite3.connect('$DB', timeout=9, isolation_level=None)
+for _ in range(60): c.execute('BEGIN IMMEDIATE'); time.sleep(0.12); c.execute('COMMIT'); time.sleep(0.01)" & P=$!
+for i in 1 2 3; do A agent1 try "$t" >/dev/null; done; wait $P; quiet "short checks while the board is busy"
+A agent1 submit "$t" --how "import it" --result "x is 1" >/dev/null; A agent2 test "$t" >/dev/null; A agent2 pass "$t" --close --example "import busy; print(busy.x) => 1" >/dev/null; ok "... and the work goes to main" "$(now)" "^done"
+new "Clock" clock.py; OWNER check add "$t" "it is there" --cmd "test -s clock.py" >/dev/null; sends
+ok "the clock was set back between the checks and the pass: still a review with its checks" "$(PYTHONPATH=/opt/dmaos/setup python3 - "$DB" "$t" <<'PY'
+import sqlite3, sys, meltdown
+src = sqlite3.connect(sys.argv[1]); c = sqlite3.connect(":memory:"); src.backup(c); c.row_factory = sqlite3.Row
+at = c.execute("SELECT MIN(ts) FROM check_runs WHERE task=? AND n=1", (sys.argv[2],)).fetchone()[0]
+c.execute("UPDATE check_runs SET ts=ts+5 WHERE task=?", (sys.argv[2],))
+c.execute("INSERT INTO events(ts,actor,kind,task,detail) VALUES(?,'A2','pass',?,'{}')", (at + 1, sys.argv[2])); c.execute("UPDATE tasks SET status='passed' WHERE id=?", (sys.argv[2],))
+row = lambda: c.execute("SELECT * FROM tasks WHERE id=?", (sys.argv[2],)).fetchone()
+print(meltdown.gap(c, row())); c.execute("UPDATE check_runs SET rc=1 WHERE task=?", (sys.argv[2],)); print(meltdown.gap(c, row()))
+PY
+)" "None"; A agent2 pass "$t" --close --example "import clock; print(clock.x) => 1" >/dev/null
+ok "the clock was set back while a short check ran: it still fits its entry, a later one does not" "$(PYTHONPATH=/opt/dmaos/setup python3 -c "
+import meltdown as m
+print(m.overlap(100.0, 0.06, 100.01, 0.07) > 0, m.overlap(100.0, 0.06, 100.01, -0.33) > 0, m.overlap(100.0, 0.06, 101.0, 0.06) > -0.02)")" "^True True False$"
+ok "a program that ends while it is being looked at is nobody's break-in; a living one is looked at" "$(PYTHONPATH=/opt/dmaos/setup python3 -c "
+import builtins, io, os, meltdown as m
+real, stat = builtins.open, builtins.open('/proc/self/stat').read()
+def fake(state):  # the kernel shows no parent (0) for a program that has just ended, or whose parent is outside
+    text = 'Name:\tgit\nState:\t%s\nPPid:\t0\nUid:\t2400\t2400\t2400\t2400\nCapEff:\t0\nCapPrm:\t0\nSeccomp_filters:\t9\n' % state
+    m.open = lambda path, *a, **k: io.StringIO(stat if path.endswith('/stat') else text)
+    return m.proc(4711) is not None
+print(fake('X (dead)'), fake('Z (zombie)'), fake('R (running)'), fake('S (sleeping)'))")" "^False False True True$"
+runuser -u agent1 -- sh -c "cd /workspace/demo && git -c safe.directory='*' config filter.strip.clean 'touch /tmp/filter-ran; cat' && git -c safe.directory='*' config filter.strip.process 'touch /tmp/filter-ran' && git -c safe.directory='*' config filter.strip.required true && mkdir -p .git/info && echo '*.ipynb filter=strip' >> .git/info/attributes && echo '{}' > notes.ipynb"
+ok "a filter in the project's own git settings (git lfs, nbstripout): the owner still sees what is not pushed" "$(OWNER status)" "notes.ipynb"; quiet "a git filter"
+ok "... and it never ran" "$(ls /tmp/filter-ran 2>&1)" "No such file"; runuser -u agent1 -- rm -f /workspace/demo/notes.ipynb
+new "Route" "app/[slug]/page.py"; sends; A agent2 pass "$t" --close --example "print(1) => 1" > $W/route.txt
+ok "a file name with brackets goes to main" "$(git -C $W/git/alpha.git ls-tree -r --name-only main | tr '\n' ' ') $(tr '\n' ' ' < $W/route.txt)" "app/\[slug\]/page.py.*PUSHED"; quiet "a name with brackets"
+runuser -u agent1 -- sh -c "umask 077; echo 'project: x' > /workspace/demo/mine.txt"; ok "a plan file that only its writer can read: a clear word" "$(A agent1 plan submit mine.txt)" "REFUSED: the board may not read the plan file: chmod 644"; rm -f /workspace/demo/mine.txt
+ok "the board is not emptied under the tripwire's eyes" "$(board admin reset-board --yes 2>&1)" "REFUSED: the tripwire is watching.*board service stop"; quiet "reset-board, refused"
+rm -rf /var/log/dmaos; ok "the service starts without its log folder" "$(board service restart --owner 2>&1)$(sleep 1; board service status 2>&1)" "RUNNING"; quiet "a tidied log folder"
+
 echo; echo "== the owner's tools"
 ok "a third agent" "$(board agent add agent3 --owner 2>&1)$(A agent3 whoami)" "A3.*Verified"; quiet "agent add"
 for n in c d; do OWNER add "Twin $n" --files "twin$n.py" --approved >/dev/null; echo "x = 1" > "/workspace/demo/twin$n.py"; chown agent1:dmaos "/workspace/demo/twin$n.py"; done

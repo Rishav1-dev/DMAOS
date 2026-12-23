@@ -42,7 +42,8 @@ def resume(con):
     shift = max(0.0, time.time() - float(at))
     with core.tx(con):
         con.execute("UPDATE tasks SET claimed_at = claimed_at + ? WHERE claimed_at IS NOT NULL", (shift,))
-        con.execute("UPDATE tasks SET stage_at = stage_at + ? WHERE stage_at IS NOT NULL", (shift,))
+        con.execute("UPDATE tasks SET stage_at = stage_at + ? WHERE stage_at IS NOT NULL "
+                    "AND status != 'testing'", (shift,))  # the checks of a review count from its start, and keep their times
         con.execute("UPDATE agents SET last_seen = last_seen + ? WHERE last_seen IS NOT NULL", (shift,))
         con.execute("UPDATE locks SET ts = ts + ?, until = until + ?", (shift, shift))
         con.execute("DELETE FROM settings WHERE key='paused_at'")

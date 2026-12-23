@@ -64,6 +64,7 @@ HOOKS = {
     "who": [],            # fn(t, seen) -> label or None: the "who" text for such a status.
     "saved_state": [],    # fn(d) -> d: changes the board state before it is saved (the signature).
     "after_claim": [],    # fn(con, me): runs at the end of board_extra.after_claim.
+    "sweep": [],          # fn(con): upkeep at the start of every command.
     "skip_sweep": [],     # fn(con, me) -> True: skip the inactivity sweep (a paused board).
     "before_export": [],  # fn(con): runs before the dashboard files are written, after every command.
     "after_export": [],   # fn(con): runs after they are written.
@@ -395,7 +396,8 @@ def who_label(t, seen):
     if t['status'] == 'testing':
         return '%s is testing it; %s wrote it (%s)' % (t['reviewer'], t['owner'], ago(t['stage_at']))
     if t['status'] == 'passed':
-        return '%s is pushing it; %s wrote it (%s)' % (t['reviewer'], t['owner'], ago(t['stage_at']))
+        parked = REPLACE["parked"] and REPLACE["parked"](t, {})
+        return '%s; %s wrote it (%s)' % ("passed, its push waits" if parked else "%s is pushing it" % t['reviewer'], t['owner'], ago(t['stage_at']))
     if t["status"] == "done":
         return "done by %s, %s" % (t["owner"] or "-", ago(t["done_at"]))
     return "-"
@@ -467,6 +469,8 @@ def _event_core(ev, tasks):
         return "%s changed what %s needs" % (a, tid)
     if k == "msg":
         return "%s says: %s" % (a, d.get("text", ""))
+    if k == "unlock":
+        return "the owner unlocked the board after a break-in. News from before this line may be false; board status is right"
     if k == "check":
         return "%s changed the checks of %s after its review%s" % (a, tid, title)
     return "%s %s %s" % (a, k, tid)
@@ -958,6 +962,8 @@ def cmd_pass(con, a, me):
             raise Refuse('%s is %s, not being tested' % (t['id'], state_of(t, tasks)))
         if t['reviewer'] != me and not a.force:
             raise Refuse('%s is being tested by %s, not you' % (t['id'], t['reviewer']))
+        if getattr(a, 'missing', None) and a.missing(t):  # the owner may have changed a check since the pass began
+            raise Refuse('; '.join(a.missing(t)))
         con.execute("UPDATE tasks SET status='passed', stage_at=? WHERE id=?", (time.time(), t['id']))
         add_event(con, me, 'pass', t['id'], note=a.note or '')
     say('%s PASSED %s (%s)' % (me, t['id'], t['title']))
