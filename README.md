@@ -46,7 +46,7 @@ DMAOS is older than this hackathon. This is what is new, and what is not.
 - **Three containers instead of one.** The GitHub token and the dashboard each have a container of their own. The board's container has no network by default.
 - **Read-only board code.** Nothing in a running container can change it, not even root.
 - **The alarm on the dashboard.** It says what happened and shows the command that unlocks the board. The sound is off until you switch it on.
-- **An optional audit phase**, on the branch [`audit-mode`](https://github.com/Rishav1-dev/DMAOS/tree/audit-mode). Fresh AI auditors read a read-only copy of the finished code, in a container without a network, and grade what is wrong. The board runs their examples itself: a finding is proven or refused, and after the fix it is proven fixed. A finding without an example only counts as seen.
+- **An optional audit phase** (this branch, `audit-mode`; [how it works](docs/AUDIT_MODE.md)). Fresh AI auditors read a read-only copy of the finished code, in a container without a network, and grade what is wrong. The board runs their examples itself: a finding is proven or refused, and after the fix it is proven fixed. A finding without an example only counts as seen.
 
 **Not covered.** The tripwire notices a break-in, it does not make one impossible, and a very short one can go unseen ([limits](BOARD_SYSTEM.md#89-meltdown-the-tripwire-on-by-default)). An audit is only as good as its auditors: finding nothing does not prove that there is nothing. What agents and auditors read goes to your AI provider, as in every Claude Code session.
 
@@ -83,7 +83,7 @@ The task board hands out work with atomic claims, keeps tasks in dependency orde
 - The dashboard at `http://localhost:4747` can send optional Windows/macOS notifications for a plan waiting, a task done, a review failed or a push.
 - You can run several projects, one active at a time. A paused project stays frozen where it was.
 - **A tripwire behind the walls.** Every record on the board has to match a command somebody really gave. One that does not locks everything, and only you can unlock it. See it in a minute, without AI: `sh demo/tripwire_demo.sh`
-- **An optional audit at the end.** When the last module is done, the board asks whether fresh AI auditors should read the finished code, offline, in a container of their own. The board runs their examples itself, so a finding is proven before you see it, and proven fixed after the fix. Files that nobody reviewed are listed.
+- **An optional audit at the end.** When the last module is done, the board asks whether fresh AI auditors should read the finished code, in a container of their own without a network. The board runs their examples itself, so a finding with an example is proven before you see it, and proven fixed after the fix. Files that nobody reviewed are listed.
 
 ## How it works
 
