@@ -44,6 +44,7 @@ The task board hands out work with atomic claims, keeps tasks in dependency orde
 - The dashboard at `http://localhost:4747` can send optional Windows/macOS notifications for a plan waiting, a task done, a review failed or a push.
 - You can run several projects, one active at a time. A paused project stays frozen where it was.
 - **A tripwire behind the walls.** Every record on the board has to match a command somebody really gave. One that does not locks everything, and only you can unlock it. See it in a minute, without AI: `sh demo/tripwire_demo.sh`
+- **An optional audit at the end.** When the last module is done, the board asks whether fresh AI auditors should read the finished code, offline, in a container of their own. The board runs their examples itself, so a finding is proven before you see it, and proven fixed after the fix. Files that nobody reviewed are listed.
 
 ## How it works
 
@@ -178,6 +179,7 @@ Useful ones:
 |---|---|
 | `board plan show\|approve\|reject --owner` | the plan waiting for you |
 | `board approve ID --owner` | approve a task an agent proposed |
+| `board audit start\|skip --owner` | the optional audit after the last module ([how it works](docs/AUDIT_MODE.md)) |
 | `board push list\|approve\|retry KEY --owner` | pushes waiting for you, e.g. sensitive files |
 | `docker compose run --rm setup project NAME` (in the `DMAOS` folder), then `board project switch NAME --owner` | several projects, one active |
 | `board agent list` | every agent and when its ID was made |
@@ -214,6 +216,7 @@ Each agent is its own Linux user. The board service asks the kernel who is calli
 - **Git.** The push token is in a container of its own, which only takes one reviewed commit at a time. Agents never commit or push, and sensitive files (scripts, workflows) wait for your approval.
 - **Three containers.** `dmaos` (board and agents) has no network and no token. `dmaos-push` has the token and no agents. `dmaos-dashboard` has the web page on `127.0.0.1` and nothing else.
 - **Read-only.** Nothing in a running container can change the board's code, not even root. The board's container drops all capabilities except six, sets `no-new-privileges`, and has process and memory limits.
+- **The optional audit** runs in one more container, without a network and without any rights. The auditors get a read-only copy of your code and nothing else: no board, no internet.
 - On your PC, the `agent/` folder's settings switch off Claude Code's own file and shell tools, so agents act only inside the container.
 
 ## Update
@@ -273,6 +276,7 @@ real-project spec and its hidden tests are in [`tests/bench_project/`](tests/ben
 | [`follow_the_board.md`](follow_the_board.md) | step-by-step walkthrough for a first project |
 | [`BOARD_SYSTEM.md`](BOARD_SYSTEM.md) | how the board works and why |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | code map for developers |
+| [`docs/AUDIT_MODE.md`](docs/AUDIT_MODE.md) | the optional audit phase: how to run it, and its limits |
 | [`docs/HISTORY.md`](docs/HISTORY.md) | what was built, stage by stage |
 | [`docs/JOURNEY.md`](docs/JOURNEY.md) | how the project got here |
 | [`tests/benchmark_results.md`](tests/benchmark_results.md) | every benchmark run |
@@ -283,6 +287,7 @@ real-project spec and its hidden tests are in [`tests/bench_project/`](tests/ben
   docker run --rm --init --network none --entrypoint sh -v "${PWD}:/src:ro" dmaos-tools -c "cp -r /src /tmp/t && cd /tmp/t && sh tests/test_v3.sh"
   ```
   `sh tests/test_containers.sh` starts the real containers under throwaway names, attacks them as root and removes them.
+  `sh tests/test_audit_container.sh` does the same for the audit: a finding, the fix and the proof.
 - **Without Docker,** for a quick look only: `python3 board.py --help`, the cooperative mode, with no identity enforcement.
 
 ## How it was built

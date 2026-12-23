@@ -102,9 +102,8 @@ was cheaper or faster.
 
 **New on Dec 22:**
 - the tripwire: independent testers got 11 of 51 break-ins past the first version. Those gaps are closed. The demo then showed one more, a forged review right behind a real one; that is closed too;
-- three containers: read-only board code, with the GitHub token and the dashboard each in a container of its own.
-
-**Being tested now:** audit mode, a trial version that is not released yet.
+- three containers: read-only board code, with the GitHub token and the dashboard each in a container of its own;
+- the optional audit phase: fresh auditors read the finished code offline, the board runs their examples itself, and a fix counts only when the right result comes out.
 
 **Open:**
 - how deep a peer review must be (a planted-bug run would measure it);

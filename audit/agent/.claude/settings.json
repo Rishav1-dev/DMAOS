@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "deny": ["Bash", "PowerShell", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"],
+    "allow": ["Agent", "mcp__auditor1__*", "mcp__auditor2__*", "mcp__auditor3__*", "mcp__auditor4__*", "mcp__auditor5__*",
+      "mcp__auditor6__*", "mcp__auditor7__*", "mcp__auditor8__*", "mcp__auditor9__*"]
+  }
+}

@@ -67,6 +67,9 @@ change what runs.
 | `board_switch.py` | | Several projects: pause, resume, switch notice |
 | `board_web.py` | | Collects the dashboard's data; with compose it writes them to a volume (`serve --view`) |
 | `board_view.py`, `dashboard/` | | The web page on port 4747: reads that volume, imports nothing of the board |
+| `board_audit.py` | ~550 | The optional audit phase: the question after the last module, the findings (read as untrusted data), their examples, the owner's decisions |
+| `board_audit_code.py` | ~70 | What the board and the auditors' tool must agree on: which files there are, and where a quoted line stands |
+| `audit/` | | The auditors' container: their four tools (`auditor.py`: start, read, search, report) and their instructions (`agent/`) |
 | `setup/pushd.py` | | The push container's program: fetch main, push one commit, halt |
 
 **Load order** (set in `board_v3.register`, called from `board.py` through `board_extra`):
@@ -149,6 +152,9 @@ with a stand-in for GitHub, attacks them as root and removes them again.
 | `test_owner_cmds.sh` | Help, the client's root commands, `setup.sh` checks (3 checks need an installed throwaway) |
 | `test_projects.sh` | Several projects and switching |
 | `test_compose.sh` | The one-command install files |
+| `test_audit_examples.sh` | The auditors' examples: proven, refused, fixed, or still there |
+| `test_audit_phase.sh` | The audit phase on the board's side: the question, the owner's decisions, untrusted results |
+| `test_audit_container.sh` | The audit for real, on the PC: board, auditors' container (scripted), a finding, the fix, the proof |
 | `test_containers.sh` | The three containers for real: setup, work up to the push, root's limits, a break-in, the unlock from the PC |
 | `test_web.sh`, `test_usage.sh`, `test_guard.sh`, `test_hook.sh` | Dashboard diffs, the usage log, the commit guard, the pre-commit hook |
 

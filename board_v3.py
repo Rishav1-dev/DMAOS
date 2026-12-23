@@ -10,6 +10,7 @@ The parts (the step numbers match docs/HISTORY.md):
   board_review.py  what a reviewer reads: the review sheet, who may review a module, the module test (step 5)
   board_rounds.py  submit and done, the reviewer's own copy, passing or failing a module, `board wait`
   board_map.py     the code map: each file's names and inputs, its imports and its task (`board map`, briefs)
+  board_audit.py   the optional audit phase after the last module: the owner's yes or no, findings, proven fixes
 """
 import argparse
 import board_git as gitmod
@@ -22,6 +23,7 @@ import os
 import re
 import sys
 import board_who
+import board_audit
 import board_backup
 import board_status
 import board_flow
@@ -48,7 +50,7 @@ extra = None     # board_extra
 identity = None  # board_identity
 
 PARTS = (board_who, board_backup, board_status, board_flow, board_checks, board_review, board_rounds, board_early, board_runtest, board_fresh, board_again,
-         board_map)
+         board_map, board_audit)
 
 
 def connect(core_module, extra_module, identity_module):
@@ -163,6 +165,7 @@ def register(sub, cmd):
     board_early.register()
     board_fresh.register()
     board_again.register()
+    board_audit.register(sub)
     core.set_hook("chain", board_flow.chain)
     core.set_hook("parked", board_rounds.parked)
     board_flow.patch_after_claim()

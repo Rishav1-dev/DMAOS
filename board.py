@@ -64,6 +64,7 @@ HOOKS = {
     "who": [],            # fn(t, seen) -> label or None: the "who" text for such a status.
     "saved_state": [],    # fn(d) -> d: changes the board state before it is saved (the signature).
     "after_claim": [],    # fn(con, me): runs at the end of board_extra.after_claim.
+    "done": [],           # fn(con, me): runs after a task was finished (board_audit: was it the last one?).
     "sweep": [],          # fn(con): upkeep at the start of every command.
     "skip_sweep": [],     # fn(con, me) -> True: skip the inactivity sweep (a paused board).
     "before_export": [],  # fn(con): runs before the dashboard files are written, after every command.
@@ -876,6 +877,8 @@ def cmd_done(con, a, me):
     if freed:
         print("  Your %d lock(s) were released." % freed)
     print("  Next: board next --as %s" % me)
+    for fn in HOOKS["done"]:
+        fn(con, me)
 
 
 def cmd_release(con, a, me):

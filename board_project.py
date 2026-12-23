@@ -1453,6 +1453,8 @@ def owner_footer(con):
         out += ["Draft checks waiting: %d (tasks %s)" % (len(drafts), ", ".join(tasks)),
                 "  To approve: board check approve %s %s --as owner" % (tasks[0], " ".join(first)),
                 "  To reject:  board check remove %s %s --as owner" % (tasks[0], first[0])]
+    import board_audit
+    out += board_audit.footer(con)
     flags = con.execute("SELECT COUNT(*) FROM events WHERE kind='auth_flag' AND ts >= ?",
                         (time.time() - 86400,)).fetchone()[0]
     if flags:

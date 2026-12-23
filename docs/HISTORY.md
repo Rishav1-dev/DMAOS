@@ -125,8 +125,9 @@ What locks the board, and its limits: [BOARD_SYSTEM.md](../BOARD_SYSTEM.md), sec
 - **The GitHub token has a container of its own.** A break-in on the board cannot read it.
 - **The dashboard has a container of its own.** It is the only part with an open port, and it says so when the board stops.
 
-## In progress: audit mode
+## Stage 12: the optional audit phase (Dec 22 to 23)
 
-- **The idea:** an optional last phase. Agents attack the finished product as outsiders, completely offline, with only the tools a real user has.
-- **First trial, on a practice shop with 8 planted weaknesses:** three auditors found 6 of the 8 in 220 seconds. No false finding was accepted.
-- **Not part of a release yet.** Auditing the product the board built is still to come.
+- **First version, dropped:** auditors attacked the running product from the outside, offline, and a gate replayed every attack. On a practice shop with 8 planted weaknesses they found 6. But all three auditors had been stopped by their model's safety filter within two seconds, and an older model did the work. In 4 of 6 small projects the program that starts the product was guessed wrong. A tool for everyday use cannot depend on either.
+- **Now a code review:** fresh auditors in a container of their own read a clean copy of main and grade what is wrong. They know nothing about who wrote it.
+- **Proof stayed:** a finding carries an example. The board runs it before the finding counts, and again after the fix.
+- **Files that nobody reviewed are listed**, so a stopped auditor never looks like a clean result.

@@ -64,6 +64,29 @@ t('notices: first load is silent', () => {
   assert.deepStrictEqual(L.notices([ev(5, 'done', 'x')], null, 'p'), { lastId: 5, items: [] });
   assert.deepStrictEqual(L.notices([], null, 'p'), { lastId: 0, items: [] });
 });
+t('notices: the audit question is a popup of its own, also in a burst', () => {
+  const r = L.notices([ev(6, 'done', 'a'), ev(7, 'done', 'b'), ev(8, 'push_pushed', 'c'), ev(9, 'all_done', 'ALL MODULES COMPLETED.'), ev(10, 'push_pushed', 'd')], 5, 'p');
+  assert.strictEqual(r.items.length, 2);
+  assert.strictEqual(r.items[0].body, '4 updates on the board');
+  assert.ok(r.items[1].body.startsWith('ALL MODULES COMPLETED. Yes: board audit start --owner'));
+});
+const found = (id, state, title) => ({ id: id, state: state, title: title || 'T' + id, severity: 'high' });
+t('audit panel: nothing, the question, waiting, results', () => {
+  assert.strictEqual(L.auditPanel(null), '');
+  assert.ok(L.auditPanel({ ask: 'PROCEED?', yes: 'board audit start --owner', no: 'n' }).includes('board audit start --owner'));
+  assert.ok(L.auditPanel({ n: 1, auditors: 0, files: 3, unread: 3, up: 'docker compose --profile audit up' }).includes('Waiting for auditors: <code>docker compose'));
+  const p = L.auditPanel({ n: 2, auditors: 3, sent: 2, files: 14, unread: 5, findings: [found(1, 'waits for you', '<img src=x>'), found(2, 'changed (R1)')] });
+  assert.ok(p.includes('2 of 3 auditors have sent their report. 1 of 2 findings wait') && p.includes('9 of 14 files are reviewed, <b>5 not reviewed</b>') && !p.includes('<img'));
+});
+t('audit popups: new findings and proven fixes, never the first look', () => {
+  const a = { n: 1, findings: [found(1, 'waits for you')] };
+  assert.deepStrictEqual(L.auditNotices(null, a, 'p'), []);
+  assert.deepStrictEqual(L.auditNotices(a, a, 'p'), []);
+  assert.strictEqual(L.auditNotices(a, { n: 1, findings: [found(1, 'waits for you'), found(2, 'waits for you')] }, 'p')[0].body, 'Audit: high finding: T2 - waits for you');
+  assert.deepStrictEqual(L.auditNotices(a, { n: 1, findings: [found(1, 'being fixed (R1)')] }, 'p'), []);
+  assert.strictEqual(L.auditNotices(a, { n: 2, findings: [found(1, 'changed (R1)')] }, 'p')[0].body, 'Audit: T1 - changed (R1)');
+  assert.strictEqual(L.auditNotices(a, { n: 1, findings: [2, 3, 4, 5].map(i => found(i, 'waits for you')) }, 'p').length, 1);
+});
 t('notices: only new important events, oldest first', () => {
   const r = L.notices([ev(8, 'pass', 'P'), ev(7, 'done', 'A1 FINISHED T1'), ev(6, 'msg', 'hi'), ev(5, 'done', 'old')], 5, 'p');
   assert.strictEqual(r.lastId, 8);

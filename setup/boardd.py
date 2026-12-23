@@ -175,6 +175,8 @@ def git_conf(a=None):
               # an older install has no such keys: never default to root
               "GIT_USER": a.get("GIT_USER", "gitsvc"), "SYNC_USER": a.get("SYNC_USER", "gitsync"),
               "BOARD_CONFIG": os.path.join(a["CODE"], "board.config.json")})
+    if a.get("STATE_DIR"):  # started from compose.yaml: the audit's containers mount this folder
+        g["AUDIT_DIR"] = "/var/lib/dmaos-audit"
     if a.get("PUSH_SOCKET"):  # the token is in a container of its own (pushd.py)
         g.update(PUSH_SOCKET=a["PUSH_SOCKET"], PUSH_NAME=a.get("PROJECT_NAME") or projects.default_name(a))
     return g
@@ -305,7 +307,10 @@ def dashboard(pidfile, cmd):
     GUARDED = execguard.supported()
     su, sg = ids_of(C["SERVICE_USER"])
     held = guard(su, sg, lambda path, argv: False, always=True)
-    p = subprocess.Popen([shutil.which(cmd[0])] + cmd[1:], stdin=subprocess.DEVNULL, user=su, group=sg, close_fds=True,
+    env = dict(os.environ)
+    if C.get("STATE_DIR"):  # started from compose.yaml: it has the auditors' examples run (board_audit.checker), by the service like every check
+        env.update(BOARD_RUNNER=os.path.join(C["RUNNER_DIR"], "runner.sock"), BOARD_GIT=os.path.join(C["RUNNER_DIR"], "git.sock"))
+    p = subprocess.Popen([shutil.which(cmd[0])] + cmd[1:], stdin=subprocess.DEVNULL, user=su, group=sg, close_fds=True, env=env,
                          extra_groups=os.getgrouplist(C["SERVICE_USER"], sg), start_new_session=True,
                          preexec_fn=held.lock if held else None)
     meltdown.write(pidfile, "%d\n" % p.pid, 0o644)
@@ -670,7 +675,7 @@ def finish_check(conn, p, argv, timeout, t0, began):
 @contextlib.contextmanager
 def one_at_a_time(op):
     """Two modules that pass at the same moment go to main one after the other: they share the board's copy of it."""
-    if op not in ("commit-push", "merge-local", "sync", "main-init"):
+    if op not in ("commit-push", "merge-local", "sync", "main-init", "export-audit"):
         yield
         return
     with open(os.path.join(C["RUNNER_DIR"], "main.lock"), "w") as f:

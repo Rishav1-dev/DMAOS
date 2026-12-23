@@ -21,6 +21,14 @@ h2{font-size:12px;letter-spacing:.09em;text-transform:uppercase;color:var(--mut)
 .empty{color:var(--mut);padding:18px;border:1px dashed var(--line);border-radius:var(--r)}
 .banner{margin-top:16px;padding:10px 14px;border-radius:var(--r);background:rgba(255,107,107,.12);border:1px solid rgba(255,107,107,.45)}
 
+/* the optional audit phase */
+.audit{margin-top:16px;padding:14px 18px;border-radius:var(--r);background:var(--panel);border:1px solid var(--line)}
+.audit.ask{border:2px solid var(--accent)}
+.audit h2{margin:0 0 6px;font-size:16px;letter-spacing:0;text-transform:none;color:var(--fg)}
+.audit p{margin:0;color:var(--mut)}.audit code{font:13px var(--mono);color:var(--fg);user-select:all}
+.audit ul{list-style:none;margin:10px 0 0;padding:0}.audit li{padding:5px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.sev-critical,.sev-high{color:var(--bad)}.sev-medium{color:var(--warn)}.sev-low{color:var(--accent)}
+
 /* agents */
 .agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
 .agent{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
@@ -53,7 +61,7 @@ button.pill{background:none;font:inherit;font-size:12px;cursor:pointer;margin:0}
 .pill.warn{color:var(--warn);border-color:rgba(255,180,84,.5)}
 .board{display:grid;grid-template-columns:repeat(7,minmax(200px,1fr));gap:12px;overflow-x:auto;padding-bottom:6px}
 .col{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r);padding:10px;min-height:110px}
-.col h3{margin:2px 4px 10px;font-size:13px;display:flex;justify-content:space-between;align-items:baseline}
+.col h3{margin:2px 4px 10px;font-size:13px;display:flex;gap:8px;justify-content:space-between;align-items:baseline}
 .col h3 small{font-weight:400}
 .col.hot{border-color:rgba(255,107,107,.55)}
 .task{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--c,var(--mut));border-radius:10px;padding:10px;margin-bottom:9px;cursor:pointer}

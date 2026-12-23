@@ -10,4 +10,4 @@ board.html
 .env*
 tests/snapshots/
 usage.log
-tests/containers/tools.local.yaml
+tests/containers/tools.*.yaml

@@ -448,9 +448,58 @@ def extract_main(c, dest):
             tar.extract(m, dest)
 
 
+def export_audit(c, about):
+    """A clean copy of main for the audit's containers, which mount this folder read-only -> {n, commit}"""
+    top = c.get("AUDIT_DIR") or ""
+    if not os.path.isdir(top):
+        raise GitopsError("the audit phase needs DMAOS started from compose.yaml: docker compose up -d --build")
+    old = sorted(int(x) for x in os.listdir(top) if x.isdigit())
+    n = (old[-1] if old else 0) + 1
+    dest = os.path.join(top, str(n))
+    os.mkdir(dest, 0o755)
+    try:
+        extract_main(c, dest)
+        if not os.listdir(dest):
+            raise GitopsError("main is empty: there is nothing to audit yet")
+        for root, dirs, names in os.walk(dest):  # the project's own user in the other container has to read it
+            os.chmod(root, 0o755)
+            for x in names:
+                p = os.path.join(root, x)
+                if not os.path.islink(p):
+                    os.chmod(p, 0o755 if os.stat(p).st_mode & 0o100 else 0o644)
+        commit = (tip(c) or "")[:7] if is_ready(c) else ""
+        tmp = os.path.join(top, ".current.json")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(about, n=n, commit=commit), f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(top, "current.json"))
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    for x in old[:-1]:  # the one before stays: an auditor may be reading it
+        shutil.rmtree(os.path.join(top, str(x)), ignore_errors=True)
+    return {"n": n, "commit": commit}
+
+
+def answer_audit(c, answers):
+    """What came out when the board ran the auditors' examples: a file next to the copies, which they can read."""
+    top = c.get("AUDIT_DIR") or ""
+    if os.path.isdir(top):
+        tmp = os.path.join(top, ".answers.json")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({str(k)[:40]: str(v)[:1500] for k, v in list(answers.items())[:2000]}, f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(top, "answers.json"))
+    return {}
+
+
 def build_test_copy(c, files, source):
-    """main + the files (absent = deleted) + read-only links for test_links -> run id."""
-    if source != "shared" and not source.startswith("held:"):
+    """main (audit:N: the copy of main that the auditors read) + the files (absent = deleted) + read-only links for
+    test_links -> run id."""
+    audited = os.path.join(c.get("AUDIT_DIR") or "", source[6:]) if re.fullmatch(r"audit:[0-9]{1,9}", source) else None
+    if audited and not os.path.isdir(audited):
+        raise GitopsError("this version of the audit is not kept any more")
+    if source != "shared" and not source.startswith("held:") and not audited:
         raise GitopsError("bad source %r" % source)
     key = check_key(source[5:]) if source.startswith("held:") else None
     run_id = secrets.token_hex(8)
@@ -459,7 +508,10 @@ def build_test_copy(c, files, source):
     os.makedirs(base, 0o700)
     os.chmod(top, 0o711)
     try:
-        extract_main(c, base)
+        if audited:
+            shutil.copytree(audited, base, symlinks=True, dirs_exist_ok=True)
+        else:
+            extract_main(c, base)
         for f in files:
             write_into(base, f, held_bytes(c, key, f) if key else work_read(c, f))
         for name in config(c).get("test_links", []) or []:
@@ -989,6 +1041,10 @@ def dispatch(c, req):
         return main_init(c, [str(x) for x in (req.get("exclude") or [])])
     if op == "ready":
         return {"ready": is_ready(c)}
+    if op == "export-audit":
+        return export_audit(c, {k: v for k, v in dict(req.get("about") or {}).items() if k in ("project", "note", "reviewed")})
+    if op == "answer-audit":
+        return answer_audit(c, dict(req.get("answers") or {}))
     if op == "sync":
         return {"result": sync_shared(c, str(req.get("commit") or ""))}
     if op == "outside":

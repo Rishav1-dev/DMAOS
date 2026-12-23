@@ -12,6 +12,7 @@ import time
 from http.server import ThreadingHTTPServer
 
 import board_again
+import board_audit
 import board_view
 
 core = None   # set by board_extra: the running board module
@@ -170,7 +171,8 @@ class Handler(board_view.Handler):
         con = core.connect()
         try:
             if path == "/api/state":
-                return dict(state_dict(con), meltdown=meltdown_state())  # only here: the written copy can be read by agents
+                # only here: the written copy can be read by agents
+                return dict(state_dict(con), meltdown=meltdown_state(), audit=board_audit.view(con))
             if path == "/api/diffs":
                 return diffs_index(con)
             if path.startswith("/api/diff/"):
@@ -197,6 +199,7 @@ def publish(folder):
     """board serve --view: no port here. The pages' data goes to a folder that the dashboard's own container reads
     (board_view.py): what it shows is all it gets."""
     threading.Thread(target=chores, daemon=True).start()
+    threading.Thread(target=board_audit.checker, daemon=True).start()
     con, seen, last, diffs = None, None, 0.0, {}
     for name in os.listdir(folder):  # another project's, from before a switch
         if name.startswith("diff"):
@@ -210,9 +213,9 @@ def publish(folder):
         try:
             con = con or core.connect()
             lock = meltdown_state()
-            now = (con.execute("PRAGMA data_version").fetchone()[0], lock)
+            now = (con.execute("PRAGMA data_version").fetchone()[0], lock, board_audit.changed())
             if now != seen or time.time() - last >= 5:  # a change at once; else a sign of life
-                put("state.json", dict(state_dict(con), meltdown=lock))
+                put("state.json", dict(state_dict(con), meltdown=lock, audit=board_audit.view(con)))
                 if now != seen:
                     idx = diffs_index(con)
                     put("diffs.json", idx)

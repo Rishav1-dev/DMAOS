@@ -142,6 +142,19 @@ For disputes: an agent that believes an approved check contradicts the spec runs
 - **Fail:** the module goes back to its author with the reason.
 - **Changes after submit:** a pass is refused if a module file changed during review, so the reviewed bytes are identical to what ships.
 
+### 6.1 The optional audit phase
+
+After the last module the board asks the owner once: `ALL MODULES COMPLETED. PROCEED WITH OPTIONAL AUDIT PHASE?` Nothing starts without a yes. How to run it and its limits: [docs/AUDIT_MODE.md](docs/AUDIT_MODE.md).
+
+- **The way out:** `board audit start --owner` writes a clean copy of main into the volume `dmaos-audit-in`. The auditors' container (`dmaos-auditors`, compose profile `audit`, no network, no rights) mounts it read-only.
+- **Fresh eyes:** an auditor gets the code and its task, nothing of the board or of the agents who wrote it.
+- **The way back:** each auditor writes one file into `dmaos-audit-out`, which the board mounts read-only and treats as untrusted. The kernel says who wrote it, every field is checked, and text loses its control characters.
+- **Examples are run by the board:** `run`, `now` and `should be`, in the same sandbox as every check, on a copy of the version that was read. Another result than `now`: refused, and the auditor hears the real one (`answers.json`, next to the copies). No example: "seen in the code", never "proven".
+- **The owner decides** on each finding. `accept` makes an owner request (section 5), so a fix is planned, approved, built and reviewed like all work.
+- **Fixed means proven:** when everything is in main again, the board takes the new version by itself and runs the examples on it. Only `should be` counts.
+- **Not reviewed is said:** a file counts only when an auditor read all of it and sent a report. A changed file has to be reviewed again.
+- Agents cannot start, skip or read an audit. Their own `board audit [--minutes N]` is something else: files changed outside the running tasks.
+
 ## 7. Git: the board commits and pushes
 
 Agents never run `git commit` or `git push`, and hold no git credential. The board does every push itself, in the nine steps below.

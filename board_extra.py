@@ -858,7 +858,7 @@ def register(sub, cmd):
     cmd("heartbeat", cmd_heartbeat, "tell the board you are alive during a long build or test")
     cmd("takeover-note", cmd_takeover_note, "add the end-of-file comment for work another agent left").add_argument("id")
     cmd("sweep", cmd_sweep, "reopen tasks whose agent has been inactive")
-    cmd("audit", cmd_audit, "files changed recently that no running task covers").add_argument("--minutes", type=int, default=120)
+    cmd("audit", cmd_audit, "files changed recently that no running task covers").add_argument("--minutes", type=int, default=0)
     cmd("guard-commit", cmd_guard_commit, "used by the git pre-commit hook")
     sp = cmd("diff", cmd_diff, "show the diff the board stored for a task")
     sp.add_argument("id")

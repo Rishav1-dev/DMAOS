@@ -150,7 +150,7 @@
   /* Owner notifications: which new events (id > lastId) become a popup, and what each says (plain text).
      lastId null = first load: remember the top id, show nothing. A lower top id = the board was reset. */
   var NOTIFY_KINDS = { plan_submitted: 1, done: 1, fail: 1, push_pushed: 1, push_held: 1, push_gated: 1,
-    incomplete: 1, project_paused: 1, project_resumed: 1, agent_joined: 1, reviewer_wanted: 1 };
+    incomplete: 1, project_paused: 1, project_resumed: 1, agent_joined: 1, reviewer_wanted: 1, all_done: 1, audit_again: 1 };
   function notices(events, lastId, project) {
     var top = 0;
     (events || []).forEach(function (e) { if (e.id > top) top = e.id; });
@@ -164,14 +164,19 @@
         if (e.kind === 'plan_submitted') body = 'Plan waiting for you: board plan show --owner, then approve the version it shows';
         if (e.kind === 'project_paused') body = 'Project paused: the owner switched projects';
         if (e.kind === 'project_resumed') body = 'Project resumed';
+        if (e.kind === 'all_done') body = e.text + ' Yes: board audit start --owner   No: board audit skip --owner';
         if (proposed(e)) body = e.text + ' - board approve ' + e.task + ' --owner';
         if (e.kind === 'push_held' || e.kind === 'push_gated') {
           var m = /the push of (\S+)/.exec(e.text || '');
           body = e.text + ' - board push approve ' + (m ? m[1] : e.task) + ' --owner';
         }
-        return { title: title, body: body, tag: 'dmaos-' + e.id };
+        return { title: title, body: body, tag: 'dmaos-' + e.id, ask: e.kind === 'all_done' };
       });
-    if (items.length > 3) items = [{ title: title, body: items.length + ' updates on the board', tag: 'dmaos-burst' }];
+    if (items.length > 3) {  // many at once are one popup; the question to the owner is never hidden in it
+      var ask = items.filter(function (x) { return x.ask; });
+      items = [{ title: title, body: (items.length - ask.length) + ' updates on the board', tag: 'dmaos-burst' }].concat(ask);
+    }
+    items.forEach(function (x) { delete x.ask; });
     return { lastId: top, items: items };
   }
 
@@ -214,6 +219,33 @@
       '</dl>';
   }
 
+  // The optional audit phase: the question after the last module, then how it goes ('' = nothing to say).
+  function auditPanel(a) {
+    if (!a) return '';
+    if (a.ask) return '<div class="audit ask"><h2>' + esc(a.ask) + '</h2><p>Yes: <code>' + esc(a.yes) + '</code> &nbsp; No: <code>' + esc(a.no) + '</code></p></div>';
+    var list = a.findings || [], open = list.filter(function (f) { return f.state === 'waits for you' || f.state === 'STILL THERE'; }).length;
+    var say = !a.auditors && !list.length ? 'Waiting for auditors: <code>' + esc(a.up) + '</code>, then in audit/agent: start 3 auditors'
+      : (a.sent || 0) + ' of ' + (a.auditors || 0) + ' auditors have sent their report. ' + (list.length ? open + ' of ' + list.length + ' findings wait for you.' : 'No findings yet.');
+    return '<div class="audit"><h2>Audit, version ' + esc(a.n) + '</h2><p>' + say + '</p><p>' + (a.files - a.unread) + ' of ' + a.files + ' files are reviewed' +
+      (a.unread ? ', <b>' + a.unread + ' not reviewed</b>' : '') + '</p>' + (list.length ? '<ul>' + list.map(function (f) {
+        return '<li><b class="sev-' + esc(f.severity) + '">' + esc(f.severity) + '</b> F' + esc(f.id) + (f.proven ? ' <b>proven</b> ' : ' <i>seen in the code</i> ') + esc(f.title) + ' <code>' + esc(f.at) + '</code> <span class="pill' +
+          (/^(changed|FIXED)/.test(f.state) ? ' ok' : f.state === 'dismissed' ? '' : ' warn') + '">' + esc(f.state) + '</span></li>';
+      }).join('') + '</ul>' : '') + '</div>';
+  }
+
+  // Popups about the audit: what is new since the last look.
+  function auditNotices(before, now, project) {
+    if (!before || !now || before.n == null) return [];
+    var title = project ? 'DMAOS \u00b7 ' + project : 'DMAOS', known = {}, out = [];
+    if (!now.findings) return [];
+    (before.findings || []).forEach(function (f) { known[f.id] = f.state; });
+    now.findings.forEach(function (f) {
+      if (known[f.id] === f.state || (known[f.id] && !/^changed|^FIXED|STILL THERE/.test(f.state))) return;
+      out.push({ title: title, tag: 'dmaos-audit-' + f.id, body: 'Audit: ' + (known[f.id] ? '' : f.severity + ' finding: ') + f.title + ' - ' + f.state });
+    });
+    return out.length > 3 ? [{ title: title, tag: 'dmaos-audit', body: out.length + ' news from the audit: board audit --owner' }] : out;
+  }
+
   // The dashboard in its own container outlives the board: say so, instead of showing old data as if it were live.
   function stopped(s) {
     if (!s || !s.board || s.board.alive) return '';
@@ -222,7 +254,7 @@
   }
 
   var api = { stopped: stopped, lockScreen: lockScreen, esc: esc, hash32: hash32, avatarSVG: avatarSVG, ago: ago, fmtDur: fmtDur, clock: clock,
-    layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, notices: notices, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
+    layoutGraph: layoutGraph, parseDiff: parseDiff, getJSON: getJSON, notices: notices, auditPanel: auditPanel, auditNotices: auditNotices, FILE_MODE: FILE_MODE, STATUS_COLOR: STATUS_COLOR };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.BoardLib = api;
 })(typeof window !== 'undefined' ? window : globalThis);

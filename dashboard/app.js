@@ -147,6 +147,7 @@
       ' reopened</b> because the agent went quiet for ' + s.inactive_minutes + ' minutes: ' +
       inc.map(function (t) { return esc(t.id) + ' (left by ' + esc(t.prev_owner || '?') + ')'; }).join(', ') +
       '. Another agent can take over.</div>' : ''));
+    set('audit', L.auditPanel(s.audit));
     set('agents', renderAgents(s));
     set('summary', Object.keys(s.counts).map(function (k) {
       return '<span class="pill ' + (k === 'INCOMPLETE' ? 'warn' : '') + '">' + s.counts[k] + ' ' + esc(k.toLowerCase()) + '</span>';
@@ -166,7 +167,7 @@
   }
 
   /* Owner notifications: Windows popups from this tab (it must stay open; minimized is fine). */
-  var lastId = null, wasGone = null, lastProject, canNotify = !L.FILE_MODE && typeof Notification !== 'undefined';
+  var lastAudit = null, lastId = null, wasGone = null, lastProject, canNotify = !L.FILE_MODE && typeof Notification !== 'undefined';
   function notifyOn() {
     try { return canNotify && localStorage.dmaosNotify === '1' && Notification.permission === 'granted'; } catch (e) { return false; }
   }
@@ -178,14 +179,16 @@
     b.className = 'pill' + (notifyOn() ? ' ok' : '');
   }
   function notify(s) {
-    if (s.project !== lastProject) { lastProject = s.project; lastId = null; }  // a switch: the other board's ids are not new
+    if (s.project !== lastProject) { lastProject = s.project; lastId = null; lastAudit = null; }  // a switch: the other board's ids are not new
     var gone = L.stopped(s);
     if (gone && wasGone === '' && notifyOn()) new Notification('DMAOS: the board has stopped', { body: gone, tag: 'dmaos-stopped' });
     wasGone = gone;
     var r = L.notices(s.events, lastId, s.project);  // every tick, so turning it on never floods old events
     lastId = r.lastId;
+    var news = r.items.concat(L.auditNotices(lastAudit, s.audit, s.project));
+    lastAudit = s.audit;
     if (!notifyOn() || !(document.hidden || !document.hasFocus())) return;  // looking at the page: the feed shows it
-    r.items.forEach(function (it) {
+    news.forEach(function (it) {
       var n = new Notification(it.title, { body: it.body, tag: it.tag });
       n.onclick = function () { window.focus(); n.close(); };
     });

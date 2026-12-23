@@ -7,6 +7,9 @@
 #   dmaos-push       holds the GitHub token.     No agents, no board: one commit at a time goes out through it.
 #   dmaos-dashboard  the page on localhost:4747. Reads the data the board writes; stays up when the board stops.
 #   setup            runs only when you start it on your PC: token, meltdown switch, unlock, new owner credential.
+#
+# The optional audit, only when you want one (board audit start --owner):  docker compose --profile audit up -d --build
+#   dmaos-auditors   reads a clean copy of main and writes reports. No network, no rights, nothing it could change.
 
 x-every: &every
   image: dmaos:local
@@ -53,6 +56,8 @@ services:
       - view:/var/lib/dmaos-view
       - owner:/etc/dmaos:ro            # your switch and the public half of your credential
       - link:/var/lib/dmaos-link:ro    # the socket of the push container
+      - audit-in:/var/lib/dmaos-audit          # for the audit: clean copies of main
+      - audit-out:/var/lib/dmaos-audit-out:ro  # from the audit: what it found
 
   push:
     <<: *small
@@ -104,6 +109,28 @@ services:
       - push:/var/lib/dmaos-push
       - link:/var/lib/dmaos-link:ro
 
+  auditors:                            # AI auditors read the code here: one Linux user each, never root
+    build:
+      context: .
+      dockerfile: audit/Dockerfile
+      args: { BASE: "${AUDIT_BASE:-python:3.12-slim}" }
+    image: dmaos-auditors:local
+    container_name: dmaos-auditors
+    profiles: [audit]
+    restart: on-failure
+    network_mode: none
+    init: true
+    read_only: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 512m
+    tmpfs: ["/tmp:mode=1777,size=16m"]
+    volumes:
+      - audit-in:/code:ro              # clean copies of main
+      - audit-out:/reports
+
 networks:
   github: {}
   dashboard: {}
@@ -130,3 +157,7 @@ volumes:
     name: dmaos-owner
   push:
     name: dmaos-push
+  audit-in:
+    name: dmaos-audit-in
+  audit-out:
+    name: dmaos-audit-out

@@ -4,38 +4,41 @@ x-ca: &ca
   volumes: ["ca:/etc/ssl/certs:ro"]
 services:
   dmaos:
-    image: dmaos-throwaway-real:local
-    container_name: dmaos-throwaway-board
+    image: ${TEST_NAME:-dmaos-throwaway}-real:local
+    container_name: ${TEST_NAME:-dmaos-throwaway}-board
   push:
     <<: *ca
-    image: dmaos-throwaway-real:local
-    container_name: dmaos-throwaway-push
+    image: ${TEST_NAME:-dmaos-throwaway}-real:local
+    container_name: ${TEST_NAME:-dmaos-throwaway}-push
     depends_on: [github]
   dashboard:
-    image: dmaos-throwaway-real:local
-    container_name: dmaos-throwaway-dashboard
+    image: ${TEST_NAME:-dmaos-throwaway}-real:local
+    container_name: ${TEST_NAME:-dmaos-throwaway}-dashboard
   setup:
-    image: dmaos-throwaway-real:local
+    image: ${TEST_NAME:-dmaos-throwaway}-real:local
   github:
-    image: dmaos-throwaway-real:local
+    image: ${TEST_NAME:-dmaos-throwaway}-real:local
     pull_policy: never
-    container_name: dmaos-throwaway-github
+    container_name: ${TEST_NAME:-dmaos-throwaway}-github
     depends_on: [dmaos]
     init: true
     entrypoint: ["python3", "-u", "/t/git_server.py"]
     environment: { TEST_TOKEN: "${TEST_TOKEN:?}" }
     networks: { github: { aliases: [git.test] } }
     volumes: ["./tests/containers:/t:ro", "ca:/ca", "far:/far"]
+  auditors: { image: "${TEST_NAME:-dmaos-throwaway}-auditors:local", container_name: "${TEST_NAME:-dmaos-throwaway}-auditors" }
 volumes:
-  workspace: { name: dmaos-throwaway-workspace }
-  board: { name: dmaos-throwaway-boarddata }
-  config: { name: dmaos-throwaway-config }
-  gitdata: { name: dmaos-throwaway-gitdata }
-  homes: { name: dmaos-throwaway-homes }
-  logs: { name: dmaos-throwaway-logs }
-  view: { name: dmaos-throwaway-view }
-  link: { name: dmaos-throwaway-link }
-  owner: { name: dmaos-throwaway-owner }
-  push: { name: dmaos-throwaway-pushdata }
-  ca: { name: dmaos-throwaway-ca }
-  far: { name: dmaos-throwaway-far }
+  audit-in: { name: "${TEST_NAME:-dmaos-throwaway}-audit-in" }
+  audit-out: { name: "${TEST_NAME:-dmaos-throwaway}-audit-out" }
+  workspace: { name: "${TEST_NAME:-dmaos-throwaway}-workspace" }
+  board: { name: "${TEST_NAME:-dmaos-throwaway}-boarddata" }
+  config: { name: "${TEST_NAME:-dmaos-throwaway}-config" }
+  gitdata: { name: "${TEST_NAME:-dmaos-throwaway}-gitdata" }
+  homes: { name: "${TEST_NAME:-dmaos-throwaway}-homes" }
+  logs: { name: "${TEST_NAME:-dmaos-throwaway}-logs" }
+  view: { name: "${TEST_NAME:-dmaos-throwaway}-view" }
+  link: { name: "${TEST_NAME:-dmaos-throwaway}-link" }
+  owner: { name: "${TEST_NAME:-dmaos-throwaway}-owner" }
+  push: { name: "${TEST_NAME:-dmaos-throwaway}-pushdata" }
+  ca: { name: "${TEST_NAME:-dmaos-throwaway}-ca" }
+  far: { name: "${TEST_NAME:-dmaos-throwaway}-far" }

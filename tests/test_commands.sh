@@ -28,7 +28,7 @@ for name, forms in sorted(commands.DICTIONARY.items()):
     ok("board %s: the same options" % name, not wrong, wrong)
 missing = sorted({"%s %s" % (n, o) for n, forms in commands.DICTIONARY.items() for a in parser[n]._actions for o in a.option_strings
                   if o not in ("-h", "--help", "--as") + commands.OWNER_FLAGS and not any(o in f[1] for f in forms)})
-ok("options the board has but agents do not get, on purpose", missing == ["module --paths", "plan --reason", "push --reason"], missing)
+ok("options the board has but agents do not get, on purpose", missing == ["audit --all", "audit --note", "module --paths", "plan --reason", "push --reason"], missing)
 
 print("\n== every command the agents are told about works")
 import board_help
@@ -56,7 +56,7 @@ for argv in (["claim"], ["claim", "money-core"], ["claim", "T1", "--as", "A1.1"]
 print("\n== what is not in the dictionary is refused")
 for argv, want in ((["nonsense"], "invalid command: nonsense"), (["statsu"], "did you mean: board status"), (["sh", "-c", "id"], "invalid command"),
                    (["admin", "regen", "owner"], "owner-only"), (["serve", "--port", "1"], "owner-only"), (["export"], "owner-only"),
-                   (["meltdown", "off"], "owner-only"), (["approve", "T1"], "owner-only"), (["claim", "T1", "--force"], "--force is owner-only"),
+                   (["meltdown", "off"], "owner-only"), (["approve", "T1"], "owner-only"), (["audit", "start"], "not how it is called"), (["audit", "--run", "x"], "does not fit"), (["claim", "T1", "--force"], "--force is owner-only"),
                    (["add", "x", "--approved"], "--approved is owner-only"), (["claim", "T1", "--forc"], "does not fit"), (["setting", "phase", "work"], "owner-only"),
                    (["push", "approve", "T1"], "owner-only"), (["plan", "approve"], "plan submit"), (["module", "add", "x"], "owner-only"),
                    (["check", "add", "T1", "x", "--cmd"], "does not fit"), (["claim", "T1", "T2"], "not how it is called"), (["claim", "$(id)"], "not how it is called"),

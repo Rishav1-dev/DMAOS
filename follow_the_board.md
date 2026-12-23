@@ -298,6 +298,20 @@ container.
 It asks for the repository, your name, your email and the token (hidden). Press Enter to keep an answer it already
 has. Check it with `board git status`.
 
+## If you want an audit (optional)
+
+When the last module is done, the board asks: `ALL MODULES COMPLETED. PROCEED WITH OPTIONAL AUDIT PHASE?` You can say no: `board audit skip --owner`.
+
+With a yes, AI auditors read the whole code, in a container of their own and without internet:
+
+1. `board audit start --owner`
+2. On your PC, in the DMAOS folder: `docker compose --profile audit up -d --build`
+3. Open the folder `audit/agent` in a terminal, start `claude`, and say: `start 3 auditors`
+4. `board audit --owner` shows what they found, the worst first, and which files nobody reviewed. "proven" means the board ran the auditor's example and got the wrong result.
+5. For each finding: `board audit show F1 --owner`, then `board audit accept F1 --owner` (an agent plans the fix and you approve it) or `board audit dismiss F1 --owner`.
+
+When the fix is in main, the board runs the example again and tells you whether it is really fixed. More: [docs/AUDIT_MODE.md](docs/AUDIT_MODE.md)
+
 ## If the board locks itself
 
 The board has a tripwire: when it sees a break-in, for example an agent that became another user, everything stops and

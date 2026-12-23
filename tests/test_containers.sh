@@ -5,16 +5,16 @@
 #   sh tests/test_containers.sh          TOOLS=IMAGE: take the tools from an image that is already here (no download)
 set -u
 cd "$(dirname "$0")/.." || exit 1
-export MSYS_NO_PATHCONV=1 DMAOS_PORT=${DMAOS_PORT:-4798}
+export MSYS_NO_PATHCONV=1 DMAOS_PORT=${DMAOS_PORT:-4798} TEST_NAME=${TEST_NAME:-dmaos-throwaway}
 TEST_TOKEN="github_pat_test$(date +%s)$$"; export TEST_TOKEN
-FAILS=0; KEEP=${KEEP:-0}; W=$(mktemp -d)
-set -- -p dmaos-throwaway-real -f compose.yaml -f tests/containers/compose.test.yaml
+LOCAL=tests/containers/tools.$TEST_NAME.yaml; FAILS=0; KEEP=${KEEP:-0}; W=$(mktemp -d)
+N=$TEST_NAME; set -- -p $N-real -f compose.yaml -f tests/containers/compose.test.yaml
 if [ -n "${TOOLS:-}" ]; then
-  printf 'services: { dmaos: { build: { additional_contexts: { tools: "docker-image://%s" } } } }\n' "$TOOLS" > tests/containers/tools.local.yaml
-  set -- "$@" -f tests/containers/tools.local.yaml
+  printf 'services: { dmaos: { build: { additional_contexts: { tools: "docker-image://%s" } } } }\n' "$TOOLS" > $LOCAL
+  set -- "$@" -f $LOCAL
 fi
 dc() { docker compose "$@"; }
-B=dmaos-throwaway-board
+B=$N-board
 ok() { if printf '%s' "$2" | tr '\n' ' ' | grep -q -- "$3"; then echo "PASS  $1"; else echo "FAIL  $1   (expected: $3)"; printf '%s\n' "$2" | tail -12; FAILS=$((FAILS + 1)); fi; }
 no() { if printf '%s' "$2" | tr '\n' ' ' | grep -q -- "$3"; then echo "FAIL  $1   (unexpected: $3)"; printf '%s\n' "$2" | tail -12; FAILS=$((FAILS + 1)); else echo "PASS  $1"; fi; }
 part() { docker exec -i -e BOARD_OWNER_ID="${CRED:-}" $B python3 - "$1" "$TEST_TOKEN" < tests/containers/inside.py > "$W/part" 2>&1 || echo "FAIL  the part $1 broke off" >> "$W/part"
@@ -49,10 +49,10 @@ ok "check-walls: nothing fails" "$(docker exec $B board check-walls 2>&1)" " 0 f
 
 echo "== work, from claim to push"
 part work
-far() { docker exec dmaos-throwaway-github git -C /far/owner/repo.git "$@" 2>&1; }
+far() { docker exec $N-github git -C /far/owner/repo.git "$@" 2>&1; }
 ok "it is on GitHub's main, under the owner's name" "$(far log --format='%an %ae %s' main)" "Test Owner owner@example.com.*One"
 ok "... with exactly the reviewed file" "$(far show --stat --format= main)" "one.py | 1 +.* 1 file changed"
-ok "the push container's log names every push" "$(docker logs dmaos-throwaway-push 2>&1)" "PUSHED project .*one.py"
+ok "the push container's log names every push" "$(docker logs $N-push 2>&1)" "PUSHED project .*one.py"
 i=0; while [ $i -lt 10 ] && ! page /api/diff/T1 | grep -q "y = 2"; do sleep 1; i=$((i + 1)); done
 ok "the dashboard shows the board" "$(page /api/state)" '"title": "One".*"alive": true'
 ok "... and the diff" "$(page /api/diff/T1)" 'y = 2'
@@ -63,7 +63,7 @@ ok "each of the owner's commands says where to do it" "$(cat "$W/root")" "setup 
 part socket
 
 echo "== the dashboard's container"
-D=dmaos-throwaway-dashboard
+D=$N-dashboard
 ok "it cannot write, not even its own data" "$(docker exec $D sh -c 'touch /var/lib/dmaos-view/x /opt/x; id' 2>&1)" "Read-only.*Read-only.*uid=2100"
 ok "its program cannot open a connection (no way to send anything out)" "$(docker exec $D sh -c 'grep Seccomp_filters /proc/[0-9]*/status' 2>&1)" "Seccomp_filters:.[2-9]"
 ok "a page may run only its own scripts" "$(curl -s -i -m 5 "http://localhost:$DMAOS_PORT/" | head -12)" "script-src 'self'"
@@ -103,7 +103,7 @@ ok "it notices when the board is back" "$(page /api/state)" '"alive": true'
 part restarted
 
 echo "== a second project, with its own token"
-docker exec dmaos-throwaway-github cp -r /far/owner/repo.git /far/owner/second.git
+docker exec $N-github cp -r /far/owner/repo.git /far/owner/second.git
 ANSWERS="https://git.test/owner/second.git\n$TEST_TOKEN\n"
 ok "added from the PC" "$(typed "project second" "$@")" "ADDED second"
 ok "switched to it" "$(docker exec -e BOARD_OWNER_ID="$CRED" $B board project switch second --owner 2>&1)" "second"
@@ -114,6 +114,6 @@ ok "... and in the first project after switching back" "$(shared project)" "^a b
 ok "... and its token is in the push container only" "$(docker exec $B sh -c "grep -rlF $TEST_TOKEN /var/lib/dmaos-state /workspace /var/lib/dmaos /var/lib/board; echo none" 2>&1)" "^none"
 ok "no lock from any of this" "$(docker exec $B board meltdown status 2>&1)" "not locked"
 
-if [ "$KEEP" = 0 ]; then dc "$@" down -v >/dev/null 2>&1; docker image rm dmaos-throwaway-real:local >/dev/null 2>&1; rm -f tests/containers/tools.local.yaml; fi
+if [ "$KEEP" = 0 ]; then dc "$@" down -v >/dev/null 2>&1; docker image rm $N-real:local >/dev/null 2>&1; rm -f $LOCAL; fi
 echo "$FAILS failed"
 [ $FAILS = 0 ]
