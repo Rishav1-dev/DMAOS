@@ -11,11 +11,11 @@ board pushes only what passed review. Plain rules in Python and SQLite, no AI in
 
 **The real board in one minute:** real commands and real answers, waiting time cut.
 
-<!-- VIDEO 1: drop dmaos-board-readme.mp4 here -->
+https://github.com/user-attachments/assets/1cab81db-8e28-4079-8e8b-dc6c7c649b76
 
 **The story behind it**, in under two minutes. Security voice: elevenlabs.io
 
-<!-- VIDEO 2: drop dmaos-story-readme.mp4 here -->
+https://github.com/user-attachments/assets/2fbc4370-6272-4d5e-a003-7dacc321cd84
 
 | | |
 |---|---|
